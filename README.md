@@ -116,6 +116,16 @@ crates/sj-core     配置、路径探测、日志、本机服务管理、参数�
 3. **接口层键名桥**：设置文件用 PascalCase（与原版一致），界面用 snake_case，双向转换有单测保证可逆。
 4. **失败要看得见**：前端全局 error / unhandledrejection 都会弹提示；后端每条失败都带「下一步怎么办」。
 
+### 改界面不用重新编译（热加载）
+
+```powershell
+$env:SUJIAN_UI_DIR='E:\BaiduNetdiskDownload\速剪AI\速剪Rust\apps\sj-app\ui'
+.\sujian.exe serve --port 7788 --no-open
+```
+
+设了 `SUJIAN_UI_DIR`（或把 `ui\` 目录放到 exe 同级），界面文件就从磁盘实时读，改完刷新浏览器即可；
+没设就退回内嵌版本，单 exe 分发行为不变。跑 Rust 逻辑改动时先 `cargo check`，只改界面就别编译。
+
 ## 六、自检
 
 ```powershell
