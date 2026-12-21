@@ -1019,6 +1019,7 @@ async function testService(which) {
 // ------------------------------------------------------------------ 文件选择
 let pickerMode = { multi: false, cb: null, kind: 'video', target: null, key: null };
 function pickFiles(multi) {
+  folderMode = false;
   pickerMode = { multi, kind: 'video', cb: null, target: null, key: null };
   showBrowser(prevDir || '', true);
 }
@@ -1055,20 +1056,26 @@ async function addFolderFiles(dir) {
   toast(`已加入 ${added} 个视频（共 ${S.files.length} 个）`, 'ok');
 }
 let prevDir = '';
+// 目录浏览器的模式要跨「进入子目录/上级」保留，否则一点目录就退回「选视频」模式
+let bMode = { multi: false, dirMode: false };
+function browseInto(p) {
+  showBrowser(p, bMode.multi, bMode.dirMode, pickerMode.target, pickerMode.key);
+}
 
 async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey = null, jyKey = null) {
   const r = await api('/api/browse', { path: dir || '', kind: pickerMode.kind });
   if (!r.ok) { toast(r.error, 'err'); return; }
   prevDir = r.path;
+  bMode = { multi: !!multi, dirMode: !!dirMode };
   const crumb = `<div class="hint" style="margin-bottom:8px">${esc(r.path)}</div>`;
-  const drives = (r.drives || []).map(d => `<span class="path-item" onclick="showBrowser('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
-  const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="showBrowser('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
+  const drives = (r.drives || []).map(d => `<span class="path-item" onclick="browseInto('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
+  const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="browseInto('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
   const files = (r.files || []).map(f => `<div class="path-item" onclick="choosePath('${esc(joinPath(r.path, f.name)).replace(/\\/g, '\\\\')}', ${multi})">
       ${dirMode ? '🗂' : '🎬'} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
   showModal(dirMode ? '选择目录' : '选择视频', `
     ${crumb}
     <div class="row" style="margin:0 0 8px">
-      <button class="btn ghost sm" onclick="showBrowser('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
+      <button class="btn ghost sm" onclick="browseInto('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
       ${dirMode ? `<button class="btn primary sm" onclick="choosePath('${esc(r.path).replace(/\\/g, '\\\\')}', false)">${folderMode ? '导入当前目录全部视频' : '选择当前目录'}</button>` : ''}
     </div>
     <div class="path-list">${drives}${dirs}${files || '<div class="path-item">（空）</div>'}</div>
@@ -1172,7 +1179,11 @@ async function pollJobs() {
 function syncFileStatus() {
   if (!S.files.length) return;
   const byInput = {};
-  S.jobs.forEach(j => { byInput[j.input] = j; });
+  // 同一个视频可能跑过多次：只认最新那一条，否则重跑时会一直显示上次的“完成”
+  S.jobs.forEach(j => {
+    const old = byInput[j.input];
+    if (!old || String(j.started_at || '') > String(old.started_at || '')) byInput[j.input] = j;
+  });
   let changed = false;
   S.files.forEach(f => {
     const j = byInput[f.path];
