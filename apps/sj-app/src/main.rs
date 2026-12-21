@@ -1,0 +1,1185 @@
+//! sj-app —— 程序入口：CLI + 本地 HTTP 服务 + 内嵌界面。
+//!
+//! 无授权、无联网校验、无自更新。任何机器双击即可运行。
+//! 界面与原版 1:1：左侧栏 13 个入口 + 常用工具 14 个卡片 + 4 个配置页。
+
+use anyhow::{bail, Context, Result};
+use axum::{
+    body::Body,
+    extract::{Query, State},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use sj_core::{Config, JianyingCfg, SettingsFile, SubtitleStyle, TaskSettings};
+use sj_pipeline::{Reporter, RunOptions, Tools};
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const APP_CSS: &str = include_str!("../ui/app.css");
+const APP_JS: &str = include_str!("../ui/app.js");
+
+#[derive(Clone, Debug, Serialize)]
+struct JobView {
+    id: String,
+    input: String,
+    profile: String,
+    status: String,
+    stage: String,
+    pct: f32,
+    started_at: String,
+    logs: Vec<String>,
+    output: String,
+    covers: Vec<String>,
+    title: String,
+    total_ms: u128,
+    stages: Vec<sj_pipeline::StageRec2>,
+    error: String,
+}
+
+struct App {
+    cfg: RwLock<Config>,
+    settings: RwLock<SettingsFile>,
+    jobs: Mutex<HashMap<String, JobView>>,
+    cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    tools: RwLock<Option<Tools>>,
+}
+
+impl App {
+    fn new(cfg: Config, settings: SettingsFile) -> Arc<Self> {
+        Arc::new(Self {
+            cfg: RwLock::new(cfg),
+            settings: RwLock::new(settings),
+            jobs: Mutex::new(HashMap::new()),
+            cancel: Mutex::new(HashMap::new()),
+            tools: RwLock::new(None),
+        })
+    }
+
+    fn cfg(&self) -> Config {
+        let mut c = self.cfg.read().unwrap().clone();
+        // 设置页里的目录/服务地址即时生效，避免两套配置互相打架
+        let s = self.settings.read().unwrap();
+        if !s.task.output_path.trim().is_empty() {
+            c.out_dir = s.task.output_path.clone();
+        }
+        if !s.jianying.jianying_dir.trim().is_empty() {
+            c.jianying_dir = s.jianying.jianying_dir.clone();
+        }
+        if !s.whisper_url.trim().is_empty() {
+            c.whisper_url = s.whisper_url.clone();
+        }
+        if !s.tts_url.trim().is_empty() {
+            c.cosyvoice_url = s.tts_url.clone();
+        }
+        if !s.api_base.trim().is_empty() {
+            c.llm_base = s.api_base.clone();
+        }
+        if !s.api_key.trim().is_empty() {
+            c.llm_key = s.api_key.clone();
+        }
+        c.bgm_dir = s.bgm_dir.clone();
+        c.subtitle = SubtitleStyle {
+            font: sj_media::font_file(&s.task.sub_font_name),
+            size: (s.task.sub_font_size as f32 * 4.2) as u32,
+            primary: sj_pipeline::task::hex_to_ass(&s.task.sub_text_color),
+            outline_color: sj_pipeline::task::hex_to_ass(&s.task.sub_border_color),
+            ..c.subtitle
+        };
+        c
+    }
+
+    fn settings(&self) -> SettingsFile {
+        self.settings.read().unwrap().clone()
+    }
+
+    fn save_jobs(&self) {
+        let list: Vec<JobView> = {
+            let g = self.jobs.lock().unwrap();
+            let mut v: Vec<JobView> = g.values().cloned().collect();
+            v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+            v
+        };
+        if let Ok(s) = serde_json::to_string_pretty(&list) {
+            let _ = std::fs::write(sj_core::jobs_path(), s);
+        }
+    }
+}
+
+struct AppReporter {
+    app: Arc<App>,
+    id: String,
+}
+
+impl Reporter for AppReporter {
+    fn stage(&self, _job: &str, stage: &str, pct: f32) {
+        if let Some(j) = self.app.jobs.lock().unwrap().get_mut(&self.id) {
+            j.stage = stage.to_string();
+            j.pct = pct;
+            if stage == "完成" {
+                j.status = "done".into();
+            } else if j.status == "queued" {
+                j.status = "running".into();
+            }
+        }
+    }
+    fn log(&self, _job: &str, level: &str, msg: &str) {
+        let line = format!("[{}] {}", level, msg);
+        if let Some(j) = self.app.jobs.lock().unwrap().get_mut(&self.id) {
+            j.logs.push(line);
+            if j.logs.len() > 500 {
+                j.logs.remove(0);
+            }
+        }
+    }
+}
+
+async fn ensure_tools(app: &App) -> Result<Tools> {
+    if let Some(t) = app.tools.read().unwrap().clone() {
+        return Ok(t);
+    }
+    let cfg = app.cfg();
+    let ffmpeg = sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir)
+        .context("找不到 ffmpeg，请在设置里指定 ffmpeg 目录")?;
+    let ffprobe = sj_core::find_tool("ffprobe", &cfg.ffmpeg_dir)
+        .or_else(|| ffmpeg.parent().map(|p| p.join("ffprobe.exe")))
+        .context("找不到 ffprobe")?;
+    let enc_text = sj_media::list_encoders(&ffmpeg).unwrap_or_default();
+    let mut encoder = sj_media::pick_encoder(&enc_text, &cfg.hwaccel);
+    if !sj_media::test_encoder(&ffmpeg, encoder).await {
+        encoder = sj_media::Encoder::X264;
+    }
+    let tools = Tools { ffmpeg, ffprobe, encoder };
+    *app.tools.write().unwrap() = Some(tools.clone());
+    Ok(tools)
+}
+
+// ---------------------------------------------------------------- 基础页与状态
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn app_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8"),
+         (header::CACHE_CONTROL, "no-store")],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+async fn app_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+         (header::CACHE_CONTROL, "no-store")],
+        APP_JS,
+    )
+        .into_response()
+}
+
+/// 电脑编号：沿用原版"机器码"的观感，但只做展示，不参与任何校验。
+/// 取 计算机名 + 系统盘卷序列号 的稳定哈希，换电脑会变，仅此而已。
+fn machine_id() -> String {
+    let mut seed = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        if let Ok(out) = std::process::Command::new("cmd")
+            .args(["/C", &format!("vol {root}")])
+            .output()
+        {
+            let t = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = t.lines().find(|l| l.contains('-')) {
+                seed.push_str(line.trim());
+            }
+        }
+    }
+    // FNV-1a 64 → 16 位大写十六进制
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("{:016X}", h)
+}
+
+async fn api_state(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let jobs: Vec<JobView> = {
+        let g = app.jobs.lock().unwrap();
+        let mut v: Vec<JobView> = g.values().cloned().collect();
+        v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        v
+    };
+    let ff = sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir);
+    Json(json!({
+        "ok": true,
+        "settings": to_ui(&serde_json::to_value(&s).unwrap_or(json!({}))),
+        "jobs": jobs,
+        "voices": sj_ai::voice_catalog(),
+        "machine": machine_id(),
+        "paths": {
+            "data": sj_core::data_dir().to_string_lossy(),
+            "logs": sj_core::logs_dir().to_string_lossy(),
+            "work": sj_core::work_dir().to_string_lossy(),
+        },
+        "ffmpeg": ff.map(|p| p.to_string_lossy().to_string()),
+        "version": sj_core::VERSION,
+    }))
+}
+
+/// snake_case → PascalCase（设置文件与界面 JSON 的键名桥）
+fn pascal_key(k: &str) -> String {
+    match k {
+        "cover_ai" => "CoverAI".into(),
+        "cover_title_only_ai" => "CoverTitleOnlyAI".into(),
+        _ => {
+            let mut s = String::with_capacity(k.len() + 2);
+            for part in k.split('_') {
+                let mut c = part.chars();
+                if let Some(f) = c.next() {
+                    s.extend(f.to_uppercase());
+                    s.push_str(c.as_str());
+                }
+            }
+            s
+        }
+    }
+}
+
+/// PascalCase → snake_case（反向桥，两个 AI 字段单独兜住）
+fn snake_key(k: &str) -> String {
+    match k {
+        "CoverAI" => "cover_ai".into(),
+        "CoverTitleOnlyAI" => "cover_title_only_ai".into(),
+        _ => {
+            let mut s = String::with_capacity(k.len() + 4);
+            for (i, ch) in k.chars().enumerate() {
+                if ch.is_ascii_uppercase() {
+                    if i > 0 {
+                        s.push('_');
+                    }
+                    s.push(ch.to_ascii_lowercase());
+                } else {
+                    s.push(ch);
+                }
+            }
+            s
+        }
+    }
+}
+
+/// 递归改键名
+fn map_keys(v: &Value, f: fn(&str) -> String) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut o = serde_json::Map::with_capacity(m.len());
+            for (k, val) in m {
+                o.insert(f(k), map_keys(val, f));
+            }
+            Value::Object(o)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| map_keys(x, f)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 后端设置 → 界面 JSON（snake_case）
+fn to_ui(v: &Value) -> Value {
+    map_keys(v, snake_key)
+}
+
+/// 界面 JSON（snake_case）→ 后端设置键（PascalCase）
+fn from_ui(v: &Value) -> Value {
+    map_keys(v, pascal_key)
+}
+
+/// 深度合并 JSON：used 覆盖 base，对象递归、数组整体替换
+fn merge_json(base: &mut Value, patch: &Value) {    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            for (k, v) in p {
+                match b.get_mut(k) {
+                    Some(bv) => merge_json(bv, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, p) => *b = p.clone(),
+    }
+}
+
+async fn api_settings(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let mut cur = app.settings();
+    let mut val = serde_json::to_value(&cur).unwrap_or(json!({}));
+    let body = from_ui(&body);
+    merge_json(&mut val, &body);
+    match serde_json::from_value::<SettingsFile>(val) {
+        Ok(mut next) => {
+            next.task.sanitize();
+            if let Err(e) = next.save() {
+                return Json(json!({"ok": false, "error": format!("{e:#}")}));
+            }
+            cur = next;
+            *app.settings.write().unwrap() = cur.clone();
+            *app.tools.write().unwrap() = None;
+            Json(json!({"ok": true, "settings": to_ui(&serde_json::to_value(&cur).unwrap_or(json!({})))}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("设置格式不合法: {e}")})),
+    }
+}
+
+async fn api_import_task(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let mut s = app.settings();
+    match s.import_task_file(Path::new(path)) {
+        Ok(()) => {
+            let _ = s.save();
+            *app.settings.write().unwrap() = s.clone();
+            Json(json!({"ok": true, "task": to_ui(&serde_json::to_value(&s.task).unwrap_or(json!({})))}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+async fn api_doctor(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let mut out = Vec::new();
+
+    let ff = sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir);
+    match &ff {
+        Some(p) => {
+            let ver = std::process::Command::new(p)
+                .arg("-version")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            out.push(json!({"name":"ffmpeg","ok":true,"detail":ver}));
+            let enc_text = sj_media::list_encoders(p).unwrap_or_default();
+            let mut picked = sj_media::pick_encoder(&enc_text, &cfg.hwaccel);
+            let hw_ok = sj_media::test_encoder(p, picked).await;
+            if !hw_ok {
+                picked = sj_media::Encoder::X264;
+            }
+            out.push(json!({"name":"编码器","ok":true,
+                "detail": format!("{} ({}){}", picked.label(), picked.name(),
+                    if hw_ok { "" } else { " · 硬件编码不可用，已回退 CPU" })}));
+        }
+        None => out.push(json!({"name":"ffmpeg","ok":false,"detail":"未找到"})),
+    }
+    let wh = sj_ai::check("字幕识别", &cfg.whisper_url).await;
+    out.push(json!({"name":"本机字幕识别","ok":wh.online,"detail":wh.detail.unwrap_or_default()}));
+    let cv = sj_ai::check("本机配音", &cfg.cosyvoice_url).await;
+    out.push(json!({"name":"本机配音(CosyVoice)","ok":cv.online,"detail":cv.detail.unwrap_or_default()}));
+    let vol = !s.volcano_tts_app_id.trim().is_empty() && !s.volcano_tts_token.trim().is_empty();
+    out.push(json!({"name":"火山配音","ok":vol,
+        "detail": if vol { "已配置 appid/token".to_string() } else { "未配置（可只用本机 CosyVoice）".into() }}));
+    let llm = !cfg.llm_base.trim().is_empty() && !cfg.llm_key.trim().is_empty();
+    out.push(json!({"name":"文案模型","ok":llm,
+        "detail": if llm { format!("{} @ {}", cfg.llm_model, cfg.llm_base) } else { "未配置（只影响改写文案/标题）".to_string() }}));
+    let dir_ok = std::fs::create_dir_all(PathBuf::from(&cfg.out_dir)).is_ok();
+    out.push(json!({"name":"输出目录","ok":dir_ok,"detail":cfg.out_dir.clone()}));
+    out.push(json!({"name":"授权","ok":true,"detail":"已移除（无卡密/无机器码）"}));
+    Json(json!({"items": out, "version": sj_core::VERSION}))
+}
+
+async fn api_config(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let mut cfg = app.cfg();
+    if let Some(o) = body.as_object() {
+        let s = |k: &str, d: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+        if o.contains_key("ffmpeg_dir") { cfg.ffmpeg_dir = s("ffmpeg_dir", ""); }
+        if o.contains_key("hwaccel") { cfg.hwaccel = s("hwaccel", "auto"); }
+        if o.contains_key("llm_model") { cfg.llm_model = s("llm_model", ""); }
+        if o.contains_key("voice_ref_wav") { cfg.voice_ref_wav = s("voice_ref_wav", ""); }
+        if o.contains_key("voice_prompt_text") { cfg.voice_prompt_text = s("voice_prompt_text", ""); }
+        if let Some(v) = o.get("decode_gpu").and_then(|v| v.as_bool()) { cfg.decode_gpu = v; }
+    }
+    cfg.sanitize();
+    let _ = sj_core::save_config(&cfg);
+    *app.cfg.write().unwrap() = cfg.clone();
+    *app.tools.write().unwrap() = None;
+    Json(json!({"ok": true, "config": cfg}))
+}
+
+async fn api_probe(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
+    };
+    match sj_media::probe(&tools.ffprobe, Path::new(path)) {
+        Ok(i) => Json(json!({"ok": true, "info": i, "brief": i.brief()})),
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+#[derive(Deserialize)]
+struct BrowseReq {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    kind: String,
+}
+
+async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
+    let base = if req.path.trim().is_empty() {
+        std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())
+    } else {
+        req.path.clone()
+    };
+    let p = PathBuf::from(&base);
+    if !p.is_dir() {
+        return Json(json!({"ok": false, "error": format!("不是目录: {base}")}));
+    }
+    let want_image = req.kind == "image";
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                dirs.push(name);
+            } else {
+                let lower = name.to_lowercase();
+                let ok = if want_image {
+                    [".jpg", ".jpeg", ".png", ".webp", ".bmp"].iter().any(|x| lower.ends_with(x))
+                } else {
+                    [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v", ".wmv"]
+                        .iter()
+                        .any(|x| lower.ends_with(x))
+                };
+                if ok && files.len() < 300 {
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    files.push(json!({"name": name, "size": size}));
+                }
+            }
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let parent = p.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    Json(json!({
+        "ok": true, "path": p.to_string_lossy(), "parent": parent,
+        "dirs": dirs, "files": files, "drives": drives(),
+    }))
+}
+
+fn drives() -> Vec<String> {
+    let mut v = Vec::new();
+    for c in b'C'..=b'Z' {
+        let d = format!("{}:\\", c as char);
+        if Path::new(&d).is_dir() {
+            v.push(d);
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------- 任务
+
+#[derive(Deserialize)]
+struct JobReq {
+    #[serde(default)]
+    inputs: Vec<String>,
+    #[serde(default)]
+    input_dir: String,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    encoder: String,
+    #[serde(default)]
+    export_jianying: bool,
+    /// 覆盖设置里的「是否修改文案」（批量页的快捷开关）
+    #[serde(default)]
+    dedup_only: Option<bool>,
+}
+
+async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl IntoResponse {
+    let mut inputs: Vec<PathBuf> = req.inputs.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+    if !req.input_dir.trim().is_empty() {
+        if let Ok(rd) = std::fs::read_dir(&req.input_dir) {
+            let mut v: Vec<PathBuf> = Vec::new();
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v"]
+                    .iter()
+                    .any(|x| n.ends_with(x))
+                {
+                    v.push(e.path());
+                }
+            }
+            v.sort();
+            inputs.extend(v);
+        }
+    }
+    if inputs.is_empty() {
+        return Json(json!({"ok": false, "error": "没有可处理的视频"}));
+    }
+
+    let s = app.settings();
+    let mut task = s.task.clone();
+    let mut job = sj_pipeline::TaskJob::new(
+        if req.profile.is_empty() { "quchong_zhichu" } else { &req.profile },
+        task.clone(),
+        s.jianying.clone(),
+    );
+    if let Some(d) = req.dedup_only {
+        job.dedup_only = d;
+        task.use_modify_wenan = !d;
+    }
+    if !req.encoder.is_empty() {
+        job.encoder = req.encoder.clone();
+    }
+    job.export_jianying = req.export_jianying;
+    job.task = task;
+
+    let mut ids = Vec::new();
+    for input in &inputs {
+        let id = format!("{}-{}", sj_core::now_ms(), ids.len());
+        let view = JobView {
+            id: id.clone(),
+            input: input.to_string_lossy().to_string(),
+            profile: job.profile.clone(),
+            status: "queued".into(),
+            stage: "排队".into(),
+            pct: 0.0,
+            started_at: chrono::Local::now().format("%m-%d %H:%M:%S").to_string(),
+            logs: Vec::new(),
+            output: String::new(),
+            covers: Vec::new(),
+            title: String::new(),
+            total_ms: 0,
+            stages: Vec::new(),
+            error: String::new(),
+        };
+        app.jobs.lock().unwrap().insert(id.clone(), view);
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.cancel.lock().unwrap().insert(id.clone(), cancel.clone());
+        ids.push(id.clone());
+
+        let app2 = app.clone();
+        let input2 = input.clone();
+        let job2 = job.clone();
+        tokio::spawn(async move {
+            run_task_job(app2, id, input2, job2, cancel).await;
+        });
+    }
+    app.save_jobs();
+    Json(json!({"ok": true, "ids": ids, "count": inputs.len()}))
+}
+
+async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipeline::TaskJob, cancel: Arc<AtomicBool>) {
+    let cfg = app.cfg();
+    let rep = AppReporter { app: app.clone(), id: id.clone() };
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+                j.status = "error".into();
+                j.error = format!("{e:#}");
+            }
+            return;
+        }
+    };
+    let ctx = sj_pipeline::Ctx2 {
+        cfg: &cfg,
+        tools: &tools,
+        cancel: cancel.clone(),
+        reporter: &rep,
+        job_id: &id,
+    };
+    let res = sj_pipeline::run_task(&ctx, &input, &job).await;
+    if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+        match res {
+            Ok(r) => {
+                j.status = if r.ok { "done".into() } else { "error".into() };
+                j.pct = 1.0;
+                j.stage = "完成".into();
+                j.output = r.output;
+                j.covers = r.covers;
+                j.title = r.title;
+                j.total_ms = r.total_ms;
+                j.stages = r.stages;
+            }
+            Err(e) => {
+                j.status = "error".into();
+                j.error = format!("{e:#}");
+                j.logs.push(format!("[ERROR] {e:#}"));
+            }
+        }
+    }
+    app.save_jobs();
+}
+
+async fn api_cancel(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(c) = app.cancel.lock().unwrap().get(id) {
+        c.store(true, Ordering::SeqCst);
+        if let Some(j) = app.jobs.lock().unwrap().get_mut(id) {
+            j.status = "cancelled".into();
+        }
+        return Json(json!({"ok": true}));
+    }
+    Json(json!({"ok": false, "error": "任务不存在"}))
+}
+
+// ---------------------------------------------------------------- 配音试听 / 字幕识别
+
+async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let s = app.settings();
+    let cfg = app.cfg();
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("这是一句配音测试").to_string();
+    let voice = body.get("voice").and_then(|v| v.as_str()).map(|x| x.to_string()).unwrap_or(s.task.voice_name.clone());
+    let code = sj_ai::voice_catalog()
+        .into_iter()
+        .find(|v| v.name == voice)
+        .map(|v| v.code)
+        .unwrap_or_else(|| s.task.voice_code.clone());
+
+    let t = std::time::Instant::now();
+    let need_volcano = s.task.voice_platform.contains("火山")
+        && !s.volcano_tts_app_id.trim().is_empty()
+        && !s.volcano_tts_token.trim().is_empty();
+
+    let bytes = if need_volcano {
+        let p = sj_ai::VolcanoTts {
+            app_id: s.volcano_tts_app_id.clone(),
+            token: s.volcano_tts_token.clone(),
+            cluster: if s.volcano_cluster.is_empty() { "volcano_tts".into() } else { s.volcano_cluster.clone() },
+            voice_type: code,
+            speed: s.task.speed,
+            pitch: s.task.pitch,
+            volume: s.task.volume,
+            encoding: "wav".into(),
+        };
+        match sj_ai::volcano_tts(&p, &text).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        }
+    } else {
+        if cfg.voice_ref_wav.trim().is_empty() {
+            return Json(json!({"ok": false,
+                "error": "当前是 CosyVoice 本机配音，请先在「配音管理 → 参数配置」填参考音 wav；或配置火山 appid/token"}));
+        }
+        match sj_ai::tts(&cfg.cosyvoice_url, &text, &cfg.voice_ref_wav, &cfg.voice_prompt_text, s.task.speed).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        }
+    };
+    let _ = std::fs::create_dir_all(sj_core::work_dir());
+    let dir = sj_core::work_dir().join("tts");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{}.wav", sj_core::timestamp());
+    let p = dir.join(&name);
+    if let Err(e) = std::fs::write(&p, &bytes) {
+        return Json(json!({"ok": false, "error": format!("写入音频失败: {e}")}));
+    }
+    Json(json!({"ok": true, "file": p.to_string_lossy(), "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
+        "bytes": bytes.len(), "ms": t.elapsed().as_millis()}))
+}
+
+fn urlenc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => o.push(*b as char),
+            _ => o.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    o
+}
+
+async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if path.trim().is_empty() {
+        return Json(json!({"ok": false, "error": "缺少视频路径"}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let work = sj_core::work_dir().join(format!("asr-{}", sj_core::timestamp()));
+    let _ = std::fs::create_dir_all(&work);
+    let wav = work.join("audio.wav");
+    if let Err(e) = sj_media::extract_audio(&tools.ffmpeg, Path::new(&path), &wav).await {
+        return Json(json!({"ok": false, "error": format!("抽音失败: {e:#}")}));
+    }
+    match sj_ai::transcribe(&cfg.whisper_url, &wav).await {
+        Ok(asr) => {
+            let text = asr.full_text();
+            // 顺手落一份 SRT / TXT，工具页可直接用
+            let srt = work.join("out.srt");
+            let _ = sj_media::write_srt(&asr.segments, &srt);
+            let txt = work.join("out.txt");
+            let _ = std::fs::write(&txt, &text);
+            Json(json!({"ok": true, "text": text, "segments": asr.segments, "language": asr.language,
+                "srt": srt.to_string_lossy(), "txt": txt.to_string_lossy(),
+                "srt_url": format!("/api/file?path={}", urlenc(&srt.to_string_lossy())),
+                "txt_url": format!("/api/file?path={}", urlenc(&txt.to_string_lossy())),
+                "source": s.subtitle_source}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("字幕识别失败: {e:#}")})),
+    }
+}
+
+// ---------------------------------------------------------------- 小工具
+
+async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let tool = body.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let s = app.settings();
+    let out_dir = if s.task.output_path.trim().is_empty() {
+        PathBuf::from(app.cfg().out_dir)
+    } else {
+        PathBuf::from(&s.task.output_path)
+    };
+    let _ = std::fs::create_dir_all(&out_dir);
+    let work = sj_core::work_dir().join(format!("tool-{}", sj_core::timestamp()));
+    let _ = std::fs::create_dir_all(&work);
+
+    match tool {
+        "triple_cover" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let stem = Path::new(&input).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "封面".into());
+            let dir = out_dir.join(format!("{}_三联图", sj_core::safe_name(&stem)));
+            match sj_media::triple_cover(&tools.ffmpeg, Path::new(&input), &dir).await {
+                Ok(files) => Json(json!({"ok": true, "files": files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+                    "dir": dir.to_string_lossy(),
+                    "urls": files.iter().map(|p| format!("/api/file?path={}", urlenc(&p.to_string_lossy()))).collect::<Vec<_>>()})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "quality" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let scale = body.get("scale").and_then(|v| v.as_u64()).unwrap_or(2) as u32;
+            let info = match sj_media::probe(&tools.ffprobe, Path::new(&input)) {
+                Ok(i) => i,
+                Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+            };
+            let stem = Path::new(&input).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "增强".into());
+            let out = out_dir.join(format!("{}_画质增强_{}x.mp4", sj_core::safe_name(&stem), scale));
+            match sj_media::enhance_quality(&tools.ffmpeg, Path::new(&input), &out, scale, info.duration, tools.encoder).await {
+                Ok(()) => Json(json!({"ok": true, "file": out.to_string_lossy(),
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "watermark" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let regions: Vec<(u32, u32, u32, u32)> = body
+                .get("regions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            Some((
+                                r.get("x")?.as_u64()? as u32,
+                                r.get("y")?.as_u64()? as u32,
+                                r.get("w")?.as_u64()? as u32,
+                                r.get("h")?.as_u64()? as u32,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let info = match sj_media::probe(&tools.ffprobe, Path::new(&input)) {
+                Ok(i) => i,
+                Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+            };
+            let stem = Path::new(&input).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "去水印".into());
+            let out = out_dir.join(format!("{}_去水印.mp4", sj_core::safe_name(&stem)));
+            match sj_media::remove_watermark(&tools.ffmpeg, Path::new(&input), &out, &regions, info.duration, tools.encoder).await {
+                Ok(()) => Json(json!({"ok": true, "file": out.to_string_lossy(),
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "merge" => {
+            let inputs: Vec<PathBuf> = body
+                .get("inputs")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).filter(|p| p.is_file()).collect())
+                .unwrap_or_default();
+            let out = out_dir.join(format!("合并_{}.mp4", sj_core::timestamp()));
+            match sj_media::merge_videos(&tools.ffmpeg, &inputs, &out, &work).await {
+                Ok(()) => Json(json!({"ok": true, "file": out.to_string_lossy(),
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "cover" => {
+            // 单图封面：抽帧 + 标题
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ratio = body.get("ratio").and_then(|v| v.as_str()).unwrap_or("16:9").to_string();
+            let frame = work.join("frame.jpg");
+            if let Err(e) = sj_media::extract_frame(&tools.ffmpeg, Path::new(&input), 1.0, &frame).await {
+                return Json(json!({"ok": false, "error": format!("{e:#}")}));
+            }
+            let lines = vec![sj_media::CoverText {
+                text: title,
+                font: s.task.sub_font_name.clone(),
+                size: 0,
+                color: "#FFFFFF".into(),
+                border: "#000000".into(),
+                bg: String::new(),
+            }];
+            let out = out_dir.join(format!("封面_{}.jpg", ratio.replace(':', "x")));
+            match sj_media::make_cover(&tools.ffmpeg, &frame, &out, &ratio, &lines, &work).await {
+                Ok(()) => Json(json!({"ok": true, "file": out.to_string_lossy(),
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "title" => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cfg = app.cfg();
+            match sj_pipeline::gen_title(&cfg, &cfg.llm_model, &text, s.task.title_from_content).await {
+                Ok(t) => Json(json!({"ok": true, "title": t})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "rewrite" => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("simple").to_string();
+            let cfg = app.cfg();
+            match sj_pipeline::rewrite_script(&cfg, &cfg.llm_model, &text, &mode, s.task.deep_think, &s.task.language_code).await {
+                Ok(t) => Json(json!({"ok": true, "text": t})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "split_lines" => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let n = body.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(s.jianying.max_chars() as u64) as usize;
+            let lines = sj_pipeline::split_lines(&text, n);
+            Json(json!({"ok": true, "lines": lines, "count": lines.len()}))
+        }
+        other => Json(json!({"ok": false, "error": format!("未知工具 {other}")})),
+    }
+}
+
+// ---------------------------------------------------------------- 文件下载/预览
+
+#[derive(Deserialize)]
+struct FileQ {
+    path: String,
+}
+
+async fn api_file(Query(q): Query<FileQ>) -> Response {
+    let p = PathBuf::from(&q.path);
+    if !p.is_file() {
+        return (StatusCode::NOT_FOUND, "文件不存在").into_response();
+    }
+    let bytes = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let lower = p.to_string_lossy().to_lowercase();
+    let ct = if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".srt") || lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    ([(header::CONTENT_TYPE, ct)], Body::from(bytes)).into_response()
+}
+
+async fn api_open(Json(body): Json<Value>) -> impl IntoResponse {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let p = Path::new(path);
+    if !p.exists() {
+        return Json(json!({"ok": false, "error": "路径不存在"}));
+    }
+    let target = if p.is_dir() { p.to_path_buf() } else { p.parent().unwrap_or(p).to_path_buf() };
+    let _ = std::process::Command::new("explorer").arg(target).spawn();
+    Json(json!({"ok": true}))
+}
+
+fn open_window(url: &str) {
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ];
+    for c in candidates {
+        if Path::new(c).is_file() {
+            let _ = std::process::Command::new(c)
+                .args([format!("--app={url}"), "--window-size=1600,900".into(), "--window-position=60,40".into()])
+                .spawn();
+            return;
+        }
+    }
+    let _ = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
+}
+
+async fn serve(port: u16, no_open: bool) -> Result<()> {
+    sj_core::ensure_dirs()?;
+    let cfg = sj_core::load_config();
+    let settings = SettingsFile::load();
+    sj_core::info(&format!("{} v{} 启动", sj_core::APP_NAME, sj_core::VERSION));
+    sj_core::info(&format!("设置: {}", sj_core::settings::settings_path().display()));
+    let app = App::new(cfg, settings);
+
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/app.css", get(app_css))
+        .route("/app.js", get(app_js))
+        .route("/api/state", get(api_state))
+        .route("/api/doctor", post(api_doctor))
+        .route("/api/config", post(api_config))
+        .route("/api/settings", post(api_settings))
+        .route("/api/settings/import", post(api_import_task))
+        .route("/api/probe", post(api_probe))
+        .route("/api/browse", post(api_browse))
+        .route("/api/task", post(api_task))
+        .route("/api/job/cancel", post(api_cancel))
+        .route("/api/tts", post(api_tts))
+        .route("/api/asr", post(api_asr))
+        .route("/api/tool", post(api_tool))
+        .route("/api/file", get(api_file))
+        .route("/api/open", post(api_open))
+        .with_state(app);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("端口 {port} 被占用，换一个：sujian serve --port 7789"))?;
+    let url = format!("http://127.0.0.1:{port}/");
+    sj_core::info(&format!("界面: {url}"));
+    if !no_open {
+        let u = url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            open_window(&u);
+        });
+    }
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+fn usage() {
+    println!(
+        "速剪Rust v{}\n\n用法:\n  sujian                          启动界面（默认）\n  sujian serve [--port 7788] [--no-open]\n  sujian doctor                   环境自检\n  sujian probe <文件>             查看视频信息\n  sujian task --in <文件|目录> [--profile quchong_zhichu|quchong_jianying|duanju|yingshi] [--dedup-only] [--jianying]",
+        sj_core::VERSION
+    );
+}
+
+fn arg_val(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned()
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    sj_core::ensure_dirs()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("serve");
+
+    match cmd {
+        "-h" | "--help" | "help" => {
+            usage();
+            Ok(())
+        }
+        "serve" => {
+            let port = arg_val(&args, "--port").and_then(|p| p.parse().ok()).unwrap_or(7788);
+            let no_open = args.iter().any(|a| a == "--no-open");
+            serve(port, no_open).await
+        }
+        "doctor" => {
+            let cfg = sj_core::load_config();
+            let s = SettingsFile::load();
+            println!("== 速剪Rust 环境自检 ==");
+            match sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir) {
+                Some(p) => {
+                    println!("[OK] ffmpeg: {}", p.display());
+                    let enc = sj_media::list_encoders(&p).unwrap_or_default();
+                    let mut picked = sj_media::pick_encoder(&enc, &cfg.hwaccel);
+                    if sj_media::test_encoder(&p, picked).await {
+                        println!("[OK] 编码器: {} ({})", picked.label(), picked.name());
+                    } else {
+                        println!("[!!] 硬件编码 {} 实际开不起来，已改用 x264", picked.name());
+                        picked = sj_media::Encoder::X264;
+                        println!("[OK] 编码器: {}", picked.label());
+                    }
+                }
+                None => println!("[!!] ffmpeg 未找到"),
+            }
+            for (n, u) in [("本机字幕识别", &cfg.whisper_url), ("本机配音", &cfg.cosyvoice_url)] {
+                let h = sj_ai::check(n, u).await;
+                println!("[{}] {} {} {}", if h.online { "OK" } else { "!!" }, n, h.url,
+                    if h.online { "" } else { "（离线，相关步骤会跳过）" });
+            }
+            println!("[{}] 火山配音: {}",
+                if s.volcano_tts_app_id.trim().is_empty() { "!!" } else { "OK" },
+                if s.volcano_tts_app_id.trim().is_empty() { "未配置" } else { "已配置" });
+            println!("[OK] 授权: 已移除");
+            println!("[OK] 输出目录: {}", cfg.out_dir);
+            Ok(())
+        }
+        "probe" => {
+            let cfg = sj_core::load_config();
+            let f = args.get(1).context("用法: sujian probe <文件>")?;
+            let ffprobe = sj_core::find_tool("ffprobe", &cfg.ffmpeg_dir).context("找不到 ffprobe")?;
+            let info = sj_media::probe(&ffprobe, Path::new(f))?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        "task" | "run" => {
+            let input = arg_val(&args, "--in").context("缺少 --in <文件|目录>")?;
+            let cfg = sj_core::load_config();
+            let s = SettingsFile::load();
+            let ffmpeg = sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir).context("找不到 ffmpeg")?;
+            let ffprobe = sj_core::find_tool("ffprobe", &cfg.ffmpeg_dir).context("找不到 ffprobe")?;
+            let enc = sj_media::list_encoders(&ffmpeg).unwrap_or_default();
+            let mut encoder = sj_media::pick_encoder(&enc, &cfg.hwaccel);
+            if !sj_media::test_encoder(&ffmpeg, encoder).await {
+                encoder = sj_media::Encoder::X264;
+            }
+            let tools = Tools { ffmpeg, ffprobe, encoder };
+
+            let mut job = sj_pipeline::TaskJob::new(
+                &arg_val(&args, "--profile").unwrap_or_else(|| "quchong_zhichu".into()),
+                s.task.clone(),
+                s.jianying.clone(),
+            );
+            job.export_jianying = args.iter().any(|a| a == "--jianying");
+            if args.iter().any(|a| a == "--dedup-only") {
+                job.dedup_only = true;
+            }
+
+            let p = PathBuf::from(&input);
+            let mut files: Vec<PathBuf> = Vec::new();
+            if p.is_dir() {
+                for e in std::fs::read_dir(&p)?.flatten() {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    if [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts"].iter().any(|x| n.ends_with(x)) {
+                        files.push(e.path());
+                    }
+                }
+                files.sort();
+            } else {
+                files.push(p);
+            }
+            if files.is_empty() {
+                bail!("没有找到视频文件");
+            }
+            println!("共 {} 个任务", files.len());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let reporter = sj_pipeline::Silent;
+            let mut fail = 0;
+            for (i, f) in files.iter().enumerate() {
+                println!("\n[{}/{}] {}", i + 1, files.len(), f.display());
+                let ctx = sj_pipeline::Ctx2 {
+                    cfg: &cfg,
+                    tools: &tools,
+                    cancel: cancel.clone(),
+                    reporter: &reporter,
+                    job_id: "cli",
+                };
+                match sj_pipeline::run_task(&ctx, f, &job).await {
+                    Ok(r) => {
+                        println!("  完成: {} ({:.1}s)", r.output, r.total_ms as f64 / 1000.0);
+                        if !r.title.is_empty() {
+                            println!("  标题: {}", r.title);
+                        }
+                        for s in &r.stages {
+                            println!("    {:<12} {:>7.1}s  {}", s.name, s.ms as f64 / 1000.0, s.note);
+                        }
+                    }
+                    Err(e) => {
+                        fail += 1;
+                        println!("  失败: {e:#}");
+                    }
+                }
+            }
+            if fail > 0 {
+                bail!("{fail} 个任务失败");
+            }
+            Ok(())
+        }
+        other => {
+            eprintln!("未知命令: {other}");
+            usage();
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_nonempty() {
+        assert!(!drives().is_empty());
+    }
+
+    #[test]
+    fn arg_val_reads_pair() {
+        let a: Vec<String> = vec!["--in".into(), "x.mp4".into()];
+        assert_eq!(arg_val(&a, "--in").unwrap(), "x.mp4");
+        assert!(arg_val(&a, "--out").is_none());
+    }
+
+    #[test]
+    fn merge_patches_nested() {
+        let mut a = json!({"task": {"speed": 1.0, "use_bgm": true}, "x": 1});
+        merge_json(&mut a, &json!({"task": {"speed": 1.4}}));
+        assert_eq!(a["task"]["speed"], 1.4);
+        assert_eq!(a["task"]["use_bgm"], true);
+        assert_eq!(a["x"], 1);
+    }
+
+    /// 界面键名桥必须可逆：后端 PascalCase → 界面 snake_case → 后端 PascalCase 一棵树都不许变。
+    #[test]
+    fn ui_key_bridge_roundtrip() {
+        let s = SettingsFile::default();
+        let v = serde_json::to_value(&s).unwrap();
+        let ui = to_ui(&v);
+        let back = from_ui(&ui);
+        assert_eq!(back, v, "键名转换不可逆，说明有字段名不符合规律，需要加映射");
+
+        // 抽查界面确实拿到的是 snake_case
+        assert!(ui.get("subtitle_source").is_some());
+        assert!(ui["task"].get("use_modify_wenan").is_some());
+        assert!(ui["task"].get("cover_ai").is_some());
+        assert!(ui["task"].get("cover_title_only_ai").is_some());
+        assert!(ui["jianying"].get("sub_max_chars").is_some());
+        assert!(ui["models"].get("search_bg").is_some());
+    }
+
+    #[test]
+    fn urlenc_keeps_slashes() {
+        let s = urlenc(r"C:\a b\c.wav");
+        assert!(s.contains('%'));
+        assert!(s.contains("C:"));
+    }
+}

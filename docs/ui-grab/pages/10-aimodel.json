@@ -1,0 +1,1693 @@
+﻿{
+  "depth": 0,
+  "type": "Window",
+  "name": "速剪AI智能剪辑软件",
+  "autoId": "",
+  "cls": "Window",
+  "x": 60,
+  "y": 30,
+  "w": 1600,
+  "h": 900,
+  "kids": [
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "速",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 90,
+      "y": 71,
+      "w": 18,
+      "h": 23,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "速剪AI",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 54,
+      "w": 113,
+      "h": 20,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "智能剪辑",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 76,
+      "w": 113,
+      "h": 14,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "GPU加速",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 96,
+      "w": 41,
+      "h": 13,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "已开启",
+      "autoId": "GpuSwitchStatus",
+      "cls": "TextBlock",
+      "x": 212,
+      "y": 96,
+      "w": 30,
+      "h": 13,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "",
+      "autoId": "SidebarToggleBtn",
+      "cls": "Button",
+      "x": 260,
+      "y": 68,
+      "w": 28,
+      "h": 28,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 267,
+          "y": 75,
+          "w": 14,
+          "h": 14,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Pane",
+      "name": "",
+      "autoId": "",
+      "cls": "ScrollViewer",
+      "x": 60,
+      "y": 128,
+      "w": 240,
+      "h": 759,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 144,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "首页",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 143,
+          "w": 28,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "内容创作",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 188,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 220,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "短剧解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 219,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 260,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "影视解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 259,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 299,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "二创去重 · 剪映版",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 299,
+          "w": 110,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 339,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "二创去重 · 直出版",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 338,
+          "w": 110,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "永久会员专区",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 383,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 415,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量二创去重 [剪映版]",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 414,
+          "w": 139,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 455,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量二创去重 [直出版]",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 454,
+          "w": 139,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 495,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量生成短剧解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 494,
+          "w": 112,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "工具",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 538,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 570,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "常用工具",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 569,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "系统设置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 614,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 646,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "AI模型配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 645,
+          "w": 70,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 686,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音管理",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 685,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 726,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "导出剪映配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 725,
+          "w": 84,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 765,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "字幕提取配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 765,
+          "w": 84,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 805,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "演示功能",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 804,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "ScrollBar",
+          "name": "",
+          "autoId": "VerticalScrollBar",
+          "cls": "ScrollBar",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Thumb",
+              "name": "",
+              "autoId": "",
+              "cls": "Thumb",
+              "x": 283,
+              "y": 237,
+              "w": 17,
+              "h": 470,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "PageDown",
+              "cls": "RepeatButton",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "PageUp",
+              "cls": "RepeatButton",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "ScrollBar",
+          "name": "",
+          "autoId": "HorizontalScrollBar",
+          "cls": "ScrollBar",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "6.2.0 · 已激活",
+      "autoId": "FooterVersionText",
+      "cls": "TextBlock",
+      "x": 80,
+      "y": 900,
+      "w": 200,
+      "h": 14,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "AI模型配置",
+      "autoId": "TxtPageTitle",
+      "cls": "TextBlock",
+      "x": 324,
+      "y": 49,
+      "w": 1220,
+      "h": 21,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "─",
+      "autoId": "",
+      "cls": "Button",
+      "x": 1544,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "─",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1557,
+          "y": 51,
+          "w": 10,
+          "h": 17,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "□",
+      "autoId": "BtnMaximize",
+      "cls": "Button",
+      "x": 1580,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "□",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1593,
+          "y": 51,
+          "w": 10,
+          "h": 17,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "✕",
+      "autoId": "",
+      "cls": "Button",
+      "x": 1616,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "✕",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1629,
+          "y": 52,
+          "w": 10,
+          "h": 15,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Custom",
+      "name": "",
+      "autoId": "",
+      "cls": "AiModelSelect",
+      "x": 300,
+      "y": 90,
+      "w": 1360,
+      "h": 840,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Pane",
+          "name": "",
+          "autoId": "",
+          "cls": "ScrollViewer",
+          "x": 300,
+          "y": 90,
+          "w": 1360,
+          "h": 840,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "AI模型配置",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 324,
+              "y": 114,
+              "w": 1312,
+              "h": 23,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "为每个功能模块单独指定 AI 模型，修改后即时生效。",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 324,
+              "y": 141,
+              "w": 1312,
+              "h": 15,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "查看教程",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "联网搜索背景信息",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 215,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "SearchBackgroundInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 205,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 215,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 205,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 215,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "分析剧情",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 267,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "FenxiJuqingInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 257,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 267,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 257,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 267,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "生成文案",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 319,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "SendWenInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 309,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 319,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 309,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 319,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "匹配画面",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 371,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "PipeiHuamianInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 361,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 371,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 361,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 371,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "寻找画面",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 423,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "SearchHuaInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 413,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 423,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 413,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 423,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "匹配花字音效",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 479,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "SearchAudioInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 469,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 479,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 469,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 479,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "一键改写分析",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 531,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "GaiXieFenxiInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 521,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 531,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 521,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 531,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "翻译模型",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 583,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "FanYiModelInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 573,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 583,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 573,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 583,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "视频画面分析模型",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 353,
+              "y": 635,
+              "w": 160,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Edit",
+              "name": "",
+              "autoId": "DuanjuVideoFenxiInput",
+              "cls": "TextBox",
+              "x": 513,
+              "y": 625,
+              "w": 1014,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Pane",
+                  "name": "",
+                  "autoId": "PART_ContentHost",
+                  "cls": "ScrollViewer",
+                  "x": 524,
+                  "y": 635,
+                  "w": 992,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "VerticalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    },
+                    {
+                      "depth": 5,
+                      "type": "ScrollBar",
+                      "name": "",
+                      "autoId": "HorizontalScrollBar",
+                      "cls": "ScrollBar",
+                      "x": 0,
+                      "y": 0,
+                      "w": 0,
+                      "h": 0,
+                      "kids": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "切换模型",
+              "autoId": "",
+              "cls": "Button",
+              "x": 1535,
+              "y": 625,
+              "w": 72,
+              "h": 36,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "切换模型",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 1547,
+                  "y": 635,
+                  "w": 48,
+                  "h": 16,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "保存配置",
+              "autoId": "",
+              "cls": "Button",
+              "x": 353,
+              "y": 681,
+              "w": 160,
+              "h": 40,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "保存配置",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 405,
+                  "y": 692,
+                  "w": 56,
+                  "h": 18,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ScrollBar",
+              "name": "",
+              "autoId": "VerticalScrollBar",
+              "cls": "ScrollBar",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "ScrollBar",
+              "name": "",
+              "autoId": "HorizontalScrollBar",
+              "cls": "ScrollBar",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "AI模型设置教程",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "复制下方文档链接，在浏览器中打开即可查看 AI 模型设置的详细教程。",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "TutorialLinkBox",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "复制",
+          "autoId": "CopyTutorialBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "TutorialFeedbackText",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "关闭",
+          "autoId": "",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "选择模型",
+          "autoId": "SwitchModelTitle",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "List",
+          "name": "",
+          "autoId": "ModelListBox",
+          "cls": "ListBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "关闭",
+          "autoId": "",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Custom",
+      "name": "",
+      "autoId": "CreateProjectModal",
+      "cls": "CreateProductPage",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "正在启动GPU加速环境",
+      "autoId": "GpuLoadingText",
+      "cls": "TextBlock",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "请稍候...",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    }
+  ]
+}

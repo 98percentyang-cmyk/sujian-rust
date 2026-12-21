@@ -1,0 +1,84 @@
+"name","ok","chars","err"
+"app.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/fenxifile.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsaudiototxt.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolscovergen.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsduanjuaichat.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsduanjuparsebatch.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsfilerename.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsframerecognition.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsimgduikouxing.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsindex.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsjianyingconfig.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsjianyingexport.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsremovewatermark.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsreversevideoprompt.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolssanliantu.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolstextextract.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolstranscode.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideocompress.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideodedup.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideodedupexpert.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideodownload.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideoduikouxing.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideogen.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideoinfo.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideomerge.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideomergebatch.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideomofang.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"gongju/toolsvideorestoration.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"mainwindow.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/duanjuwuliquchong.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/heikejiquchong.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/piliangduanjuyou.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/pilianggaixie.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/piliangwusheng.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"piliang/piliangzhichu.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/aijianjidialogwindow.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/aimodelselect.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/audioplayer.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/circularprogressbar.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/exportjianying_save.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/exportjianying.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/framerecognitionmodal.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/modaldialog.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/subtitlerecognitionmodal.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/videoplayer.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/components/voicepickercontrol.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/createproductpage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/duanjuaikaitou.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/duanjujieshuo.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/duanjusend.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/duanjusend1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/duanjusend2.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/gaixieproductdetails.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/gaixieproductdetails1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/gaixieproductdetails2.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/helppage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/homepage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/huoshanpage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/jieshuokaitousend.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/kefupage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/pagehostwindow.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/peiyinpage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails2.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails3.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails4.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productdetails5.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/productlistpage.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/quchongjianying.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/quchongzhichu.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/sendgouxuekaitou.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/txtpipeihuamian.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/txtpipeihuamian1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/txtpipeihuamian2.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/txtpipeihuamian3.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/videopipeihuamian.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/videopipeihuamian1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/wushengproductdetails.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/wushengproductdetails1.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/wushengproductdetails2.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/yingshijieshuo.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""
+"views/zimupeizhi.baml","False","0","Exception calling ""Load"" with ""1"" argument(s): ""'', hexadecimal value 0x0C, is an invalid character. Line 1, position 1."""

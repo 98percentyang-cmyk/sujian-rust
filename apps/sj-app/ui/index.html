@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>速剪AI智能剪辑软件</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+  <!-- 侧栏 -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="logo">速</div>
+      <div class="brand-text">
+        <div class="t1">速剪AI</div>
+        <div class="t2">智能剪辑</div>
+      </div>
+      <div class="collapse-btn" id="collapseBtn" title="收起侧栏">≡</div>
+    </div>
+    <div class="gpu">
+      <span>GPU加速</span>
+      <span class="switch" id="gpuSwitch"></span>
+      <span class="on" id="gpuText">已开启</span>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-foot"><span id="verText">6.2.0</span> · 已激活</div>
+  </aside>
+
+  <!-- 主区 -->
+  <main class="main">
+    <div class="titlebar">
+      <h1 id="pageTitle">首页</h1>
+      <div class="winbtns">
+        <i title="最小化">—</i><i title="最大化">□</i><i title="关闭">✕</i>
+      </div>
+    </div>
+    <div class="noticebar" id="noticeBar">
+      <span>当前公告：<b>速剪已进入 8.5 的时代。所有的功能都加了使用教程。</b></span>
+      <span class="right">
+        <span>当前版本号：<b id="verText2">6.2.0</b></span>
+        <button class="pill-btn" id="checkUpdate">检查更新</button>
+      </span>
+    </div>
+    <div class="content" id="view"></div>
+  </main>
+</div>
+<div class="toast-wrap" id="toasts"></div>
+<div id="modalRoot"></div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,2615 @@
+﻿{
+  "depth": 0,
+  "type": "Window",
+  "name": "速剪AI智能剪辑软件",
+  "autoId": "",
+  "cls": "Window",
+  "x": 60,
+  "y": 30,
+  "w": 1600,
+  "h": 900,
+  "kids": [
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "速",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 90,
+      "y": 71,
+      "w": 18,
+      "h": 23,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "速剪AI",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 54,
+      "w": 113,
+      "h": 20,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "智能剪辑",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 76,
+      "w": 113,
+      "h": 14,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "GPU加速",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 129,
+      "y": 96,
+      "w": 41,
+      "h": 13,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "已开启",
+      "autoId": "GpuSwitchStatus",
+      "cls": "TextBlock",
+      "x": 212,
+      "y": 96,
+      "w": 30,
+      "h": 13,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "",
+      "autoId": "SidebarToggleBtn",
+      "cls": "Button",
+      "x": 260,
+      "y": 68,
+      "w": 28,
+      "h": 28,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 267,
+          "y": 75,
+          "w": 14,
+          "h": 14,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Pane",
+      "name": "",
+      "autoId": "",
+      "cls": "ScrollViewer",
+      "x": 60,
+      "y": 128,
+      "w": 240,
+      "h": 759,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 144,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "首页",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 143,
+          "w": 28,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "内容创作",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 188,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 220,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "短剧解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 219,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 260,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "影视解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 259,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 299,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "二创去重 · 剪映版",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 299,
+          "w": 110,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 339,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "二创去重 · 直出版",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 338,
+          "w": 110,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "永久会员专区",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 383,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 415,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量二创去重 [剪映版]",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 414,
+          "w": 139,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 455,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量二创去重 [直出版]",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 454,
+          "w": 139,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 495,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "批量生成短剧解说",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 494,
+          "w": 112,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "工具",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 538,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 570,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "常用工具",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 569,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "系统设置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 80,
+          "y": 614,
+          "w": 220,
+          "h": 14,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 646,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "AI模型配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 645,
+          "w": 70,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 686,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音管理",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 685,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 726,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "导出剪映配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 725,
+          "w": 84,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 765,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "字幕提取配置",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 765,
+          "w": 84,
+          "h": 17,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 83,
+          "y": 805,
+          "w": 16,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "演示功能",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 111,
+          "y": 804,
+          "w": 56,
+          "h": 18,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "ScrollBar",
+          "name": "",
+          "autoId": "VerticalScrollBar",
+          "cls": "ScrollBar",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Thumb",
+              "name": "",
+              "autoId": "",
+              "cls": "Thumb",
+              "x": 283,
+              "y": 237,
+              "w": 17,
+              "h": 470,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "PageDown",
+              "cls": "RepeatButton",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "PageUp",
+              "cls": "RepeatButton",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "ScrollBar",
+          "name": "",
+          "autoId": "HorizontalScrollBar",
+          "cls": "ScrollBar",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "6.2.0 · 已激活",
+      "autoId": "FooterVersionText",
+      "cls": "TextBlock",
+      "x": 80,
+      "y": 900,
+      "w": 200,
+      "h": 14,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "配音管理",
+      "autoId": "TxtPageTitle",
+      "cls": "TextBlock",
+      "x": 324,
+      "y": 49,
+      "w": 1220,
+      "h": 21,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "─",
+      "autoId": "",
+      "cls": "Button",
+      "x": 1544,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "─",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1557,
+          "y": 51,
+          "w": 10,
+          "h": 17,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "□",
+      "autoId": "BtnMaximize",
+      "cls": "Button",
+      "x": 1580,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "□",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1593,
+          "y": 51,
+          "w": 10,
+          "h": 17,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Button",
+      "name": "✕",
+      "autoId": "",
+      "cls": "Button",
+      "x": 1616,
+      "y": 42,
+      "w": 36,
+      "h": 36,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "✕",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1629,
+          "y": 52,
+          "w": 10,
+          "h": 15,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Custom",
+      "name": "",
+      "autoId": "",
+      "cls": "PeiyinPage",
+      "x": 300,
+      "y": 90,
+      "w": 1360,
+      "h": 840,
+      "kids": [
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "选择配音方式与配音员，输入文案一键生成配音。",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 328,
+          "y": 108,
+          "w": 1304,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音方式",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 349,
+          "y": 169,
+          "w": 60,
+          "h": 19,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "ComboBox",
+          "name": "",
+          "autoId": "PlatformComboBox",
+          "cls": "ComboBox",
+          "x": 421,
+          "y": 161,
+          "w": 170,
+          "h": 36,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "豆包语音合成，效果自然，仅需配置火山 APIKey。",
+          "autoId": "ModeDescText",
+          "cls": "TextBlock",
+          "x": 349,
+          "y": 221,
+          "w": 242,
+          "h": 36,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "",
+          "autoId": "ConfigToggleBtn",
+          "cls": "Button",
+          "x": 349,
+          "y": 271,
+          "w": 66,
+          "h": 16,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "参数配置",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 349,
+              "y": 271,
+              "w": 50,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 405,
+              "y": 274,
+              "w": 10,
+              "h": 10,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "APIKey",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "HuoshanApiKeyInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "打开配置教程",
+          "autoId": "TutorialLinkBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "保存",
+          "autoId": "SaveHuoshanConfigBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "AccessKey ID",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "AliyunAccessKeyIdInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "AccessKey Secret",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "AliyunAccessKeySecretInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "Appkey",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "AliyunAppkeyInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "打开配置教程",
+          "autoId": "AliyunTutorialLinkBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "保存",
+          "autoId": "SaveAliyunConfigBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "SecretId",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "TencentSecretIdInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "SecretKey",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "TencentSecretKeyInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "打开配置教程",
+          "autoId": "TencentTutorialLinkBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "保存",
+          "autoId": "SaveTencentConfigBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音员",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 349,
+          "y": 345,
+          "w": 45,
+          "h": 19,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "收藏的排前面",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 402,
+          "y": 347,
+          "w": 72,
+          "h": 15,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "VoiceSearchBox",
+          "cls": "TextBox",
+          "x": 349,
+          "y": 378,
+          "w": 242,
+          "h": 34,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Pane",
+              "name": "",
+              "autoId": "PART_ContentHost",
+              "cls": "ScrollViewer",
+              "x": 360,
+              "y": 387,
+              "w": 220,
+              "h": 16,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "ScrollBar",
+                  "name": "",
+                  "autoId": "VerticalScrollBar",
+                  "cls": "ScrollBar",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "ScrollBar",
+                  "name": "",
+                  "autoId": "HorizontalScrollBar",
+                  "cls": "ScrollBar",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "输入配音员名字搜索",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 360,
+          "y": 387,
+          "w": 231,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "List",
+          "name": "",
+          "autoId": "VoiceListBox",
+          "cls": "ListBox",
+          "x": 349,
+          "y": 422,
+          "w": 242,
+          "h": 463,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 423,
+              "w": 223,
+              "h": 54,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "小何 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 434,
+                  "w": 129,
+                  "h": 16,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 452,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 442,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 444,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 438,
+                  "w": 34,
+                  "h": 24,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 440,
+                      "w": 22,
+                      "h": 20,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 485,
+              "w": 223,
+              "h": 55,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "Vivi 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 496,
+                  "w": 129,
+                  "h": 17,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 515,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 505,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 507,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 500,
+                  "w": 34,
+                  "h": 25,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 502,
+                      "w": 22,
+                      "h": 21,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 548,
+              "w": 223,
+              "h": 54,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "清新女声 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 559,
+                  "w": 129,
+                  "h": 16,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 577,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 567,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 569,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 563,
+                  "w": 34,
+                  "h": 24,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 565,
+                      "w": 22,
+                      "h": 20,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 610,
+              "w": 223,
+              "h": 55,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "甜美小源 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 621,
+                  "w": 129,
+                  "h": 17,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 640,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 629,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 631,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 625,
+                  "w": 34,
+                  "h": 25,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 627,
+                      "w": 22,
+                      "h": 21,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 673,
+              "w": 223,
+              "h": 54,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "甜美桃子 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 684,
+                  "w": 129,
+                  "h": 16,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 702,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 692,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 694,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 688,
+                  "w": 34,
+                  "h": 24,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 690,
+                      "w": 22,
+                      "h": 20,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 735,
+              "w": 223,
+              "h": 55,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "爽快思思 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 746,
+                  "w": 129,
+                  "h": 17,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 765,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 754,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 756,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 750,
+                  "w": 34,
+                  "h": 25,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 752,
+                      "w": 22,
+                      "h": 21,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 798,
+              "w": 223,
+              "h": 54,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "邻家女孩 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 809,
+                  "w": 129,
+                  "h": 16,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 827,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 817,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 819,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 813,
+                  "w": 34,
+                  "h": 24,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 815,
+                      "w": 22,
+                      "h": 20,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 860,
+              "w": 223,
+              "h": 55,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "魅力女友 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 871,
+                  "w": 129,
+                  "h": 17,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 890,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 879,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 881,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 875,
+                  "w": 34,
+                  "h": 25,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 877,
+                      "w": 22,
+                      "h": 21,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            },
+            {
+              "depth": 3,
+              "type": "ListItem",
+              "name": "XinRuiSuJianAI.Views.VoiceItemVM",
+              "autoId": "",
+              "cls": "ListBoxItem",
+              "x": 350,
+              "y": 923,
+              "w": 223,
+              "h": 54,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "流畅女声 2.0",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 934,
+                  "w": 129,
+                  "h": 16,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Text",
+                  "name": "中文 · 支持30+语种识别",
+                  "autoId": "",
+                  "cls": "TextBlock",
+                  "x": 363,
+                  "y": 952,
+                  "w": 129,
+                  "h": 14,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 498,
+                  "y": 942,
+                  "w": 24,
+                  "h": 16,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 504,
+                      "y": 944,
+                      "w": 12,
+                      "h": 12,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "♥",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 526,
+                  "y": 938,
+                  "w": 34,
+                  "h": 24,
+                  "kids": [
+                    {
+                      "depth": 5,
+                      "type": "Text",
+                      "name": "♥",
+                      "autoId": "",
+                      "cls": "TextBlock",
+                      "x": 532,
+                      "y": 940,
+                      "w": 22,
+                      "h": 20,
+                      "kids": []
+                    }
+                  ]
+                },
+                {
+                  "depth": 4,
+                  "type": "Button",
+                  "name": "",
+                  "autoId": "",
+                  "cls": "Button",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音文案",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 161,
+          "w": 642,
+          "h": 19,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "DubContentTextBox",
+          "cls": "TextBox",
+          "x": 649,
+          "y": 194,
+          "w": 642,
+          "h": 411,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Pane",
+              "name": "",
+              "autoId": "PART_ContentHost",
+              "cls": "ScrollViewer",
+              "x": 649,
+              "y": 194,
+              "w": 642,
+              "h": 411,
+              "kids": [
+                {
+                  "depth": 4,
+                  "type": "ScrollBar",
+                  "name": "",
+                  "autoId": "VerticalScrollBar",
+                  "cls": "ScrollBar",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                },
+                {
+                  "depth": 4,
+                  "type": "ScrollBar",
+                  "name": "",
+                  "autoId": "HorizontalScrollBar",
+                  "cls": "ScrollBar",
+                  "x": 0,
+                  "y": 0,
+                  "w": 0,
+                  "h": 0,
+                  "kids": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音参数",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 663,
+          "w": 642,
+          "h": 19,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "语速",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 702,
+          "w": 50,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Slider",
+          "name": "",
+          "autoId": "SpeedSlider",
+          "cls": "Slider",
+          "x": 707,
+          "y": 698,
+          "w": 540,
+          "h": 24,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "DecreaseLarge",
+              "cls": "RepeatButton",
+              "x": 707,
+              "y": 702,
+              "w": 175,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "IncreaseLarge",
+              "cls": "RepeatButton",
+              "x": 898,
+              "y": 702,
+              "w": 349,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Thumb",
+              "name": "",
+              "autoId": "",
+              "cls": "Thumb",
+              "x": 882,
+              "y": 702,
+              "w": 16,
+              "h": 16,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "1.0",
+          "autoId": "SpeedValueText",
+          "cls": "TextBlock",
+          "x": 1255,
+          "y": 702,
+          "w": 36,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "语调",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 740,
+          "w": 50,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Slider",
+          "name": "",
+          "autoId": "PitchSlider",
+          "cls": "Slider",
+          "x": 707,
+          "y": 736,
+          "w": 540,
+          "h": 24,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "DecreaseLarge",
+              "cls": "RepeatButton",
+              "x": 707,
+              "y": 740,
+              "w": 175,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "IncreaseLarge",
+              "cls": "RepeatButton",
+              "x": 898,
+              "y": 740,
+              "w": 349,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Thumb",
+              "name": "",
+              "autoId": "",
+              "cls": "Thumb",
+              "x": 882,
+              "y": 740,
+              "w": 16,
+              "h": 16,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "1.0",
+          "autoId": "PitchValueText",
+          "cls": "TextBlock",
+          "x": 1255,
+          "y": 740,
+          "w": 36,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "音量",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 778,
+          "w": 50,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Slider",
+          "name": "",
+          "autoId": "VolumeSlider",
+          "cls": "Slider",
+          "x": 707,
+          "y": 774,
+          "w": 540,
+          "h": 24,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "DecreaseLarge",
+              "cls": "RepeatButton",
+              "x": 707,
+              "y": 778,
+              "w": 163,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Button",
+              "name": "",
+              "autoId": "IncreaseLarge",
+              "cls": "RepeatButton",
+              "x": 886,
+              "y": 778,
+              "w": 361,
+              "h": 16,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "Thumb",
+              "name": "",
+              "autoId": "",
+              "cls": "Thumb",
+              "x": 870,
+              "y": 778,
+              "w": 16,
+              "h": 16,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "1.0",
+          "autoId": "VolumeValueText",
+          "cls": "TextBlock",
+          "x": 1255,
+          "y": 778,
+          "w": 36,
+          "h": 16,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "情绪值",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "ComboBox",
+          "name": "",
+          "autoId": "EmoControlComboBox",
+          "cls": "ComboBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "生成配音",
+          "autoId": "GenerateBtn",
+          "cls": "Button",
+          "x": 649,
+          "y": 818,
+          "w": 642,
+          "h": 42,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "生成配音",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 942,
+              "y": 830,
+              "w": 56,
+              "h": 18,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "就绪",
+          "autoId": "StatusText",
+          "cls": "TextBlock",
+          "x": 649,
+          "y": 870,
+          "w": 642,
+          "h": 15,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "配音记录",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1349,
+          "y": 161,
+          "w": 60,
+          "h": 19,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "( 0 )",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 1417,
+          "y": 163,
+          "w": 23,
+          "h": 15,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Pane",
+          "name": "",
+          "autoId": "",
+          "cls": "ScrollViewer",
+          "x": 1349,
+          "y": 194,
+          "w": 262,
+          "h": 657,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "暂无音频文件",
+              "autoId": "EmptyListHint",
+              "cls": "TextBlock",
+              "x": 1441,
+              "y": 514,
+              "w": 78,
+              "h": 17,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "ScrollBar",
+              "name": "",
+              "autoId": "VerticalScrollBar",
+              "cls": "ScrollBar",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            },
+            {
+              "depth": 3,
+              "type": "ScrollBar",
+              "name": "",
+              "autoId": "HorizontalScrollBar",
+              "cls": "ScrollBar",
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "清除历史音频",
+          "autoId": "ClearHistoryBtn",
+          "cls": "Button",
+          "x": 1349,
+          "y": 851,
+          "w": 262,
+          "h": 34,
+          "kids": [
+            {
+              "depth": 3,
+              "type": "Text",
+              "name": "清除历史音频",
+              "autoId": "",
+              "cls": "TextBlock",
+              "x": 1444,
+              "y": 860,
+              "w": 72,
+              "h": 16,
+              "kids": []
+            }
+          ]
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "音色克隆",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "云端阿里克隆",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "导入音频 (.mp3)",
+          "autoId": "ImportAudioBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "声音名称",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "VoiceNameInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "提交克隆音色",
+          "autoId": "SubmitCloneBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "CosyVoice2 声音克隆",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "导入参考音频 (.wav/.mp3)",
+          "autoId": "CosyVoice2ImportAudioBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "推荐使用 5~8 秒清晰单人说话音频；超过 8 秒将自动裁剪为前 8 秒，不足 5 秒无法导入（过短或过长都会导致克隆声音漏字、错字）",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "声音名称",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "CosyVoice2VoiceNameInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Text",
+          "name": "参考音频文字（音频里说的内容）",
+          "autoId": "",
+          "cls": "TextBlock",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Edit",
+          "name": "",
+          "autoId": "CosyVoice2PromptTextInput",
+          "cls": "TextBox",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        },
+        {
+          "depth": 2,
+          "type": "Button",
+          "name": "提交克隆音色",
+          "autoId": "CosyVoice2SubmitCloneBtn",
+          "cls": "Button",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "kids": []
+        }
+      ]
+    },
+    {
+      "depth": 1,
+      "type": "Custom",
+      "name": "",
+      "autoId": "CreateProjectModal",
+      "cls": "CreateProductPage",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "正在启动GPU加速环境",
+      "autoId": "GpuLoadingText",
+      "cls": "TextBlock",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    },
+    {
+      "depth": 1,
+      "type": "Text",
+      "name": "请稍候...",
+      "autoId": "",
+      "cls": "TextBlock",
+      "x": 0,
+      "y": 0,
+      "w": 0,
+      "h": 0,
+      "kids": []
+    }
+  ]
+}

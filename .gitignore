@@ -1,0 +1,10 @@
+/target
+**/target
+*.log
+logs/
+dist/
+*.exe
+!scripts/*.exe
+.vscode/
+.idea/
+Cargo.lock.bak

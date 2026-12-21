@@ -1,0 +1,1147 @@
+// 速剪Rust 前端 —— 与原版 1:1 的页面与交互
+'use strict';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+const ICONS = {
+  home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/></svg>',
+  duanju: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="3.5" width="14" height="17" rx="2"/><path d="M16.5 10l5 2.6-5 2.6z" fill="currentColor" stroke="none"/></svg>',
+  yingshi: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="4.5" width="19" height="13" rx="2"/><path d="M8 20.5h8"/></svg>',
+  jianying: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="7" y="2.5" width="10" height="19" rx="2"/></svg>',
+  zhichu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3.5v13"/><path d="M7 9l5-5.5L17 9"/><path d="M4.5 20.5h15"/></svg>',
+  batch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="3.5" width="11" height="17" rx="2"/><rect x="14.5" y="7.5" width="7" height="13" rx="1.5"/></svg>',
+  batchplay: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="3.5" width="11" height="17" rx="2"/><path d="M13.5 10.5 21 13.8l-7.5 3.3z" fill="currentColor" stroke="none"/></svg>',
+  tool: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14.5 3.5l6 6-3 3-6-6z"/><path d="M11.5 9.5 4 17v3h3l7.5-7.5"/></svg>',
+  ai: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>',
+  voice: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/></svg>',
+  export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3.5v11"/><path d="M8 10.5l4 4 4-4"/><path d="M4.5 20.5h15"/></svg>',
+  sub: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M7 14h4M13.5 14h3.5"/></svg>'
+};
+
+const PAGES = [
+  { id: 'home', title: '首页', icon: 'home' },
+  { group: '内容创作' },
+  { id: 'duanju', title: '短剧解说', icon: 'duanju', profile: 'duanju', kind: 'single' },
+  { id: 'yingshi', title: '影视解说', icon: 'yingshi', profile: 'yingshi', kind: 'single' },
+  { id: 'quchong_jianying', title: '二创去重 · 剪映版', icon: 'jianying', profile: 'quchong_jianying', kind: 'single' },
+  { id: 'quchong_zhichu', title: '二创去重 · 直出版', icon: 'zhichu', profile: 'quchong_zhichu', kind: 'single' },
+  { group: '永久会员专区' },
+  { id: 'batch_jianying', title: '批量二创去重 [剪映版]', icon: 'batch', profile: 'batch_jianying', kind: 'batch' },
+  { id: 'batch_zhichu', title: '批量二创去重 [直出版]', icon: 'batch', profile: 'batch_zhichu', kind: 'batch' },
+  { id: 'batch_duanju', title: '批量生成短剧解说', icon: 'batchplay', profile: 'batch_duanju', kind: 'batch' },
+  { group: '工具' },
+  { id: 'tools', title: '常用工具', icon: 'tool' },
+  { group: '系统设置' },
+  { id: 'aimodel', title: 'AI模型配置', icon: 'ai' },
+  { id: 'voice', title: '配音管理', icon: 'voice' },
+  { id: 'jianyingcfg', title: '导出剪映配置', icon: 'export' },
+  { id: 'zimu', title: '字幕提取配置', icon: 'sub' }
+];
+
+const S = {
+  settings: null,
+  voices: [],
+  jobs: [],
+  files: [],
+  current: 'home',
+  machine: ''
+};
+
+// ------------------------------------------------------------------ 基础
+function toast(msg, type = '') {
+  const d = document.createElement('div');
+  d.className = 'toast ' + type;
+  d.textContent = msg;
+  $('#toasts').appendChild(d);
+  setTimeout(() => d.remove(), type === 'err' ? 5200 : 2600);
+}
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  };
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({ ok: false, error: '返回不是 JSON' }));
+  return j;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// 检查/单选/滑块小部件
+function chk(id, label, on, onChange) {
+  return `<label class="chk"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} onchange="${onChange}"><span class="box"></span>${label}</label>`;
+}
+function rad(name, val, label, cur, onchange) {
+  return `<label class="rad"><input type="radio" name="${name}" value="${val}" ${cur === val ? 'checked' : ''} onchange="${onchange}"><span class="dot"></span>${label}</label>`;
+}
+function slider(id, min, max, step, val, oninput, fmt = 'v => v.toFixed(2)') {
+  return `<input type="range" class="slider" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"
+    oninput="document.getElementById('${id}_v').textContent=(${fmt})(parseFloat(this.value)); ${oninput}">
+    <span class="slider-val" id="${id}_v">${(eval(fmt))(val)}</span>`;
+}
+
+// ------------------------------------------------------------------ 侧栏与路由
+function renderNav() {
+  const nav = $('#nav');
+  nav.innerHTML = PAGES.map(p => {
+    if (p.group) return `<div class="group-title">${p.group}</div>`;
+    return `<div class="nav-item ${p.id === S.current ? 'active' : ''}" data-id="${p.id}">
+      <span class="ico" style="width:16px;height:16px">${ICONS[p.icon] || ''}</span>
+      <span class="nav-label">${p.title}</span></div>`;
+  }).join('');
+  $$('.nav-item', nav).forEach(it => it.onclick = () => go(it.dataset.id));
+}
+
+function go(id) {
+  S.current = id;
+  const p = PAGES.find(x => x.id === id) || PAGES[0];
+  $('#pageTitle').textContent = p.title;
+  $('#noticeBar').style.display = id === 'home' ? 'flex' : 'none';
+  renderNav();
+  const v = $('#view');
+  v.classList.toggle('tight', false);
+  v.scrollTop = 0;
+  if (id === 'home') renderHome();
+  else if (p.profile) renderCreate(p);
+  else if (id === 'tools') renderTools();
+  else if (id === 'aimodel') renderAiModel();
+  else if (id === 'voice') renderVoice();
+  else if (id === 'jianyingcfg') renderJianyingCfg();
+  else if (id === 'zimu') renderZimu();
+}
+
+// ------------------------------------------------------------------ 首页
+function renderHome() {
+  const s = S.settings;
+  const t = s.task;
+  $('#view').innerHTML = `
+  <div class="banner">
+    <span class="t">新手必看，软件配置教程</span>
+    <span class="go" onclick="showGuide()">点击查看 ›</span>
+  </div>
+
+  <div class="card activate-card">
+    <div class="line"><span class="lbl">电脑编号</span><span class="machine-id">${esc(S.machine)}</span></div>
+    <div class="line">
+      <span class="lbl">激活卡密</span>
+      <input class="input" placeholder="已移除授权校验，无需卡密" disabled>
+      <button class="btn primary" disabled>激活</button>
+      <button class="btn ghost" disabled>解绑</button>
+    </div>
+    <div class="line">
+      <span class="lbl">算力AIKey</span>
+      <input class="input" id="apiKey" placeholder="填写你自己的 API Key（OpenAI 兼容）" value="${esc(s.api_key)}">
+      <button class="btn ghost" onclick="saveApiKey()">保存</button>
+      <span class="link" onclick="showApiHelp()">算力平台网站 ↗</span>
+    </div>
+  </div>
+
+  <div class="sec-head"><h2>常用功能</h2><span class="sub">选择功能开始创作</span></div>
+
+  <div class="fn-grid">
+    ${fnCard('短剧解说', '适合全平台', 'green', '导入一部短剧原片即可自动生成解说文案并匹配对应的画面。', [
+      { t: '单个创作', cls: 'primary', go: 'duanju' },
+      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_duanju' }])}
+    ${fnCard('二创去重（剪映版）', '适合百家平台', 'blue', '导入你要处理的爆款视频进行解说二创，自动修改解说文案配音后自动导出到剪映草稿。', [
+      { t: '单个创作', cls: 'primary', go: 'quchong_jianying' },
+      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_jianying' }])}
+    ${fnCard('二创去重（直出版）', '适合百家平台', 'blue', '导入你要处理的爆款视频进行解说二创，自动修改解说文案配音后，自动修改标题生成封面，并导出到你指定的目录。', [
+      { t: '单个创作', cls: 'primary', go: 'quchong_zhichu' },
+      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_zhichu' }])}
+    ${fnCard('影视解说', '适合全平台', 'green', '导入一部电影、电视剧或综艺的原片，软件会自动解析视频，然后根据你的要求和提示词，生成对应的解说文案。', [
+      { t: '立即创作', cls: 'primary', go: 'yingshi' }])}
+    ${fnCard('小工具中心', '常用工具', 'gray', '常用的一些小功能，比如下载无水印视频、批量提取文案等。', [
+      { t: '进入工具中心', cls: 'primary', go: 'tools' }])}
+  </div>
+
+  <div class="sec-head"><h2>任务队列</h2><span class="sub" id="jobCount"></span></div>
+  <div id="jobList"></div>
+  `;
+  renderJobs();
+}
+
+function fnCard(title, tag, tagCls, desc, btns) {
+  return `<div class="fn-card">
+    <div class="top"><h3>${title}</h3><span class="tag ${tagCls}">${tag}</span></div>
+    <p>${desc}</p>
+    <div class="fn-actions">${btns.map(b => `<button class="btn ${b.cls} sm" onclick="go('${b.go}')">${b.t}</button>`).join('')}</div>
+  </div>`;
+}
+
+function renderJobs() {
+  const el = $('#jobList');
+  if (!el) return;
+  const jobs = S.jobs || [];
+  $('#jobCount').textContent = jobs.length ? `共 ${jobs.length} 个` : '';
+  if (!jobs.length) {
+    el.innerHTML = `<div class="hint" style="padding:6px 2px">暂无任务。导入视频后点「开始处理」，这里会实时显示每一段耗时。</div>`;
+    return;
+  }
+  el.innerHTML = jobs.slice(0, 12).map(j => {
+    const st = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' }[j.status] || j.status;
+    const color = j.status === 'done' ? '#4ecb71' : j.status === 'error' ? '#ff6b6b' : '#7fb4ff';
+    return `<div class="job-card">
+      <div class="t"><span>${esc(j.input.split(/[\\/]/).pop())}</span>
+        <span class="st" style="color:${color}">${st} · ${esc(j.stage)}</span></div>
+      <div class="bar"><i style="width:${Math.round((j.pct || 0) * 100)}%"></i></div>
+      <div class="lg">${(j.logs || []).slice(-4).map(esc).join('<br>') || ''}</div>
+      ${j.output ? `<div class="out"><span class="link" onclick="openPath('${esc(j.output)}')">打开成片目录</span>
+        <span class="link" onclick="playFile('${esc(j.output)}')">播放</span>
+        ${(j.covers || []).length ? `<span class="link" onclick="openPath('${esc(j.covers[0])}')">打开封面</span>` : ''}</div>` : ''}
+      ${j.error ? `<div class="hint red" style="margin-top:6px">${esc(j.error).slice(0, 300)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+// ------------------------------------------------------------------ 创作页
+function profileMeta(profile) {
+  const m = {
+    duanju: { title: '短剧解说', jianying: true, batch: false, desc: '导入短剧原片，自动识别台词→改写解说→配音→字幕→成片/剪映草稿' },
+    yingshi: { title: '影视解说', jianying: true, batch: false, desc: '导入影视原片，自动解析剧情→生成解说文案→配音→成片' },
+    quchong_jianying: { title: '二创去重 · 剪映版', jianying: true, batch: false, desc: '爆款视频解说二创，产出剪映草稿，继续在剪映里精修' },
+    quchong_zhichu: { title: '二创去重 · 直出版', jianying: false, batch: false, desc: '爆款视频解说二创，直接导出成片 + 封面 + 标题' },
+    batch_jianying: { title: '批量二创去重 [剪映版]', jianying: true, batch: true, desc: '整目录批量处理，逐个产出剪映草稿' },
+    batch_zhichu: { title: '批量二创去重 [直出版]', jianying: false, batch: true, desc: '整目录批量处理，逐个导出成片 + 封面 + 标题' },
+    batch_duanju: { title: '批量生成短剧解说', jianying: true, batch: true, desc: '多个短剧文件夹按集数顺序批量生成解说' }
+  };
+  return m[profile] || m.quchong_zhichu;
+}
+
+function renderCreate(page) {
+  const s = S.settings, t = s.task, jy = s.jianying;
+  const meta = profileMeta(page.profile);
+  const isBatch = page.kind === 'batch';
+  const rewrite = t.rewrite_deep ? 'deep' : (t.rewrite_no_change ? 'no_change' : 'simple');
+  $('#view').innerHTML = `
+  <!-- 1 导入视频 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 导入视频</h3>
+      <span class="hint" style="margin-left:auto">${meta.desc}</span></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="pickFiles(${isBatch})">导入视频</button>
+        <button class="btn ghost" onclick="batchRename()">批量处理文件名</button>
+        <button class="btn red" onclick="clearFiles()">清空列表</button>
+      </div>
+      <table class="tbl">
+        <thead><tr>
+          <th style="width:34%">文件名</th><th>编码格式</th><th>视频信息</th>
+          <th>字幕信息</th><th>字幕分析</th><th>原字幕位置</th><th>水印遮挡</th><th>操作</th><th>任务状态</th>
+        </tr></thead>
+        <tbody id="fileRows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 2 任务设置 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 任务设置</h3></div>
+    <div class="card-body">
+      <div class="row" style="margin-top:4px">
+        ${chk('useModifyWenan', '是否修改文案', t.use_modify_wenan, "onTask('use_modify_wenan', this.checked)")}
+        <span class="hint" style="margin-left:8px">不勾选则不做配音/字幕/关键词/花字/BGM/标题/遮挡，只做扫光 + 画中画蒙版</span>
+      </div>
+
+      <div class="row">
+        <label class="k">文案改写：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${rad('rw', 'simple', '简单修改', rewrite, "onRewrite('simple')")}
+          ${rad('rw', 'deep', '深度修改', rewrite, "onRewrite('deep')")}
+          ${rad('rw', 'no_change', '不改写文案', rewrite, "onRewrite('no_change')")}
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k"></label>
+        <div class="grow" style="display:flex;gap:22px">
+          ${rad('keep', '1', '保留原片对话', t.keep_original ? '1' : '0', "onTask('keep_original', true)")}
+          ${rad('keep', '0', '不保留，全文进行解说', t.keep_original ? '1' : '0', "onTask('keep_original', false)")}
+        </div>
+      </div>
+
+      <div class="row" style="margin-left:88px">
+        ${chk('deepThink', '是否深度思考（生成会慢很多）', t.deep_think, "onTask('deep_think', this.checked)")}
+      </div>
+
+      <div class="row">
+        <label class="k">输出语言：</label>
+        <select class="input" style="width:190px" onchange="onTask('language_code', this.value)">
+          ${[['zh', '中文'], ['en', '英语'], ['ja', '日语']].map(([v, n]) =>
+    `<option value="${v}" ${t.language_code === v ? 'selected' : ''}>${n}</option>`).join('')}
+        </select>
+      </div>
+
+      <div class="row">
+        <label class="k">固定人声高度：</label>
+        <div class="grow">${slider('voiceVol', 0.5, 4, 0.1, t.voice_volume, "onTask('voice_volume', this.valueAsNumber)", 'v => v.toFixed(1)')}</div>
+      </div>
+
+      <div class="hr"></div>
+      <div class="row"><label class="k" style="width:auto;flex:none;color:#8a8a8a">字幕效果</label></div>
+      <div class="row">
+        <label class="k">字幕效果：</label>
+        <span class="hint">字体</span>
+        <select class="input" style="width:150px" onchange="onTask('sub_font_name', this.value)">
+          ${['默认随机', '微软雅黑', '黑体', '宋体', '楷体', '俊言体'].map(f =>
+      `<option ${t.sub_font_name === f ? 'selected' : ''}>${f}</option>`).join('')}
+        </select>
+        <span class="hint">大小</span>
+        <input class="input" type="number" style="width:64px" value="${t.sub_font_size}" onchange="onTask('sub_font_size', +this.value)">
+        <span class="hint">文字颜色</span>
+        <span class="color-chip" style="background:${t.sub_text_color}"><input type="color" value="${t.sub_text_color}" onchange="onTask('sub_text_color', this.value)"></span>
+        <span class="hint">外框颜色</span>
+        <span class="color-chip" style="background:${t.sub_border_color}"><input type="color" value="${t.sub_border_color}" onchange="onTask('sub_border_color', this.value)"></span>
+      </div>
+
+      <div class="row">
+        ${chk('useKeyword', '是否标记关键词', t.use_keyword, "onTask('use_keyword', this.checked)")}
+      </div>
+      <div class="row">
+        <label class="k">字体</label>
+        <select class="input" style="width:150px" onchange="onTask('kw_font_name', this.value)">
+          ${['默认随机', '微软雅黑', '黑体', '宋体', '楷体'].map(f =>
+        `<option ${t.kw_font_name === f ? 'selected' : ''}>${f}</option>`).join('')}
+        </select>
+        <span class="hint">大小</span>
+        <input class="input" type="number" style="width:64px" value="${t.kw_font_size}" onchange="onTask('kw_font_size', +this.value)">
+        <span class="hint">文字颜色</span>
+        <span class="color-chip" style="background:${t.kw_text_color}"><input type="color" value="${t.kw_text_color}" onchange="onTask('kw_text_color', this.value)"></span>
+        <span class="hint">外框颜色</span>
+        <span class="color-chip" style="background:${t.kw_border_color}"><input type="color" value="${t.kw_border_color}" onchange="onTask('kw_border_color', this.value)"></span>
+      </div>
+
+      <div class="row">
+        ${chk('useHuazi', '是否弹出花字（核心关键词逐字放大显示 + 音效）', t.use_huazi, "onTask('use_huazi', this.checked)")}
+      </div>
+
+      <div class="hr"></div>
+      <div class="row">
+        ${chk('useBgm', '是否自动匹配 BGM', t.use_bgm, "onTask('use_bgm', this.checked)")}
+      </div>
+      <div class="row" style="margin-left:0">
+        <span class="hint" style="margin-left:88px">匹配后单曲循环铺满，背景音量调低、低于 10 秒的曲子不用</span>
+      </div>
+      <div class="row"><span class="hint green" style="margin-left:88px" id="bgmState">BGM素材库已加载成功</span></div>
+      <div class="row">
+        <label class="k">BGM声音高度：</label>
+        <div class="grow">${slider('bgmVol', 0, 1, 0.05, t.bgm_volume, "onTask('bgm_volume', this.valueAsNumber)")}</div>
+      </div>
+
+      <div class="hr"></div>
+      <div class="row">
+        ${chk('maskOriginal', '是否遮挡原字幕', t.mask_original, "onTask('mask_original', this.checked)")}
+        <span class="hint" style="margin-left:8px">在下方素材表格中，逐条视频手动框选原字幕位置（得到 x/y/w/h）</span>
+      </div>
+
+      <div class="row">
+        ${chk('useDedup', '是否需要对单独画面进行去重', t.use_dedup, "onTask('use_dedup', this.checked)")}
+        <span class="hint" style="margin-left:8px">按解说分段独立处理，随机参数</span>
+      </div>
+      <div class="row" style="background:#1b1b1b;border:1px solid #2b2b2b;border-radius:6px;padding:8px 12px;gap:18px">
+        ${chk('d1', '缩放', t.dedup_scale, "onTask('dedup_scale', this.checked)")}
+        ${chk('d2', '旋转', t.dedup_rotate, "onTask('dedup_rotate', this.checked)")}
+        ${chk('d3', '翻转', t.dedup_flip, "onTask('dedup_flip', this.checked)")}
+        ${chk('d4', '亮度', t.dedup_brightness, "onTask('dedup_brightness', this.checked)")}
+        ${chk('d5', '对比度', t.dedup_contrast, "onTask('dedup_contrast', this.checked)")}
+        ${chk('d6', '锐化', t.dedup_sharpen, "onTask('dedup_sharpen', this.checked)")}
+      </div>
+
+      <div class="row" style="margin-top:16px">
+        ${chk('useSweep', '是否加扫光去重', t.use_sweep_light, "onTask('use_sweep_light', this.checked)")}
+        <span class="hint" style="margin-left:8px">合并成片后对整段视频加一道 45° 斜向扫光（非逐段）</span>
+      </div>
+
+      <div class="row" style="margin-top:16px">
+        ${chk('usePip', '是否需要画中画蒙版', t.use_pip_mask, "onTask('use_pip_mask', this.checked)")}
+        <span class="hint" style="margin-left:8px">素材拉伸铺满全屏作背景（黑底）；选中区域显示正片，其它区域显示素材去重</span>
+      </div>
+
+      <div class="hr"></div>
+      <div class="row">
+        ${chk('autoTitle', '是否生成新标题（AI 自动生成）', t.auto_title, "onTask('auto_title', this.checked)")}
+      </div>
+      <div class="row">
+        <label class="k">标题处理方式：</label>
+        <div class="grow" style="display:flex;gap:22px">
+          ${rad('titleFrom', '0', '根据原标题修改', t.title_from_content ? '1' : '0', "onTask('title_from_content', false)")}
+          ${rad('titleFrom', '1', '当前原文生成', t.title_from_content ? '1' : '0', "onTask('title_from_content', true)")}
+        </div>
+      </div>
+
+      <div class="row">
+        ${chk('autoCover', '是否生成封面', t.auto_cover, "onTask('auto_cover', this.checked)")}
+      </div>
+      <div class="row">
+        <label class="k">封面生成方式：</label>
+        <div class="grow" style="display:flex;gap:18px;flex-wrap:wrap">
+          ${rad('coverMode', 'frame', '首帧底图生成（无需算力）', (!t.cover_ai && !t.cover_title_only_ai) ? 'frame' : 'x', "onCoverMode('frame')")}
+          ${rad('coverMode', 'frame_ai', '首帧参考+标题AI生成（需要算力）', (t.cover_ai && !t.cover_title_only_ai) ? 'frame_ai' : 'x', "onCoverMode('frame_ai')")}
+          ${rad('coverMode', 'title_ai', '根据标题AI生成（需要算力）', t.cover_title_only_ai ? 'title_ai' : 'x', "onCoverMode('title_ai')")}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">封面尺寸：</label>
+        <div class="grow" style="display:flex;gap:18px">
+          ${chk('c169', '16:9', t.cover169, "onTask('cover169', this.checked)")}
+          ${chk('c916', '9:16', t.cover916, "onTask('cover916', this.checked)")}
+          ${chk('c11', '1:1', t.cover11, "onTask('cover11', this.checked)")}
+          ${chk('c43', '4:3', t.cover43, "onTask('cover43', this.checked)")}
+          ${chk('c34', '3:4', t.cover34, "onTask('cover34', this.checked)")}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">封面标题文字：</label>
+        <button class="btn ghost sm" onclick="addCoverLine()">点击添加一行</button>
+      </div>
+      <div class="row"><span class="hint" style="margin-left:88px">左对齐、底部留安全距离。点击「添加一行」可切换一段式/二段式/三段式；背景颜色可留空。</span></div>
+      ${t.cover_title_line_settings.map((l, i) => `
+      <div class="row">
+        <label class="k">第${i + 1}行</label>
+        <span class="hint">字体</span>
+        <input class="input" style="width:120px" value="${esc(l.font_name)}" onchange="onCoverLine(${i},'font_name',this.value)">
+        <span class="hint">文字颜色</span>
+        <span class="color-chip" style="background:${l.text_color}"><input type="color" value="${l.text_color}" onchange="onCoverLine(${i},'text_color',this.value)"></span>
+        <span class="hint">外框颜色</span>
+        <span class="color-chip" style="background:${l.border_color}"><input type="color" value="${l.border_color}" onchange="onCoverLine(${i},'border_color',this.value)"></span>
+        <span class="hint">背景颜色</span>
+        <span class="color-chip" style="background:${l.bg_color || '#000000'}"><input type="color" value="${l.bg_color || '#000000'}" onchange="onCoverLine(${i},'bg_color',this.value)"></span>
+        <span class="hint">${l.bg_color ? '' : '无'}</span>
+      </div>`).join('')}
+
+      <div class="hr"></div>
+      <div class="row"><label class="k" style="width:auto;flex:none;color:#8a8a8a">保存路径</label></div>
+      <div class="row">
+        <label class="k">输出目录：</label>
+        <input class="input" id="outDir" value="${esc(t.output_path)}" onchange="onTask('output_path', this.value)">
+        <button class="btn ghost" onclick="pickDir('outDir','output_path')">浏览</button>
+      </div>
+      <div class="row" style="gap:10px;margin-top:18px">
+        <button class="btn ghost" style="height:38px;padding:0 22px" onclick="saveTask()">保存配置</button>
+        <button class="btn primary" style="height:38px;padding:0 30px" onclick="startTask('${page.profile}')">
+          ${isBatch ? '开始批量处理' : '开始创作'}</button>
+        <span class="hint" id="taskHint">${meta.jianying ? '本次将同时导出剪映草稿' : '本次直接导出成片'}</span>
+      </div>
+    </div>
+  </section>`;
+  renderFileRows();
+}
+
+function toggleCard(head) {
+  head.classList.toggle('collapsed');
+  const body = head.nextElementSibling;
+  if (body) body.style.display = head.classList.contains('collapsed') ? 'none' : '';
+}
+
+function renderFileRows() {
+  const tb = $('#fileRows');
+  if (!tb) return;
+  if (!S.files.length) {
+    tb.innerHTML = `<tr><td colspan="9" class="empty">暂无文件，点「导入视频」选择，或直接选一个文件夹批量导入</td></tr>`;
+    return;
+  }
+  tb.innerHTML = S.files.map((f, i) => `<tr>
+    <td title="${esc(f.path)}">${esc(f.name)}</td>
+    <td>${esc(f.codec || '-')}</td>
+    <td>${esc(f.brief || '-')}</td>
+    <td>${f.subs || '-'}</td>
+    <td>${f.subs ? '已分析' : '待分析'}</td>
+    <td>${f.mask ? `${f.mask.x},${f.mask.y},${f.mask.w},${f.mask.h}` : '未设置'}</td>
+    <td>${f.maskBlur ? '模糊' : '无'}</td>
+    <td><span class="link" onclick="probeFile(${i})">探测</span> ·
+        <span class="link" onclick="removeFile(${i})">移除</span></td>
+    <td>${esc(f.status || '待处理')}</td>
+  </tr>`).join('');
+}
+
+// ------------------------------------------------------------------ 常用工具
+const TOOLS = [
+  { g: '自媒体相关', items: [
+    { n: '批量提取无水印视频', d: '粘贴视频分享链接，批量解析并下载无水印视频', c: 'blue', ic: '⤓', k: 'dl' },
+    { n: '批量提取短视频文案', d: '导入短视频，批量提取其中的文案并导出 TXT 文件', c: 'green', ic: '▤', k: 'text' },
+    { n: '批量提取视频字幕', d: '导入视频，批量识别语音并生成 SRT 字幕或 TXT 文本', c: 'cyan', ic: '▣', k: 'sub' },
+    { n: '批量无痕处理移动水印', d: '导入视频，AI 无痕去除画面中的移动水印及字幕', c: 'yellow', ic: '⌗', k: 'wm' },
+    { n: '三联图封面制作', d: '导入 16:9 封面图，一键裁剪为三张 3:4 抖音封面', c: 'purple', ic: '▥', k: 'triple' },
+    { n: '批量对视频进行画质增强', d: '导入多个视频，AI 批量进行画质增强处理', c: 'purple', ic: '◈', k: 'qual' }
+  ]},
+  { g: '短剧相关', items: [
+    { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'merge' },
+    { n: '短剧生成开头', d: '导入正片，AI 生成狗血开头解说剧本并拼接导出剪映', c: 'blue', ic: '❝', k: 'opening' },
+    { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' }
+  ]},
+  { g: 'AI相关', items: [
+    { n: '文案改写', d: '把原始台词改写成可直接朗读的解说稿', c: 'blue', ic: '✎', k: 'rewrite' },
+    { n: 'AI 生成标题', d: '根据文案生成带钩子的短视频标题', c: 'green', ic: '★', k: 'title' },
+    { n: '字幕分行', d: '按「字幕最多字数」把长文案切成一句一行', c: 'cyan', ic: '≡', k: 'split' }
+  ]}
+];
+
+function renderTools() {
+  $('#view').innerHTML = TOOLS.map(g => `
+    <div class="tool-group">
+      <h2>${g.g}</h2>
+      <div class="tool-grid">
+        ${g.items.map(t => `<div class="tool-card">
+          <div class="ic" style="background:${icBg(t.c)};color:${icFg(t.c)}">${t.ic}</div>
+          <h4>${t.n}</h4><p>${t.d}</p>
+          <button class="btn ${t.c}" onclick="useTool('${t.k}','${t.n}')">使用</button>
+        </div>`).join('')}
+      </div>
+    </div>`).join('');
+}
+function icBg(c) {
+  return { blue: '#14263e', green: '#13291c', cyan: '#0d2b31', yellow: '#33270c', purple: '#221a3a', red: '#33181a' }[c] || '#242424';
+}
+function icFg(c) {
+  return { blue: '#4d9cf5', green: '#3ddc84', cyan: '#3ad9e8', yellow: '#f0b83c', purple: '#9d7bff', red: '#ff6b6b' }[c] || '#bbb';
+}
+
+// ------------------------------------------------------------------ AI 模型配置
+function renderAiModel() {
+  const m = S.settings.models;
+  const rows = [
+    ['search_bg', '联网搜索背景信息'], ['plot', '分析剧情'], ['script', '生成文案'],
+    ['match_shot', '匹配画面'], ['find_shot', '寻找画面'], ['huazi_sfx', '匹配花字音效'],
+    ['rewrite_analysis', '一键改写分析'], ['translate', '翻译模型'], ['video_analysis', '视频画面分析模型']
+  ];
+  $('#view').innerHTML = `
+  <div class="setting-wrap">
+    <div class="setting-title">AI模型配置</div>
+    <div class="setting-sub">为每个功能模块单独指定 AI 模型，修改后即时生效。</div>
+    <div class="setting-panel">
+      ${rows.map(([k, n]) => `<div class="model-row">
+        <span class="name">${n}</span>
+        <input class="input" id="m_${k}" value="${esc(m[k].model)}">
+        <button class="btn ghost" onclick="switchModel('${k}')">切换模型</button>
+      </div>`).join('')}
+      <div class="row" style="margin-top:14px">
+        <button class="btn primary" style="padding:0 30px" onclick="saveModels()">保存配置</button>
+        <span class="hint" style="margin-left:12px">接口地址与 Key 在首页「算力AIKey」里配置（OpenAI 兼容）</span>
+      </div>
+    </div>
+  </div>`;
+}
+function switchModel(k) {
+  const cur = $('#m_' + k).value;
+  const v = prompt('输入模型名（当前：' + cur + '）\n例如 deepseek-chat / qwen-max / gpt-4o-mini', cur);
+  if (v) $('#m_' + k).value = v.trim();
+}
+async function saveModels() {
+  const keys = ['search_bg', 'plot', 'script', 'match_shot', 'find_shot', 'huazi_sfx', 'rewrite_analysis', 'translate', 'video_analysis'];
+  const models = {};
+  keys.forEach(k => models[k] = { label: '', model: $('#m_' + k).value.trim() });
+  const r = await api('/api/settings', { models });
+  if (r.ok) { S.settings = r.settings; toast('模型配置已保存', 'ok'); } else toast(r.error || '保存失败', 'err');
+}
+
+// ------------------------------------------------------------------ 配音管理
+function renderVoice() {
+  const s = S.settings, t = s.task;
+  const list = S.voices.length ? S.voices : [];
+  $('#view').innerHTML = `
+  <div class="setting-sub" style="margin:0 0 12px">选择配音方式与配音员，输入文案一键生成配音。</div>
+  <div class="voice-wrap">
+    <div>
+      <div class="panel">
+        <div class="row" style="margin:0">
+          <span style="color:#b8b8b8;font-size:13px">配音方式</span>
+          <select class="input" style="flex:1" onchange="onTask('voice_platform', this.value)">
+            ${['火山配音', '本机 CosyVoice'].map(p => `<option ${t.voice_platform === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+        </div>
+        <div class="hint" style="margin:10px 0 0;line-height:1.7">
+          ${t.voice_platform === '火山配音'
+      ? '豆包语音合成，效果自然，仅需配置火山 APIKey。'
+      : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音。'}
+        </div>
+        <div style="margin-top:10px"><span class="link" onclick="voiceParams()">参数配置 ⌄</span></div>
+      </div>
+
+      <div class="panel" style="margin-top:12px">
+        <h3>配音员 <span class="hint">收藏的排前面</span></h3>
+        <input class="input" placeholder="输入配音员名字搜索" style="width:100%" oninput="filterVoice(this.value)">
+        <div class="voice-list" id="voiceList">
+          ${list.map(v => voiceItem(v, t.voice_name)).join('') || '<div class="hint">未加载到配音员列表</div>'}
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="panel">
+        <h3>配音文案</h3>
+        <textarea class="input" id="ttsText" style="width:100%;height:398px" placeholder="粘贴或输入要配音的文案，一句一行最好"></textarea>
+        <div style="margin-top:14px">
+          <h3>配音参数</h3>
+          <div class="row"><label class="k">语速</label><div class="grow">${slider('spd', 0.5, 2, 0.05, t.speed, "onTask('speed', this.valueAsNumber)")}</div></div>
+          <div class="row"><label class="k">语调</label><div class="grow">${slider('pit', 0.5, 2, 0.05, t.pitch, "onTask('pitch', this.valueAsNumber)")}</div></div>
+          <div class="row"><label class="k">音量</label><div class="grow">${slider('vol', 0.2, 2, 0.05, t.volume, "onTask('volume', this.valueAsNumber)")}</div></div>
+        </div>
+        <button class="btn grad wide" style="margin-top:14px" onclick="genVoice()">生成配音</button>
+        <div class="status-line" id="ttsStatus">就绪</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="panel" style="display:flex;flex-direction:column;height:100%">
+        <h3>配音记录 <span class="hint" id="recCount">(0)</span></h3>
+        <div class="rec-list" id="recList"><div class="rec-empty">暂无音频文件</div></div>
+        <button class="btn red-outline wide" style="margin-top:10px" onclick="clearRecs()">清除历史音频</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function voiceItem(v, sel) {
+  return `<div class="voice-item ${v.name === sel ? 'sel' : ''}" onclick="chooseVoice('${esc(v.name)}')">
+    <div style="flex:1;min-width:0">
+      <div class="vn">${esc(v.name)}</div>
+      <div class="vd">${esc(v.desc)}</div>
+    </div>
+    <div class="act">
+      <span title="试听" onclick="event.stopPropagation();tryVoice('${esc(v.name)}')">▶</span>
+      <span class="fav on" title="收藏">♥</span>
+    </div>
+  </div>`;
+}
+
+function filterVoice(q) {
+  const list = S.voices.filter(v => !q || v.name.includes(q) || v.code.includes(q));
+  $('#voiceList').innerHTML = list.map(v => voiceItem(v, S.settings.task.voice_name)).join('');
+}
+function chooseVoice(name) {
+  const v = S.voices.find(x => x.name === name);
+  onTask('voice_name', name);
+  if (v) onTask('voice_code', v.code);
+  $$('.voice-item').forEach(e => e.classList.toggle('sel', e.querySelector('.vn').textContent === name));
+}
+async function tryVoice(name) {
+  setStatus('正在试听…');
+  const r = await api('/api/tts', { text: '这是配音试听，效果自然不自然听了就知道。', voice: name });
+  if (!r.ok) { setStatus('试听失败'); toast(r.error, 'err'); return; }
+  const a = new Audio(r.url);
+  a.play();
+  addRec(r.url, name);
+  setStatus('试听完成 · ' + Math.round(r.bytes / 1024) + ' KB · ' + r.ms + ' ms');
+}
+async function genVoice() {
+  const text = $('#ttsText').value.trim();
+  if (!text) { toast('请先输入配音文案', 'err'); return; }
+  setStatus('正在生成配音…');
+  const lines = await api('/api/tool', { tool: 'split_lines', text, max_chars: S.settings.jianying.sub_max_chars });
+  let okCount = 0, lastUrl = '';
+  for (const line of (lines.lines || [text])) {
+    const r = await api('/api/tts', { text: line });
+    if (r.ok) { okCount++; lastUrl = r.url; } else { toast(r.error, 'err'); break; }
+    setStatus(`已生成 ${okCount}/${(lines.lines || []).length} 句`);
+  }
+  if (lastUrl) addRec(lastUrl, S.settings.task.voice_name);
+  setStatus(`生成完成：${okCount} 句`);
+}
+function setStatus(t) { const e = $('#ttsStatus'); if (e) e.textContent = t; }
+function addRec(url, voice) {
+  const box = $('#recList');
+  if (!box) return;
+  const empty = box.querySelector('.rec-empty');
+  if (empty) empty.remove();
+  const d = document.createElement('div');
+  d.className = 'rec-item';
+  d.innerHTML = `<div style="flex:1;min-width:0"><div>${esc(voice)}</div>
+    <div class="hint">${new Date().toLocaleTimeString()}</div></div><audio controls src="${url}"></audio>`;
+  box.prepend(d);
+  $('#recCount').textContent = `(${box.querySelectorAll('.rec-item').length})`;
+}
+function clearRecs() {
+  const box = $('#recList');
+  box.innerHTML = '<div class="rec-empty">暂无音频文件</div>';
+  $('#recCount').textContent = '(0)';
+  toast('已清除记录（磁盘文件保留在 work/tts）');
+}
+function voiceParams() {
+  const s = S.settings;
+  showModal('配音参数配置', `
+    <div class="row"><label class="k">火山 AppID</label><input class="input grow" id="vApp" value="${esc(s.volcano_tts_app_id)}"></div>
+    <div class="row"><label class="k">火山 Token</label><input class="input grow" id="vTok" value="${esc(s.volcano_tts_token)}"></div>
+    <div class="row"><label class="k">Cluster</label><input class="input grow" id="vClu" value="${esc(s.volcano_cluster || 'volcano_tts')}"></div>
+    <div class="hr"></div>
+    <div class="row"><label class="k">本机配音地址</label><input class="input grow" id="vUrl" value="${esc(s.tts_url)}"></div>
+    <div class="row"><label class="k">参考音 wav</label><input class="input grow" id="vRef" value="${esc(s.voice_ref_wav || '')}" placeholder="3~10 秒干净人声"><button class="btn ghost" onclick="pickFileInto('vRef',false,[])">选择</button></div>
+    <div class="hint">参考音只在「本机 CosyVoice」配音方式下生效；火山配音只需 AppID/Token。</div>
+  `, [
+    { t: '保存', cls: 'primary', fn: async () => {
+        const patch = {
+          volcanoTtsAppId: $('#vApp').value.trim(), volcanoTtsToken: $('#vTok').value.trim(),
+          volcanoCluster: $('#vClu').value.trim(), ttsUrl: $('#vUrl').value.trim()
+        };
+        const r = await api('/api/settings', patch);
+        const r2 = await api('/api/config', { voice_ref_wav: $('#vRef').value.trim() });
+        if (r.ok) { S.settings = r.settings; closeModal(); toast('参数已保存', 'ok'); }
+        else toast(r.error, 'err');
+      } }
+  ]);
+}
+
+// ------------------------------------------------------------------ 导出剪映配置
+function renderJianyingCfg() {
+  const jy = S.settings.jianying;
+  $('#view').innerHTML = `
+  <div class="setting-wrap">
+    <div class="setting-title">配置剪映导出设置模板</div>
+    <div class="setting-sub">配置导出参数，保存为默认模板</div>
+    <div class="setting-panel">
+      <div class="row">
+        <label class="k" style="width:74px">剪映目录</label>
+        <input class="input grow" id="jyDir" value="${esc(jy.jianying_dir)}">
+        <button class="btn ghost" onclick="pickDir('jyDir',null,'jianying_dir')">浏览</button>
+      </div>
+      <div class="row"><span class="link" style="margin-left:74px" onclick="jyHelp()">如何设置剪映目录？点击查看教程</span></div>
+
+      <div class="row">${chk('usePack', '是否需要草稿包装', jy.use_packaging, "onJy('use_packaging', this.checked)")}</div>
+
+      <div class="setting-panel" style="background:#1c1c1c;margin-top:6px">
+        <div style="color:#d6d6d6;font-size:13px;margin:6px 0 10px">1. 字幕效果</div>
+        <div class="row"><label class="k">字体选择</label>
+          <select class="input grow" onchange="onJy('sub_font', this.value)">
+            ${['默认', '俊言体', '微软雅黑', '黑体', '宋体'].map(f => `<option ${((jy.sub_font || '俊言体') === f) ? 'selected' : ''}>${f}</option>`).join('')}
+          </select></div>
+        <div class="row"><label class="k">字体大小</label><input class="input" style="width:90px" type="number" value="${jy.sub_font_size}" onchange="onJy('sub_font_size', +this.value)"></div>
+        <div class="row"><label class="k">入场动画</label>
+          <select class="input grow" onchange="onJy('sub_in_anim', this.value)">
+            ${['无动画', '淡入', '放大', '向上滑入'].map(x => `<option ${((jy.sub_in_anim || '无动画') === x) ? 'selected' : ''}>${x}</option>`).join('')}
+          </select></div>
+        <div class="row"><label class="k">出场动画</label>
+          <select class="input grow" onchange="onJy('sub_out_anim', this.value)">
+            ${['无动画', '淡出', '缩小', '向下滑出'].map(x => `<option ${((jy.sub_out_anim || '无动画') === x) ? 'selected' : ''}>${x}</option>`).join('')}
+          </select></div>
+        <div class="row"><label class="k">文字颜色</label>
+          <span class="color-chip" style="background:${jy.sub_text_color}"><input type="color" value="${jy.sub_text_color}" onchange="onJy('sub_text_color', this.value)"></span>
+          <span class="hint">${jy.sub_text_color}</span></div>
+        <div class="row"><label class="k">外框颜色</label>
+          <span class="color-chip" style="background:${jy.sub_border_color}"><input type="color" value="${jy.sub_border_color}" onchange="onJy('sub_border_color', this.value)"></span>
+          <span class="hint">${jy.sub_border_color}</span></div>
+        <div class="hr"></div>
+        <div class="row">${chk('jyKw', '是否标记出关键词', jy.use_keyword, "onJy('use_keyword', this.checked)")}</div>
+        <div class="row">${chk('jyHz', '是否弹出花字', jy.use_huazi, "onJy('use_huazi', this.checked)")}</div>
+      </div>
+
+      <div class="row" style="margin-top:16px">${chk('jyBgm', '自动匹配BGM', jy.use_bgm, "onJy('use_bgm', this.checked)")}</div>
+      <div class="setting-panel" style="background:#1c1c1c">
+        <div style="color:#d6d6d6;font-size:13px;margin:6px 0 10px">3. BGM 背景音乐</div>
+        <div class="row"><label class="k">选择BGM</label>
+          <select class="input grow" onchange="onJy('bgm_index', +this.value)">
+            <option value="0" ${jy.bgm_index === 0 ? 'selected' : ''}>AI自动挑选</option>
+            <option value="1" ${jy.bgm_index === 1 ? 'selected' : ''}>随机</option>
+            <option value="2" ${jy.bgm_index === 2 ? 'selected' : ''}>不添加</option>
+          </select></div>
+        <div class="row"><label class="k">背景声强度</label>
+          <div class="grow">${slider('bgmDb', -30, 0, 0.1, jy.bgm_volume_db, "onJy('bgm_volume_db', this.valueAsNumber)", 'v => v.toFixed(1) + " dB"')}</div></div>
+      </div>
+
+      <div class="row" style="margin-top:14px">
+        <label class="k">配音结尾停顿</label>
+        <input class="input" style="width:90px" type="number" value="${jy.end_padding_ms}" onchange="onJy('end_padding_ms', +this.value)">
+        <span class="hint">毫秒</span>
+      </div>
+      <div class="row">
+        <label class="k">字幕导出最多字数</label>
+        <input class="input" style="width:90px" type="number" value="${jy.sub_max_chars}" onchange="onJy('sub_max_chars', +this.value)">
+        <span class="hint">字</span>
+      </div>
+
+      <button class="btn primary wide" style="margin-top:16px" onclick="saveJy()">保存配置</button>
+    </div>
+  </div>`;
+}
+
+function jyHelp() {
+  showModal('如何设置剪映目录', `
+    <div class="hint" style="line-height:1.9">
+      1. 打开剪映专业版 → 设置 → 草稿位置，复制那个目录（例如：<br>
+      <code style="color:#9fd0ff">C:\\Users\\你的用户名\\AppData\\Local\\JianyingPro\\User Data\\Projects\\com.lveditor.draft</code>）<br>
+      2. 粘到「剪映目录」里，点「保存配置」。<br>
+      3. 之后每个成片都会在这个目录下新建一个草稿文件夹（内含 draft_content.json），剪映里直接可见。<br><br>
+      提示：本软件只写草稿文件，不会改动剪映本体；草稿目录不存在时会自动创建。
+    </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+}
+
+// ------------------------------------------------------------------ 字幕提取配置
+function renderZimu() {
+  const s = S.settings;
+  $('#view').innerHTML = `
+  <div class="setting-wrap">
+    <div class="setting-title">字幕提取配置</div>
+    <div class="setting-sub">选择字幕提取方式：本机电脑本地识别，或调用火山引擎云端识别。</div>
+    <div class="setting-panel">
+      <div class="row"><label class="k" style="width:74px">提取方式</label>
+        <div class="grow" style="display:flex;gap:26px">
+          ${rad('subSrc', 'local', '本机电脑提取', s.subtitle_source === 'local' ? 'local' : 'x', "onTask('subtitle_source','local')")}
+          ${rad('subSrc', 'volcano', '火山字幕提取', s.subtitle_source === 'volcano' ? 'volcano' : 'x', "onTask('subtitle_source','volcano')")}
+        </div>
+      </div>
+      <div class="row"><label class="k">本机识别地址</label>
+        <input class="input grow" value="${esc(s.whisper_url)}" onchange="onTask('whisper_url', this.value)">
+        <button class="btn ghost" onclick="testService('whisper')">测试</button>
+      </div>
+      <div class="row"><label class="k">火山 AppID</label>
+        <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTask('volcano_app_id', this.value)">
+      </div>
+      <div class="row"><label class="k">火山 Token</label>
+        <input class="input grow" value="${esc(s.volcano_token)}" onchange="onTask('volcano_token', this.value)">
+      </div>
+      <div class="hint" style="margin-left:74px">未配置火山凭据时，识别会自动回退到「本机电脑提取」。</div>
+      <button class="btn primary" style="margin-top:16px;padding:0 30px" onclick="saveZimu()">保存</button>
+    </div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ 设置写回
+async function onTask(key, val) {
+  const r = await api('/api/settings', { task: { [key]: val } });
+  if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
+}
+async function onJy(key, val) {
+  const r = await api('/api/settings', { jianying: { [key]: val } });
+  if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
+}
+async function onRewrite(mode) {
+  await api('/api/settings', {
+    task: { use_modify_wenan: true, rewrite_deep: mode === 'deep', rewrite_no_change: mode === 'no_change' }
+  }).then(r => { if (r.ok) S.settings = r.settings; });
+}
+async function onCoverMode(mode) {
+  const patch = {
+    cover_ai: mode === 'frame_ai',
+    cover_title_only_ai: mode === 'title_ai'
+  };
+  const r = await api('/api/settings', { task: patch });
+  if (r.ok) S.settings = r.settings;
+}
+async function onCoverLine(i, key, val) {
+  const lines = S.settings.task.cover_title_line_settings.slice();
+  while (lines.length <= i) lines.push({ font_name: '默认', text_color: '#FFFFFF', border_color: '#000000', bg_color: '' });
+  const map = { font_name: 'FontName', text_color: 'TextColor', border_color: 'BorderColor', bg_color: 'BgColor' };
+  lines[i] = { ...lines[i], [key]: val };
+  const r = await api('/api/settings', { task: { cover_title_line_settings: lines } });
+  if (r.ok) S.settings = r.settings;
+}
+async function addCoverLine() {
+  const n = (S.settings.task.cover_title_line_settings.length % 3) + 1;
+  const r = await api('/api/settings', { task: { cover_title_lines: n } });
+  if (r.ok) { S.settings = r.settings; renderCreate(PAGES.find(p => p.id === S.current)); }
+}
+async function saveTask() {
+  const r = await api('/api/settings', { task: S.settings.task });
+  if (r.ok) { S.settings = r.settings; toast('任务配置已保存', 'ok'); } else toast(r.error, 'err');
+}
+async function saveJy() {
+  const r = await api('/api/settings', { jianying: S.settings.jianying });
+  if (r.ok) { S.settings = r.settings; toast('剪映导出模板已保存', 'ok'); } else toast(r.error, 'err');
+}
+async function saveZimu() {
+  const r = await api('/api/settings', { subtitle_source: S.settings.subtitle_source });
+  if (r.ok) { S.settings = r.settings; toast('已保存', 'ok'); } else toast(r.error, 'err');
+}
+async function saveApiKey() {
+  const v = $('#apiKey').value.trim();
+  const r = await api('/api/settings', { api_key: v });
+  if (r.ok) { S.settings = r.settings; toast('API Key 已保存', 'ok'); } else toast(r.error, 'err');
+}
+async function testService(which) {
+  const r = await api('/api/doctor', {});
+  const items = r.items || [];
+  const hit = items.find(i => which === 'whisper' ? i.name.includes('字幕识别') : true);
+  toast(hit ? `${hit.name}: ${hit.ok ? '在线' : '离线'} · ${hit.detail}` : '测试完成', hit && hit.ok ? 'ok' : 'err');
+}
+
+// ------------------------------------------------------------------ 文件选择
+let pickerMode = { multi: false, cb: null, kind: 'video', target: null, key: null };
+function pickFiles(multi) {
+  pickerMode = { multi, kind: 'video', cb: null, target: null, key: null };
+  showBrowser(prevDir || '', true);
+}
+function pickFileInto(targetId, multi, accept, key = null) {
+  pickerMode = { multi, kind: 'video', cb: null, target: targetId, key };
+  showBrowser(prevDir || '', multi);
+}
+function pickDir(targetId, taskKey, jyKey = null) {
+  showBrowser(prevDir || '', false, true, targetId, taskKey, jyKey);
+}
+let prevDir = '';
+
+async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey = null, jyKey = null) {
+  const r = await api('/api/browse', { path: dir || '', kind: pickerMode.kind });
+  if (!r.ok) { toast(r.error, 'err'); return; }
+  prevDir = r.path;
+  const crumb = `<div class="hint" style="margin-bottom:8px">${esc(r.path)}</div>`;
+  const drives = (r.drives || []).map(d => `<span class="path-item" onclick="showBrowser('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
+  const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="showBrowser('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
+  const files = (r.files || []).map(f => `<div class="path-item" onclick="choosePath('${esc(joinPath(r.path, f.name)).replace(/\\/g, '\\\\')}', ${multi})">
+      ${dirMode ? '🗂' : '🎬'} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
+  showModal(dirMode ? '选择目录' : '选择视频', `
+    ${crumb}
+    <div class="row" style="margin:0 0 8px">
+      <button class="btn ghost sm" onclick="showBrowser('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
+      ${dirMode ? `<button class="btn primary sm" onclick="choosePath('${esc(r.path).replace(/\\/g, '\\\\')}', false)">选择当前目录</button>` : ''}
+    </div>
+    <div class="path-list">${drives}${dirs}${files || '<div class="path-item">（空）</div>'}</div>
+    ${dirMode ? '' : '<div class="hint" style="margin-top:8px">多选请按顺序点击；每点一个就加入列表。</div>'}
+  `, [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
+}
+function joinPath(a, b) {
+  return a.endsWith('\\') ? a + b : a + '\\' + b;
+}
+function fmtSize(n) {
+  if (!n) return '';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < 3) { v /= 1024; i++; }
+  return v.toFixed(i ? 1 : 0) + u[i];
+}
+function choosePath(p, multi) {
+  if (pickerMode.target) {
+    const el = document.getElementById(pickerMode.target);
+    if (el) el.value = p;
+    if (pickerMode.key) onTask(pickerMode.key, p);
+    closeModal();
+    return;
+  }
+  const name = p.split('\\').pop();
+  if (!S.files.find(f => f.path === p)) {
+    S.files.push({ path: p, name, status: '待处理' });
+  }
+  renderFileRows();
+  if (!multi) { closeModal(); }
+  probeFile(S.files.length - 1);
+}
+
+async function probeFile(i) {
+  const f = S.files[i];
+  if (!f) return;
+  const r = await api('/api/probe', { path: f.path });
+  if (r.ok) {
+    f.brief = r.brief;
+    f.codec = r.info.vcodec + (r.info.acodec ? '/' + r.info.acodec : '');
+    f.status = '已探测';
+  } else {
+    f.status = '探测失败';
+    toast(r.error, 'err');
+  }
+  renderFileRows();
+}
+function removeFile(i) { S.files.splice(i, 1); renderFileRows(); }
+function clearFiles() { S.files = []; renderFileRows(); }
+function batchRename() {
+  showModal('批量处理文件名', `
+    <div class="row"><label class="k">前缀</label><input class="input grow" id="rnPrefix" placeholder="例如 短剧01"></div>
+    <div class="row"><label class="k">起始序号</label><input class="input" id="rnStart" type="number" value="1" style="width:100px"></div>
+    <div class="hint">只改列表里显示的名字（用于成片命名参考），不会重命名磁盘文件。</div>
+  `, [
+    { t: '确定', cls: 'primary', fn: () => {
+        const pre = $('#rnPrefix').value.trim() || 'video';
+        let n = parseInt($('#rnStart').value || '1', 10);
+        S.files.forEach(f => { f.name = `${pre}_${String(n++).padStart(3, '0')}.mp4`; });
+        renderFileRows();
+        closeModal();
+      } },
+    { t: '取消', cls: 'ghost', fn: closeModal }
+  ]);
+}
+
+// ------------------------------------------------------------------ 开始任务
+async function startTask(profile) {
+  if (!S.files.length) { toast('请先导入视频', 'err'); return; }
+  const jianying = profileMeta(profile).jianying;
+  const r = await api('/api/task', {
+    inputs: S.files.map(f => f.path),
+    profile,
+    export_jianying: jianying
+  });
+  if (!r.ok) { toast(r.error, 'err'); return; }
+  toast(`已提交 ${r.count} 个任务`, 'ok');
+  S.files.forEach(f => f.status = '已提交');
+  renderFileRows();
+  pollJobs();
+}
+
+async function pollJobs() {
+  const r = await api('/api/state');
+  if (r.ok) {
+    S.jobs = r.jobs || [];
+    if (S.current === 'home') renderJobs();
+  }
+  setTimeout(pollJobs, 1500);
+}
+
+// ------------------------------------------------------------------ 工具调用
+function useTool(kind, name) {
+  const need = {
+    text: { input: true, hint: '选择视频，自动抽音识别 → 导出 TXT' },
+    sub: { input: true, hint: '选择视频，识别后生成 SRT + TXT' },
+    triple: { input: true, hint: '选择一张 16:9 封面图' },
+    qual: { input: true, hint: '选择视频，按 2 倍超分增强画质' },
+    wm: { input: true, hint: '选择视频并给出水印区域（像素）' },
+    merge: { multi: true, hint: '按顺序选择要合并的视频（多选）' },
+    rewrite: { text: true, hint: '粘贴原始台词，选改写强度' },
+    title: { text: true, hint: '粘贴文案，生成标题' },
+    split: { text: true, hint: '粘贴长文案，按字数分行' },
+    opening: { none: true },
+    chat: { none: true },
+    dl: { none: true }
+  }[kind] || {};
+
+  if (need.none) {
+    showModal(name, `<div class="hint" style="line-height:1.9">
+      这个功能依赖外部服务，当前版本未接入：<br>
+      · 「批量提取无水印视频」需要解析分享链接的第三方接口（原版走厂商云端）<br>
+      · 「短剧生成开头 / 短剧 AI 对话」需要大模型多轮对话 + 分镜规划<br><br>
+      已实现并可用的同类能力：提取文案、提取字幕、合并短剧、三联图、画质增强、去水印、文案改写、生成标题、字幕分行。<br>
+      配置好 API Key（首页算力AIKey）后，「文案改写 / 生成标题」即可直接用。
+    </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+    return;
+  }
+
+  showModal(name, `
+    <div class="hint" style="margin-bottom:10px">${need.hint || ''}</div>
+    ${need.input || need.multi ? `
+      <div class="row"><label class="k">文件</label>
+        <input class="input grow" id="toolPath" placeholder="点右侧选择">
+        <button class="btn ghost" onclick="pickToolFiles(${need.multi ? 'true' : 'false'})">选择</button>
+      </div>
+      <div id="multiList" class="hint"></div>` : ''}
+    ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>
+      <div class="row"><label class="k">改写强度</label>
+        <select class="input" id="toolMode" style="width:200px">
+          <option value="simple">简单修改</option><option value="deep">深度修改</option><option value="no_change">不改写</option>
+        </select></div>` : ''}
+    ${kind === 'wm' ? `<div class="row"><label class="k">水印区域</label>
+        <input class="input" id="wmX" placeholder="x" style="width:70px" value="0">
+        <input class="input" id="wmY" placeholder="y" style="width:70px" value="0">
+        <input class="input" id="wmW" placeholder="w" style="width:70px" value="300">
+        <input class="input" id="wmH" placeholder="h" style="width:70px" value="120"></div>` : ''}
+    ${kind === 'qual' ? `<div class="row"><label class="k">放大倍数</label>
+        <select class="input" id="qualScale" style="width:120px"><option>2</option><option>1</option></select></div>` : ''}
+    <div id="toolResult" style="margin-top:10px"></div>
+  `, [
+    { t: '开始', cls: 'primary', fn: () => runTool(kind) },
+    { t: '关闭', cls: 'ghost', fn: closeModal }
+  ]);
+}
+
+let toolFiles = [];
+function pickToolFiles(multi) {
+  toolFiles = [];
+  pickerMode = { multi: true, kind: 'video', cb: null, target: null, key: null, tool: true };
+  showBrowser(prevDir || '', true);
+}
+async function runTool(kind) {
+  const MAP = { triple: 'triple_cover', qual: 'quality', wm: 'watermark', split: 'split_lines' };
+  if (MAP[kind]) kind = MAP[kind];
+  const out = $('#toolResult');
+  out.innerHTML = '<span class="hint">处理中…</span>';
+  const path = $('#toolPath') ? $('#toolPath').value.trim() : '';
+  const text = $('#toolText') ? $('#toolText').value : '';
+  let body = { tool: kind, input: path, text };
+  if (kind === 'watermark') {
+    body.regions = [{
+      x: +$('#wmX').value || 0, y: +$('#wmY').value || 0,
+      w: +$('#wmW').value || 300, h: +$('#wmH').value || 120
+    }];
+  }
+  if (kind === 'quality') body.scale = +$('#qualScale').value || 2;
+  if (kind === 'rewrite') body.mode = $('#toolMode').value;
+  if (kind === 'split_lines') body.max_chars = S.settings.jianying.sub_max_chars;
+  if (kind === 'merge') body.inputs = toolFiles.length ? toolFiles : (path ? [path] : []);
+  if (kind === 'text' || kind === 'sub') {
+    const r = await api('/api/asr', { path });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    out.innerHTML = `<div class="hint green">识别完成（${r.segments.length} 段）</div>
+      <textarea class="input" style="width:100%;height:150px;margin-top:8px">${esc(r.text)}</textarea>
+      <div class="row"><span class="link" onclick="window.open('${r.srt_url}')">下载 SRT</span>
+      <span class="link" onclick="window.open('${r.txt_url}')">下载 TXT</span></div>`;
+    return;
+  }
+  const r = await api('/api/tool', body);
+  if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+  if (r.text) {
+    out.innerHTML = `<textarea class="input" style="width:100%;height:180px">${esc(r.text)}</textarea>`;
+    return;
+  }
+  if (r.title) { out.innerHTML = `<div style="font-size:15px;color:#fff">${esc(r.title)}</div>`; return; }
+  if (r.lines) {
+    out.innerHTML = `<div class="hint">共 ${r.count} 行</div>
+      <textarea class="input" style="width:100%;height:180px">${esc(r.lines.join('\n'))}</textarea>`;
+    return;
+  }
+  if (r.urls) {
+    out.innerHTML = `<div class="hint green">已生成 ${r.urls.length} 张</div>
+      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+      ${r.urls.map(u => `<img src="${u}" style="width:120px;border-radius:6px;border:1px solid #333">`).join('')}</div>`;
+    return;
+  }
+  if (r.url) {
+    out.innerHTML = `<div class="hint green">完成</div>
+      <div class="row"><span class="link" onclick="openPath('${esc(r.file)}')">打开目录</span>
+      <span class="link" onclick="window.open('${r.url}')">打开文件</span></div>`;
+    if (/\.(jpg|png)$/i.test(r.file || '')) out.innerHTML += `<img src="${r.url}" style="max-width:100%;border-radius:6px;margin-top:8px">`;
+    if (/\.mp4$/i.test(r.file || '')) out.innerHTML += `<video src="${r.url}" controls style="max-width:100%;border-radius:6px;margin-top:8px"></video>`;
+    return;
+  }
+  out.innerHTML = '<span class="hint">完成</span>';
+}
+
+// ------------------------------------------------------------------ 弹层 / 通用
+function showModal(title, body, buttons = []) {
+  $('#modalRoot').innerHTML = `<div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal">
+      <div class="modal-head"><h3>${esc(title)}</h3><span class="x" onclick="closeModal()">✕</span></div>
+      <div class="modal-body">${body}</div>
+      <div class="modal-foot">${buttons.map((b, i) => `<button class="btn ${b.cls}" data-i="${i}">${b.t}</button>`).join('')}</div>
+    </div></div>`;
+  $$('.modal-foot .btn').forEach((el, i) => el.onclick = buttons[i].fn);
+}
+function closeModal() { $('#modalRoot').innerHTML = ''; }
+
+function openPath(p) { api('/api/open', { path: p }); }
+function playFile(p) { window.open('/api/file?path=' + encodeURIComponent(p)); }
+
+function showGuide() {
+  showModal('软件配置教程', `<div class="hint" style="line-height:2">
+    1. 首页「算力AIKey」填自己的 API Key（OpenAI 兼容，如 deepseek / 通义 / 本地 vLLM）。<br>
+    2. 「系统设置 → AI模型配置」给每个环节指定模型名。<br>
+    3. 「系统设置 → 配音管理 → 参数配置」填火山 AppID/Token（或用本机 CosyVoice 参考音）。<br>
+    4. 「系统设置 → 导出剪映配置」填剪映草稿目录（要剪映草稿就填，要直出可不填）。<br>
+    5. 「系统设置 → 字幕提取配置」选本机识别或火山识别。<br>
+    6. 回到首页或创作页导入视频 → 调参数 → 开始处理。<br><br>
+    全程无授权、无机器码、无联网校验；换电脑直接拷程序即可用。
+  </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+}
+function showApiHelp() {
+  showModal('算力平台 / 自有 API', `<div class="hint" style="line-height:2">
+    这里填的是「文案模型」的 OpenAI 兼容接口：<br>
+    · base：形如 <code style="color:#9fd0ff">https://api.deepseek.com/v1</code><br>
+    · key：对应平台的 API Key<br>
+    只要兼容 <code>/chat/completions</code> 即可，本地 Ollama / vLLM 也支持（base 填 http://127.0.0.1:11434/v1 之类）。<br><br>
+    配音与字幕识别是独立通道：火山（云端）或本机服务，见「系统设置」。
+  </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+}
+
+// ------------------------------------------------------------------ 启动
+async function boot() {
+  const r = await api('/api/state');
+  if (!r.ok) { toast('后端未就绪', 'err'); return; }
+  S.settings = r.settings;
+  S.voices = r.voices || [];
+  S.jobs = r.jobs || [];
+  S.machine = r.machine || '';
+  $('#verText').textContent = r.version;
+  $('#verText2').textContent = r.version;
+  $('#gpuSwitch').style.background = '#2ecc71';
+  renderNav();
+  go('home');
+  $('#collapseBtn').onclick = () => $('#sidebar').classList.toggle('collapsed');
+  $('#checkUpdate').onclick = () => toast('当前已是最新版本（本地版无联网更新）');
+  pollJobs();
+}
+
+boot();

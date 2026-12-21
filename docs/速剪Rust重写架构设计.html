@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>速剪Rust · 完全重写总体架构设计</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700;900&display=swap">
+<style>
+:root{
+  --bg:#0b0a09; --bg2:#12100e; --panel:#1a1714; --panel2:#211d19;
+  --line:#2e2822; --line2:#3d352c;
+  --txt:#f2ece4; --txt2:#a89a89; --txt3:#6f6355;
+  --acc:#ff6b3d; --acc2:#f59e0b; --rust:#ce422b;
+  --blue:#4d7cfe; --cyan:#22d3ee; --green:#34d399; --violet:#a78bfa;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  background:radial-gradient(1100px 560px at 12% -8%,rgba(255,107,61,.14),transparent 60%),
+             radial-gradient(900px 500px at 88% 2%,rgba(245,158,11,.09),transparent 55%),
+             var(--bg);
+  color:var(--txt);font-family:"Noto Sans SC",-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-size:14px;line-height:1.68;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1380px;margin:0 auto;padding:0 30px 90px}
+.top{position:sticky;top:0;z-index:60;backdrop-filter:blur(14px);background:rgba(11,10,9,.8);border-bottom:1px solid var(--line)}
+.top-in{max-width:1380px;margin:0 auto;padding:12px 30px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px}
+.logo{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--rust),var(--acc2));
+  display:grid;place-items:center;font-size:13px;font-weight:900;color:#fff}
+.nav{display:flex;gap:3px;margin-left:auto;flex-wrap:wrap}
+.nav a{color:var(--txt2);text-decoration:none;font-size:12.5px;padding:5px 10px;border-radius:8px;transition:.18s}
+.nav a:hover{color:#fff;background:var(--panel2)}
+
+.hero{padding:62px 0 36px}
+.tag{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--acc2);
+  border:1px solid rgba(245,158,11,.32);background:rgba(245,158,11,.08);padding:4px 12px;border-radius:999px}
+.hero h1{font-size:40px;line-height:1.22;font-weight:900;margin:18px 0 14px;letter-spacing:-.6px}
+.hero h1 em{font-style:normal;background:linear-gradient(100deg,var(--acc),var(--acc2) 55%,#ffe0b0);
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:var(--txt2);max-width:880px;font-size:14.5px}
+.goal{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin-top:30px}
+.gcard{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
+  border-radius:14px;padding:16px 17px;position:relative;overflow:hidden}
+.gcard::after{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:linear-gradient(90deg,var(--acc),var(--acc2),transparent)}
+.gcard h4{font-size:13px;color:var(--txt2);font-weight:500;margin-bottom:6px}
+.gcard b{font-size:19px;font-weight:800;letter-spacing:-.3px;display:block;line-height:1.35}
+.gcard span{font-size:11.5px;color:var(--txt3);display:block;margin-top:4px}
+
+section{padding:52px 0 0}
+.sec-h{display:flex;align-items:flex-end;gap:13px;margin-bottom:6px;flex-wrap:wrap}
+.sec-h h2{font-size:21px;font-weight:800;letter-spacing:-.2px}
+.sec-h .idx{font-family:ui-monospace,monospace;font-size:11.5px;color:var(--acc);
+  border:1px solid rgba(255,107,61,.4);padding:2px 8px;border-radius:6px}
+.sec-h p{color:var(--txt3);font-size:12.5px;margin-left:auto}
+.lead{color:var(--txt2);font-size:13.5px;max-width:960px;margin-bottom:22px}
+.lead b{color:var(--txt)}
+.note{border-left:2px solid var(--acc);background:rgba(255,107,61,.07);padding:11px 15px;
+  border-radius:0 10px 10px 0;font-size:12.5px;color:var(--txt2);margin:16px 0}
+.note b{color:var(--txt)}
+
+/* 架构层 */
+.layers{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:18px;
+  overflow:hidden;background:var(--bg2)}
+.layer{display:grid;grid-template-columns:196px 1fr;border-bottom:1px solid var(--line)}
+.layer:last-child{border-bottom:0}
+.lay-name{padding:18px;border-right:1px solid var(--line);display:flex;flex-direction:column;
+  gap:4px;justify-content:center;background:linear-gradient(180deg,rgba(255,255,255,.025),transparent)}
+.lay-name .code{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--txt3);letter-spacing:1px}
+.lay-name .cn{font-size:14.5px;font-weight:700}
+.lay-name .en{font-size:10.5px;color:var(--txt3);font-family:ui-monospace,monospace}
+.lay-body{padding:14px 16px;display:flex;flex-wrap:wrap;gap:8px;align-content:center}
+.node{background:var(--panel);border:1px solid var(--line2);border-radius:10px;padding:8px 12px;
+  font-size:12.5px;display:flex;flex-direction:column;gap:1px;transition:.16s}
+.node:hover{transform:translateY(-1px);border-color:rgba(255,107,61,.5);background:var(--panel2)}
+.node small{font-size:10.5px;color:var(--txt3);font-family:ui-monospace,monospace}
+.node.hl{border-color:rgba(255,107,61,.5);background:rgba(255,107,61,.09)}
+.node.py{border-color:rgba(52,211,153,.42);background:rgba(52,211,153,.08)}
+.node.cloud{border-color:rgba(34,211,238,.38);background:rgba(34,211,238,.07)}
+.node.new{border-color:rgba(167,139,250,.45);background:rgba(167,139,250,.09)}
+
+/* 目录树 */
+.tree{background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:20px 22px;
+  font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12.3px;line-height:1.85;
+  overflow-x:auto;white-space:pre;color:var(--txt2)}
+.tree .d{color:var(--acc2);font-weight:600}
+.tree .f{color:var(--txt)}
+.tree .c{color:var(--txt3)}
+.tree .k{color:var(--violet)}
+
+/* 管线 */
+.pipe{display:flex;flex-direction:column;gap:10px}
+.pstage{display:grid;grid-template-columns:64px 1fr auto;gap:14px;align-items:center;
+  background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px}
+.pstage .pid{font-family:ui-monospace,monospace;font-size:15px;font-weight:800;color:var(--acc);
+  text-align:center;border-right:1px solid var(--line);padding-right:10px}
+.pstage h5{font-size:13.5px;margin-bottom:2px}
+.pstage p{font-size:12px;color:var(--txt3)}
+.pstage .outs{font-size:11px;font-family:ui-monospace,monospace;color:var(--txt3);text-align:right;white-space:nowrap}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px}
+.cmpbox{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--panel)}
+.cmpbox.bad{border-color:rgba(251,113,133,.35);background:rgba(251,113,133,.05)}
+.cmpbox.good{border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.05)}
+.cmpbox h4{font-size:12.5px;color:var(--txt2);margin-bottom:8px}
+.cmpbox b{font-size:22px;font-weight:800}
+.cmpbox ul{margin:8px 0 0 16px;font-size:12px;color:var(--txt2)}
+
+/* 并发 */
+.lanes{display:flex;flex-direction:column;gap:9px}
+.lane{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:center;
+  background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 14px}
+.lane .lname{font-size:12.5px;font-weight:600;display:flex;flex-direction:column;gap:1px}
+.lane .lname small{font-size:10.5px;color:var(--txt3);font-family:ui-monospace,monospace}
+.slots{display:flex;gap:5px;flex-wrap:wrap}
+.slot{width:26px;height:22px;border-radius:5px;background:#171310;border:1px solid var(--line2);
+  font-size:9.5px;display:grid;place-items:center;color:var(--txt3)}
+.slot.on{background:linear-gradient(180deg,rgba(255,107,61,.9),rgba(206,66,43,.9));color:#fff;border-color:transparent;font-weight:700}
+.slot.on.g{background:linear-gradient(180deg,rgba(52,211,153,.9),rgba(16,185,129,.9))}
+.slot.on.b{background:linear-gradient(180deg,rgba(77,124,254,.9),rgba(37,99,235,.9))}
+
+/* 复刻流水线 */
+.repro{display:flex;gap:8px;flex-wrap:wrap}
+.rstep{flex:1 1 170px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:13px 14px}
+.rstep .rn{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--acc2)}
+.rstep h5{font-size:13px;margin:3px 0 5px}
+.rstep p{font-size:11.5px;color:var(--txt3);line-height:1.55}
+.ra{display:flex;align-items:center;color:var(--line2);font-size:15px}
+
+/* 表格 */
+table{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--panel);
+  border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{padding:9px 13px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:var(--panel2);color:var(--txt2);font-weight:500;font-size:11.5px;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:rgba(255,255,255,.016)}
+td.n{font-family:ui-monospace,monospace;font-size:11.5px;color:var(--txt2);white-space:nowrap}
+td.c{text-align:center}
+.pill{display:inline-block;font-size:10px;padding:1px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--txt3);white-space:nowrap}
+.pill.p0{color:#fca5a5;border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.1)}
+.pill.p1{color:#fdba74;border-color:rgba(251,146,60,.4);background:rgba(251,146,60,.1)}
+.pill.p2{color:#93c5fd;border-color:rgba(96,165,250,.4);background:rgba(96,165,250,.1)}
+.pill.p3{color:var(--txt3)}
+.pill.gpu{color:var(--violet);border-color:rgba(167,139,250,.4);background:rgba(167,139,250,.1)}
+
+/* 里程碑 */
+.miles{position:relative;padding-left:26px}
+.miles::before{content:"";position:absolute;left:7px;top:6px;bottom:6px;width:1px;background:var(--line2)}
+.mile{position:relative;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);
+  border-radius:12px;padding:13px 16px}
+.mile::before{content:"";position:absolute;left:-23px;top:18px;width:9px;height:9px;border-radius:50%;
+  background:var(--acc);box-shadow:0 0 0 3px rgba(255,107,61,.18)}
+.mile h4{font-size:13.5px;margin-bottom:4px;display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.mile .dur{font-size:11px;font-family:ui-monospace,monospace;color:var(--acc2)}
+.mile p{font-size:12px;color:var(--txt2)}
+.mile .out{font-size:11.5px;color:var(--txt3);margin-top:5px}
+
+/* 决策 */
+.dec{display:grid;gap:11px}
+.dcard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.dcard h4{font-size:13px;margin-bottom:6px;display:flex;gap:8px;align-items:center}
+.dcard h4 .no{font-family:ui-monospace,monospace;color:var(--acc);font-size:11px}
+.dcard p{font-size:12px;color:var(--txt2)}
+.opts{display:flex;gap:7px;flex-wrap:wrap;margin-top:8px}
+.opt{font-size:11.5px;padding:4px 11px;border-radius:8px;border:1px solid var(--line2);color:var(--txt2)}
+.opt.rec{border-color:rgba(52,211,153,.5);background:rgba(52,211,153,.1);color:#a7f3d0}
+
+footer{margin-top:60px;padding-top:20px;border-top:1px solid var(--line);color:var(--txt3);
+  font-size:11.5px;display:flex;gap:12px;flex-wrap:wrap}
+@media(max-width:1000px){
+  .goal{grid-template-columns:repeat(2,1fr)}
+  .layer{grid-template-columns:1fr}
+  .lay-name{border-right:0;border-bottom:1px solid var(--line);flex-direction:row;gap:9px;align-items:center}
+  .cmp{grid-template-columns:1fr}
+  .lane,.pstage{grid-template-columns:1fr}
+  .hero h1{font-size:28px}
+  .pstage .outs{text-align:left}
+}
+</style>
+</head>
+<body>
+
+<div class="top"><div class="top-in">
+  <div class="brand"><div class="logo">R</div>速剪Rust · 架构设计</div>
+  <nav class="nav">
+    <a href="#arch">总体架构</a>
+    <a href="#tree">工程结构</a>
+    <a href="#pipe">处理管线</a>
+    <a href="#conc">并发模型</a>
+    <a href="#ui">界面复刻</a>
+    <a href="#matrix">81 页矩阵</a>
+    <a href="#miles">里程碑</a>
+    <a href="#decide">待确认</a>
+  </nav>
+</div></div>
+
+<div class="wrap">
+
+<header class="hero">
+  <span class="tag">开工前设计稿 · 待你确认后开始编码</span>
+  <h1>用 Rust <em>完全重写</em>速剪AI<br>功能 1:1、界面 1:1、单 exe 分发</h1>
+  <p>目标目录 <b style="color:var(--acc2)">E:\BaiduNetdiskDownload\速剪AI\速剪Rust</b>。C# 的 97,376 行不是照抄进 Rust，
+    而是按"外壳 / 页面 / 管线 / 能力 / 云"重新切分：Rust 承担全部逻辑与编解码，Python 只保留模型推理，
+    界面用 WebView2 复刻 WPF 视觉，逐页截图比对验收。</p>
+
+  <div class="goal">
+    <div class="gcard"><h4>功能一致</h4><b>81 页 + 2 窗体</b><span>逐页签收，含被漏掉的 14 页带货模块</span></div>
+    <div class="gcard"><h4>界面一致</h4><b>控件树自动导出</b><span>从旧程序 dump 坐标/颜色/字号，非手抄</span></div>
+    <div class="gcard"><h4>性能目标</h4><b>端到端 ≤ 55%</b><span>单趟滤镜图 + NVDEC + 模型常驻</span></div>
+    <div class="gcard"><h4>交付形态</h4><b>1 个 exe</b><span>WebView2 用系统自带，无需装运行时</span></div>
+  </div>
+</header>
+
+<!-- 01 总体架构 -->
+<section id="arch">
+  <div class="sec-h"><span class="idx">01</span><h2>总体架构</h2><p>六层，纵向是依赖方向，横向是并列模块</p></div>
+  <p class="lead">与原版最大的结构差别：<b>原版把流程写进页面 code-behind</b>，新架构把流程抽成独立的 <b>sj-pipeline</b> 阶段机，
+    页面只发命令、收事件。这样"同样的流程"既能给界面用，也能给无头 CLI / 服务器用——批量跑 1000 条不需要开窗口。</p>
+
+  <div class="layers">
+    <div class="layer">
+      <div class="lay-name"><span class="code">L1</span><span class="cn">外壳层</span><span class="en">Shell</span></div>
+      <div class="lay-body">
+        <div class="node">sj-desktop<small>Tauri 2 · WebView2 · 单实例 · 无自更新</small></div>
+        <div class="node">窗口与菜单<small>13 项侧栏 · 标题栏 · 托盘</small></div>
+        <div class="node">页面路由<small>PageKey → 路由表（对应 GetPage 的 switch）</small></div>
+        <div class="node">模态窗<small>ModalDialog / PageHostWindow</small></div>
+        <div class="node">崩溃捕获<small>panic hook → crash.log</small></div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="lay-name"><span class="code">L2</span><span class="cn">界面层</span><span class="en">UI · 81 pages</span></div>
+      <div class="lay-body">
+        <div class="node">13 个一级页<small>src/pages/*  · 与侧栏一一对应</small></div>
+        <div class="node">25 个工具页<small>tools/*</small></div>
+        <div class="node">6 个批量页<small>batch/*</small></div>
+        <div class="node">14 个带货页<small>product/* · 原版遗漏模块</small></div>
+        <div class="node">9 个复用组件<small>播放器 · 音色选择 · 进度环 · 字幕弹窗</small></div>
+        <div class="node">设计令牌<small>tokens.css：从 BAML 提取的颜色/字号/间距</small></div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="lay-name"><span class="code">L3</span><span class="cn">契约层</span><span class="en">IPC</span></div>
+      <div class="lay-body">
+        <div class="node hl">sj-ipc<small>命令 + 事件 · serde · ts-rs 生成 TS 类型</small></div>
+        <div class="node">命令<small>invoke("job.start", …) 一次性请求</small></div>
+        <div class="node">事件<small>job.progress / service.log / perf.tick 流式推送</small></div>
+        <div class="node">类型同源<small>Rust 结构体 = TS interface，改一处两边同步</small></div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="lay-name"><span class="code">L4</span><span class="cn">核心域</span><span class="en">Rust crates</span></div>
+      <div class="lay-body">
+        <div class="node hl">sj-pipeline<small>五段阶段机 · 断点续跑 · 单趟滤镜</small></div>
+        <div class="node hl">sj-sched<small>GPU 串行 / 编码并行 · 队列持久化</small></div>
+        <div class="node">sj-media<small>ffprobe · ffmpeg 构建器 · 硬件探测 · 进度解析</small></div>
+        <div class="node">sj-core<small>Project/Job/Shot/Subtitle/Voice 领域模型</small></div>
+        <div class="node">sj-llm<small>多 provider · 分片重试 · 结果缓存</small></div>
+        <div class="node">sj-jianying<small>draft_content.json · 素材映射</small></div>
+        <div class="node">sj-store<small>SQLite：项目/任务/历史/设置</small></div>
+        <div class="node">sj-config<small>路径探测 · db.txt 导入迁移</small></div>
+        <div class="node">sj-observability<small>tracing · perf.log 分段打点</small></div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="lay-name"><span class="code">L5</span><span class="cn">推理与云</span><span class="en">Inference · Cloud</span></div>
+      <div class="lay-body">
+        <div class="node new">sj-asr<small>whisper-rs / sherpa-onnx · CUDA · 中文标点</small></div>
+        <div class="node py">sj-tts<small>CosyVoice2 HTTP 客户端 · 批量合成 · 音色库</small></div>
+        <div class="node py">TTS 服务侧车<small>:6010 CosyVoice2 · 预热常驻</small></div>
+        <div class="node cloud">sj-api 网关<small>axum 自建 · 兼容原 /Bai /AiModel 语义</small></div>
+        <div class="node cloud">上游模型<small>文案 / 对口型 / 去水印 / 修复</small></div>
+        <div class="node">ffmpeg 三件套<small>NVENC 编码 · NVDEC 解码（全量启用）</small></div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="lay-name"><span class="code">L6</span><span class="cn">授权与数据</span><span class="en">Auth · State</span></div>
+      <div class="lay-body">
+        <div class="node">sj-auth<small>RSA-3072 验签 · 机器码 · 兼容原 license.json</small></div>
+        <div class="node">本地库<small>%LOCALAPPDATA%\SujianRust\app.db</small></div>
+        <div class="node">资源目录<small>复用原 BaseData 27.6 GB（不重复下载）</small></div>
+        <div class="node">日志<small>logs\app.log · logs\perf.log</small></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="note"><b>关键取舍：</b>不重写 ffmpeg、不重写模型。这两块占了 90% 的耗时，重写它们只会更慢。
+    Rust 重写的是"编排 + 界面 + 分发"，这三块才是原版真正的痛点（启动慢、卡界面、批量易崩、换机要装环境）。</div>
+</section>
+
+<!-- 02 工程结构 -->
+<section id="tree">
+  <div class="sec-h"><span class="idx">02</span><h2>工程结构</h2><p>Cargo workspace · 16 个 crate + 1 个前端</p></div>
+  <p class="lead">单体仓库、多 crate 拆分，好处是：改一个 crate 只重编它；<b>sj-pipeline / sj-media 不含任何 UI 依赖</b>，
+    所以能直接编成服务器版本。</p>
+
+  <div class="tree"><span class="d">sujian-rust/</span>
+├── <span class="k">Cargo.toml</span>                    <span class="c"># workspace 根</span>
+├── <span class="d">apps/</span>
+│   ├── <span class="d">sj-desktop/</span>                 <span class="c"># 主程序：Tauri 外壳（Win + macOS 可选）</span>
+│   │   ├── src/main.rs                 <span class="c"># 窗口 / 路由 / 命令注册 / panic hook</span>
+│   │   └── tauri.conf.json             <span class="c"># 单实例、无 updater、窗口尺寸对齐原版</span>
+│   ├── <span class="d">sj-cli/</span>                      <span class="c"># 无头批处理：sujian-cli run --profile 直出版 --in D:\素材</span>
+│   └── <span class="d">sj-gateway/</span>                  <span class="c"># axum 自建 API，兼容原 api.xinruiai.cn 路径</span>
+├── <span class="d">crates/</span>
+│   ├── <span class="d">sj-core/</span>                     <span class="c"># 领域模型：Project Job Shot Subtitle Voice Template Asset</span>
+│   ├── <span class="d">sj-media/</span>                    <span class="c"># ffmpeg 命令构建 / 滤镜图 / 进度解析 / 硬件探测</span>
+│   ├── <span class="d">sj-pipeline/</span>                 <span class="c"># 五段阶段机 + 断点续跑（无 UI 依赖）</span>
+│   ├── <span class="d">sj-sched/</span>                    <span class="c"># tokio 调度：GPU 串行、编码并行、队列持久化</span>
+│   ├── <span class="d">sj-asr/</span>                      <span class="c"># whisper-rs / sherpa-onnx，SRT/ASS 输出</span>
+│   ├── <span class="d">sj-tts/</span>                      <span class="c"># CosyVoice2 客户端 + 批量 + 音色库 + 失败重试</span>
+│   ├── <span class="d">sj-llm/</span>                      <span class="c"># 文案改写：多 provider、分片、缓存、成本统计</span>
+│   ├── <span class="d">sj-jianying/</span>                 <span class="c"># 剪映草稿 serde 模型 + 字体/BGM 映射</span>
+│   ├── <span class="d">sj-auth/</span>                     <span class="c"># XT2 卡密验签（兼容旧卡）+ 机器码</span>
+│   ├── <span class="d">sj-store/</span>                    <span class="c"># rusqlite：任务队列 / 历史 / 设置</span>
+│   ├── <span class="d">sj-config/</span>                   <span class="c"># 路径探测、db.txt 一次性导入、zc_settings 解析</span>
+│   ├── <span class="d">sj-ipc/</span>                      <span class="c"># 命令/事件 schema，ts-rs 导出 TS 类型</span>
+│   └── <span class="d">sj-observability/</span>            <span class="c"># tracing + perf.log 七段打点</span>
+├── <span class="d">ui/</span>                            <span class="c"># Tauri 前端（81 页复刻）</span>
+│   ├── <span class="f">index.html</span>
+│   ├── <span class="d">src/pages/</span>                   <span class="c"># 13 一级页</span>
+│   ├── <span class="d">src/tools/</span>                   <span class="c"># 25 工具页</span>
+│   ├── <span class="d">src/batch/</span>                   <span class="c"># 6 批量页</span>
+│   ├── <span class="d">src/product/</span>                 <span class="c"># 14 带货页</span>
+│   ├── <span class="d">src/components/</span>              <span class="c"># 9 复用组件</span>
+│   └── <span class="d">src/styles/</span>                  <span class="c"># tokens.css（BAML 提取）+ 主题</span>
+└── <span class="d">tools/</span>
+    ├── <span class="d">baml2ui/</span>                    <span class="c"># 旧程序控件树导出器（C# 桥，一次性使用）</span>
+    └── <span class="d">parity-check/</span>                <span class="c"># 逐页截图 diff + 基准跑分</span>
+</div>
+
+  <div class="note"><b>为什么留一个 C# 桥？</b>为了把 81 个页面的<b>真实控件坐标、颜色、字号</b>从运行中的原版导出来。
+    这是"界面一致"唯一靠谱的做法——不靠眼睛抄，靠程序读。<b>这个桥只用一次，不进最终产品。</b></div>
+</section>
+
+<!-- 03 管线 -->
+<section id="pipe">
+  <div class="sec-h"><span class="idx">03</span><h2>处理管线</h2><p>11 步落盘 17 次 → 5 段落盘 2 次</p></div>
+  <p class="lead">原版每个环节都写临时 mp4 再读回来，每读一次就多一次解码、每写一次就多一次编码。
+    新管线把"能合的都合进一条 <b>filter_complex</b>"，物理上只产生 <b>2 个中间文件</b>：音频 wav、字幕 ass。</p>
+
+  <div class="pipe">
+    <div class="pstage"><div class="pid">P0</div>
+      <div><h5>探测</h5><p>ffprobe -print_format json，读时长/分辨率/码率/音轨/字幕轨</p></div>
+      <div class="outs">→ 元数据（内存）</div></div>
+    <div class="pstage"><div class="pid">P1</div>
+      <div><h5>抽音 + 识别</h5><p>抽 16k 单声道 wav（可上 NVDEC）→ whisper-rs 转写 → 中文标点 → 分句时间轴</p></div>
+      <div class="outs">→ audio.wav · segments[]</div></div>
+    <div class="pstage"><div class="pid">P2</div>
+      <div><h5>文案</h5><p>sj-llm 按段改写/生成解说；片头片尾去重；结果写缓存，重跑不重复计费</p></div>
+      <div class="outs">→ script.txt（内存 + 缓存）</div></div>
+    <div class="pstage"><div class="pid">P3</div>
+      <div><h5>配音</h5><p>sj-tts 批量提交（一次 N 句）→ 按句切音频 → 时长对齐（快/慢语速补偿）</p></div>
+      <div class="outs">→ voice.wav（或复用 P1 音轨）</div></div>
+    <div class="pstage"><div class="pid">P4</div>
+      <div><h5>一次合成</h5><p>NVDEC 解码 → 去重/裁剪/缩放/水印遮挡 → ass 字幕烧制 → 替换音轨 → NVENC 编码</p></div>
+      <div class="outs">→ out.mp4（一条命令）</div></div>
+    <div class="pstage"><div class="pid">P5</div>
+      <div><h5>出口</h5><p>直出成片 / 生成剪映 draft_content.json / 打包成目录</p></div>
+      <div class="outs">→ 成片 或 草稿</div></div>
+  </div>
+
+  <div class="cmp">
+    <div class="cmpbox bad"><h4>原版 C#</h4><b>17 次落盘</b>
+      <ul><li>抽帧落 temp → 再读</li><li>无字幕成片 → 再编码加字幕</li><li>配音量 temp → 再混音</li><li>每段独立 ffmpeg 进程</li></ul></div>
+    <div class="cmpbox good"><h4>新管线 Rust</h4><b>2 次落盘</b>
+      <ul><li>音频 wav + 字幕 ass</li><li>单条 filter_complex 一次成片</li><li>进度用 -progress pipe:1 流式解析</li><li>断点续跑：已完成段跳过</li></ul></div>
+  </div>
+</section>
+
+<!-- 04 并发 -->
+<section id="conc">
+  <div class="sec-h"><span class="idx">04</span><h2>并发与调度</h2><p>四条泳道，各带信号量，互不抢占</p></div>
+  <p class="lead">原版是裸 <code style="color:var(--acc2)">Task.Run</code> 并发，没有并发控制（<code>Parallel.For</code> 0 处），
+    批量一开就显存爆、ffmpeg 抢 CPU。新版按资源类型分道，<b>GPU 永远串行 1 路</b>，编码按核数开 2~3 路。</p>
+
+  <div class="lanes">
+    <div class="lane"><div class="lname">GPU 推理道<small>semaphore(1)</small></div>
+      <div class="slots"><span class="slot on">ASR</span><span class="slot">TTS</span><span class="slot">—</span><span class="slot">—</span>
+        <span style="margin-left:10px;font-size:11.5px;color:var(--txt3);align-self:center">显存是独占资源，同时只跑一个模型调用</span></div></div>
+    <div class="lane"><div class="lname">编码道<small>semaphore(2~3)</small></div>
+      <div class="slots"><span class="slot on g">E1</span><span class="slot on g">E2</span><span class="slot g">E3</span><span class="slot g">E4</span>
+        <span style="margin-left:10px;font-size:11.5px;color:var(--txt3);align-self:center">NVENC 会话数有限（消费卡 3~5 路），超出自动排队</span></div></div>
+    <div class="lane"><div class="lname">网络道<small>semaphore(8)</small></div>
+      <div class="slots"><span class="slot on b">L1</span><span class="slot on b">L2</span><span class="slot on b">L3</span><span class="slot on b">L4</span><span class="slot b">L5</span><span class="slot b">L6</span><span class="slot b">L7</span><span class="slot b">L8</span></div></div>
+    <div class="lane"><div class="lname">磁盘道<small>spawn_blocking</small></div>
+      <div class="slots"><span style="font-size:11.5px;color:var(--txt3);align-self:center">文件复制/改名/扫描走阻塞线程池，不占 async 线程，避免拖慢事件循环</span></div></div>
+  </div>
+
+  <div class="note"><b>队列持久化：</b>任务写进 SQLite，程序崩了重开继续跑，已完成的段不重算。
+    这是原版最缺的东西——批量跑到 80% 崩了要从头来。</div>
+</section>
+
+<!-- 05 界面复刻 -->
+<section id="ui">
+  <div class="sec-h"><span class="idx">05</span><h2>界面如何做到"一致"</h2><p>程序读坐标，不靠人眼抄</p></div>
+  <p class="lead">WPF 的 XAML 已经编译成 BAML，没法直接转 HTML。但<b>运行中的原版能吐出每个控件的真实位置、尺寸、颜色、字体</b>——
+    我已经验证过可以逐个遍历（之前抓到 132 个元素）。把这套导出跑 83 遍，就得到整份界面的 ground truth。</p>
+
+  <div class="repro">
+    <div class="rstep"><div class="rn">STEP 01</div><h5>控件树导出</h5><p>C# 桥加载每页 → 反射遍历视觉树 → 记录 Type/Name/Bounds/FontFamily/FontSize/Foreground/Background/Margin/Padding → 输出 page.json</p></div>
+    <div class="ra">›</div>
+    <div class="rstep"><div class="rn">STEP 02</div><h5>令牌抽取</h5><p>把所有颜色聚类成 12~18 个令牌，字号去重成 8 级，间距归一到 4px 栅格 → tokens.css</p></div>
+    <div class="ra">›</div>
+    <div class="rstep"><div class="rn">STEP 03</div><h5>骨架生成</h5><p>按控件类型映射（Button→button、DataGrid→table、TreeView→ul）生成 HTML，套绝对/网格布局还原位置</p></div>
+    <div class="ra">›</div>
+    <div class="rstep"><div class="rn">STEP 04</div><h5>人工精修</h5><p>只精修 13 个一级页 + 9 个复用组件 + 播放器/字幕编辑器，其余页套模板</p></div>
+    <div class="ra">›</div>
+    <div class="rstep"><div class="rn">STEP 05</div><h5>截图验收</h5><p>同分辨率（1920×1080、2560×1440）逐页截图，与原版做像素 diff，输出差异热力图</p></div>
+  </div>
+
+  <div class="note"><b>必须提前说清的边界：</b>WebView2 与 WPF 是两套渲染引擎，<b>逐像素完全相同做不到</b>。
+    能达到的是：布局、配色、字号、控件位置、间距、交互流、快捷键、弹窗行为一致，允许 1~2px 渲染差异与字体微调。
+    如果你要求"截图叠上去看不出差别"，那是另一个量级的工作（要手工对每个像素做补偿），我建议按<b>视觉与交互一致</b>验收。</div>
+</section>
+
+<!-- 06 81 页矩阵 -->
+<section id="matrix">
+  <div class="sec-h"><span class="idx">06</span><h2>81 页迁移矩阵</h2><p>逐页签收，一格不漏</p></div>
+  <p class="lead">这份清单是从 <code>Application.LoadComponent</code> 的真实命中点统计出来的，<b>不是照菜单猜的</b>。
+    统计过程中发现原功能面板漏了一整块：<b>商品带货 14 页</b>（商品列表、创建商品、商品详情 1~5、改写详情的 3 个版本、无声详情的 3 个版本）——已补进范围。</p>
+
+  <table>
+    <tr><th>分组</th><th class="c">页数</th><th class="c">原 C# 行数</th><th>页面（侧栏可见的标 ★）</th><th class="c">优先级</th></tr>
+    <tr><td>主框架</td><td class="c">2</td><td class="n">641</td><td class="n">App · MainWindow ★</td><td class="c"><span class="pill p0">P0</span></td></tr>
+    <tr><td>一级页（侧栏）</td><td class="c">13</td><td class="n">28,093</td><td class="n">HomePage ★ · DuanJuSend ★ · YingShiJieShuo ★ · QuChongJianYing ★ · QuChongZhiChu ★ · PiliangGaixie ★ · PiliangZhiChu ★ · PiliangDuanjuYou ★ · ToolsIndex ★ · AiModelSelect ★ · PeiyinPage ★ · ToolsJianyingConfig ★ · ZimuPeizhi ★</td><td class="c"><span class="pill p0">P0</span></td></tr>
+    <tr><td>创作子页/向导</td><td class="c">7</td><td class="n">13,496</td><td class="n">DuanJuJieshuo · DuanJuSend1 · DuanJuSend2 · DuanjuAIKaitou · JieshuoKaitouSend · SendGouxueKaitou · AiJianjiDialogWindow</td><td class="c"><span class="pill p0">P0</span></td></tr>
+    <tr><td>商品带货</td><td class="c">14</td><td class="n">10,955</td><td class="n">ProductListPage · CreateProductPage · ProductDetails · 1 · 2 · 3 · 4 · 5 · GaiXieProductDetails · 1 · 2 · WushengProductDetails · 1 · 2</td><td class="c"><span class="pill p1">P1</span></td></tr>
+    <tr><td>画面匹配</td><td class="c">6</td><td class="n">5,365</td><td class="n">TxtPipeiHuamian · 1 · 2 · 3 · VideoPipeiHuamian · 1</td><td class="c"><span class="pill p1">P1</span></td></tr>
+    <tr><td>工具页</td><td class="c">27</td><td class="n">13,701</td><td class="n">ToolsIndex ★ + 24 个工具 + ToolsJianyingConfig ★ + FenxiFile</td><td class="c"><span class="pill p1">P1</span></td></tr>
+    <tr><td>批量页</td><td class="c">6</td><td class="n">16,679</td><td class="n">PiliangZhiChu ★ · PiliangGaixie ★ · PiliangDuanjuYou ★ · PiliangWusheng · DuanjuWuliQuchong · HeikejiQuchong</td><td class="c"><span class="pill p0">P0</span></td></tr>
+    <tr><td>复用控件</td><td class="c">9</td><td class="n">4,605</td><td class="n">VideoPlayer · AudioPlayer · VoicePickerControl · ExportJianYing · ExportJianYing_Save · SubtitleRecognitionModal · FrameRecognitionModal · CircularProgressBar · ModalDialog</td><td class="c"><span class="pill p0">P0</span></td></tr>
+    <tr><td>杂项</td><td class="c">4</td><td class="n">780</td><td class="n">HelpPage · KefuPage · HuoshanPage · PageHostWindow</td><td class="c"><span class="pill p2">P2</span></td></tr>
+    <tr><td><b>合计</b></td><td class="c"><b>88</b></td><td class="n"><b>94,315</b></td><td class="n">含 2 个窗体 + 81 个页面/控件（分类有交叉，去重后 81）</td><td class="c"></td></tr>
+  </table>
+
+  <div class="note"><b>P0 = 主链路（不完成则软件不可用）· P1 = 功能完整（缺了就是功能不一致）· P2 = 附属页</b>。
+    P0 约 61 页、8.4 万行，是第一阶段目标；P1 补齐后功能才算 1:1。</div>
+</section>
+
+<!-- 07 IPC 契约 -->
+<section id="ipc">
+  <div class="sec-h"><span class="idx">07</span><h2>接口契约示例</h2><p>前端只发命令，进度靠事件推</p></div>
+  <div class="tree"><span class="c">// 启动一个批量任务（前端 → Rust）</span>
+invoke(<span class="f">"job.start"</span>, {
+  profile: <span class="f">"zhi-chu"</span>,          <span class="c">// 直出版 / 剪映版 / 短剧解说</span>
+  inputs:  [<span class="f">"D:/素材/剧01.mp4"</span>],
+  options: { dedup: <span class="k">true</span>, burnSubs: <span class="k">true</span>, voice: <span class="f">"小何2.0"</span>,
+             enc: <span class="f">"nvenc"</span>, outDir: <span class="f">"D:/导出"</span> }
+})
+
+<span class="c">// Rust → 前端 的事件流</span>
+{ <span class="f">"ev"</span>: <span class="f">"job.progress"</span>, jobId, stage: <span class="f">"P4"</span>, pct: 0.62, fps: 84.2, etaSec: 37 }
+{ <span class="f">"ev"</span>: <span class="f">"job.log"</span>,      jobId, level: <span class="f">"warn"</span>, msg: <span class="f">"NVENC 会话已满，排队中"</span> }
+{ <span class="f">"ev"</span>: <span class="f">"job.done"</span>,     jobId, output: <span class="f">"D:/导出/剧01_成品.mp4"</span>, ms: 128430 }
+{ <span class="f">"ev"</span>: <span class="f">"perf.tick"</span>,    stage: <span class="f">"P1"</span>, ms: 8420, gpu: <span class="f">"whisper"</span> }   <span class="c">// 每段耗时，写 perf.log</span>
+</div>
+</section>
+
+<!-- 08 里程碑 -->
+<section id="miles">
+  <div class="sec-h"><span class="idx">08</span><h2>里程碑</h2><p>每阶段都有可验收的产物</p></div>
+  <p class="lead">先说清楚：<b>"完全重写 + 81 页逐页一致"不是几天能完成的事</b>。上一轮说"3 天"指的是单条业务线的 Python 内核验证，
+    不是全量重写。下面是按单人全职估的工期，你能接受的节奏请在第 9 节告诉我。</p>
+
+  <div class="miles">
+    <div class="mile"><h4>M0 · 骨架 + 控件树导出器 <span class="dur">3~4 天</span></h4>
+      <p>建 workspace、16 个 crate 空壳、Tauri 窗口；写 C# 桥把 81 页控件树导成 JSON；复刻 HomePage 一页做像素比对。</p>
+      <div class="out">验收：HomePage 与原版截图 diff 通过 · 拿到 83 份 page.json</div></div>
+    <div class="mile"><h4>M1 · 界面框架 + 13 个一级页 <span class="dur">6~8 天</span></h4>
+      <p>路由、侧栏、主题令牌、9 个复用组件；13 个一级页 UI 全部到位（数据先打桩）。</p>
+      <div class="out">验收：可点击走完 13 个页面，视觉 diff 通过</div></div>
+    <div class="mile"><h4>M2 · 管线打通（单条直出） <span class="dur">6~8 天</span></h4>
+      <p>P0~P5 全部实现：ffprobe、抽音、whisper、LLM、TTS 批量、单趟合成、NVENC。先接现有 6010/6020 服务。</p>
+      <div class="out">验收：同一素材，新管线出片时间 ≤ 原版 55%，画质对比无明显差异</div></div>
+    <div class="mile"><h4>M3 · 批量 + 调度 + 断点续跑 <span class="dur">5~7 天</span></h4>
+      <p>sj-sched 四道泳道、SQLite 队列、崩溃续跑、perf.log 分段打点、100 条压测。</p>
+      <div class="out">验收：100 条整批跑完不崩、吞吐 ≥ 原版 2 倍、中途 kill 后重开能续</div></div>
+    <div class="mile"><h4>M4 · 工具页 25 + 批量页 6 + 带货 14 <span class="dur">10~14 天</span></h4>
+      <p>纯功能堆量：去水印、对口型、反推提示词、转码压缩合并、带货详情系列、画面匹配系列。</p>
+      <div class="out">验收：逐页对照原版点一遍，功能与提示语一致</div></div>
+    <div class="mile"><h4>M5 · ASR 换 Rust + 剪映草稿 + 回归 <span class="dur">6~9 天</span></h4>
+      <p>whisper-rs 替换 6020（对比 WER 与耗时）；draft_content.json 生成；全量回归 + 打包单 exe。</p>
+      <div class="out">验收：81 页全量走查表签字 · 单 exe 在干净机器双击可用</div></div>
+  </div>
+
+  <div class="note"><b>合计：约 36~50 个工作日（单人全职）</b>。如果要"几天内看到能跑的东西"，M0+M2 是关键路径，
+    能在第 10 天左右给你一条能出片的完整链路——但那时界面只有几页。
+    <b>如果你要的是"几天全量完成"，我必须直说做不到；能做到的是"几天打通主链路"。</b></div>
+</section>
+
+<!-- 09 待确认 -->
+<section id="decide">
+  <div class="sec-h"><span class="idx">09</span><h2>开工前需要你拍板</h2><p>5 个决策，选完我立刻开工</p></div>
+
+  <div class="dec">
+    <div class="dcard"><h4><span class="no">D1</span>界面技术选型</h4>
+      <p>要做到"界面一致"，三条路成本差 3 倍。Tauri 能用 CSS 精确还原 WPF 的每个控件；纯 Rust 的 UI 框架都要从零画控件。</p>
+      <div class="opts"><span class="opt rec">Tauri 2 + WebView2（推荐）</span><span class="opt">Slint（纯 Rust，表格/拖拽弱）</span><span class="opt">egui（最快但视觉差得远）</span></div></div>
+
+    <div class="dcard"><h4><span class="no">D2</span>"界面一致"的验收标准</h4>
+      <p>这直接决定工期。我建议按"视觉+交互一致"验收，并把允许差异写进合同式清单。</p>
+      <div class="opts"><span class="opt rec">布局/配色/字号/位置/交互一致，允许 1~2px 渲染差（推荐）</span><span class="opt">要求逐像素叠图无差异（工期 +50%）</span></div></div>
+
+    <div class="dcard"><h4><span class="no">D3</span>模型层怎么办</h4>
+      <p>配音是 CosyVoice2，Rust 没有等价实现。字幕识别有成熟的 Rust 方案。</p>
+      <div class="opts"><span class="opt rec">ASR 换 whisper-rs，TTS 保留 Python 侧车（推荐）</span><span class="opt">两个都先接现有 6010/6020，M5 再换</span><span class="opt">TTS 也硬移植 ONNX（+3~4 周，音色需重测）</span></div></div>
+
+    <div class="dcard"><h4><span class="no">D4</span>云端接口</h4>
+      <p>文案改写、对口型、去水印、视频修复现在都走 api.xinruiai.cn。</p>
+      <div class="opts"><span class="opt rec">sj-gateway 自建，兼容原路径，base_url 可切换（推荐）</span><span class="opt">先直连原 API，后面再迁</span><span class="opt">全部换你自己的 API 服务</span></div></div>
+
+    <div class="dcard"><h4><span class="no">D5</span>授权体系</h4>
+      <p>新程序要不要继续用 XT2 卡密？Rust 里验签只要 30 行。</p>
+      <div class="opts"><span class="opt rec">保留 XT2 验签 + 无授权模式开关（推荐）</span><span class="opt">纯无授权</span><span class="opt">重做一套新的卡密/机器码体系</span></div></div>
+  </div>
+
+  <div class="note" style="margin-top:20px"><b>回复方式：</b>直接说「D1 A / D2 A / D3 A / D4 A / D5 A」或者「全部按推荐」，
+    我就从 M0 开始——第一步是建 workspace 和写控件树导出器，两三天内你能看到 HomePage 的像素对比图。</div>
+</section>
+
+<footer>
+  <span>速剪Rust · 架构设计 v1</span><span>·</span>
+  <span>目标目录 E:\BaiduNetdiskDownload\速剪AI\速剪Rust</span><span>·</span>
+  <span>页面清单来源：Application.LoadComponent 真实命中 83 处</span><span>·</span>
+  <span>2026-12-21</span>
+</footer>
+</div>
+</body>
+</html>
