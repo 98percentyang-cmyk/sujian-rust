@@ -353,21 +353,25 @@ pub async fn make_cover(
         "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
     );
     // 标题自下往上排，底部留 8% 安全距离
-    let n = lines.len().max(1) as u32;
     let fs = (h as f32 * 0.075) as u32;
-    let line_h = (fs as f32 * 1.25) as u32;
     for (i, l) in lines.iter().enumerate() {
         let text = wintitle(&l.text);
         if text.is_empty() {
             continue;
         }
         let tf = write_textfile(work, &format!("cover_line_{i}.txt"), &text)?;
-        let idx = i as u32;
-        let y = h
-            .saturating_sub((n - idx) * line_h + (h as f32 * 0.08) as u32);
+        // 字号自适应：标题过长时自动缩小，避免左右被裁掉（竖版 1080 宽尤其明显）
+        let base_fs = if l.size > 0 { (h as f32 * l.size as f32 / 100.0) as u32 } else { fs };
+        let chars = text.chars().count() as f32;
+        let max_w = w as f32 * 0.88;
+        let fontsize = if chars > 0.0 && chars * base_fs as f32 > max_w {
+            ((max_w / chars) as u32).max(26)
+        } else {
+            base_fs
+        };
+        let y = h.saturating_sub((fontsize as f32 * 1.25) as u32 + (h as f32 * 0.08) as u32);
         let color = l.color.trim_start_matches('#');
         let border = l.border.trim_start_matches('#');
-        let fontsize = if l.size > 0 { (h as f32 * l.size as f32 / 100.0) as u32 } else { fs };
         chain.push_str(&format!(
             ",drawtext=textfile={}:fontfile={}:fontsize={}:fontcolor=0x{}:borderw=4:bordercolor=0x{}:x=(w-tw)/2:y={}",
             crate::filter_path(&tf),

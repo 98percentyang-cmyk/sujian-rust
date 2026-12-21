@@ -30,6 +30,13 @@ pub struct TaskJob {
     pub export_jianying: bool,
     /// 只做去重/扫光（对应「是否修改文案」不勾选）
     pub dedup_only: bool,
+    /// 批量任务的唯一短标记（job id 末段）。批量并发时用于隔离工作目录/成片名/草稿目录，
+    /// 避免同一秒启动的两个任务撞同一个目录。
+    #[serde(default)]
+    pub tag: String,
+    /// 成片文件名（批量「批量处理文件名」用），空则用源文件名
+    #[serde(default)]
+    pub out_name: String,
 }
 
 impl TaskJob {
@@ -43,6 +50,29 @@ impl TaskJob {
             decode_gpu: false,
             export_jianying: false,
             dedup_only,
+            tag: String::new(),
+            out_name: String::new(),
+        }
+    }
+
+    /// 解析方案对应的解说风格（短剧 / 影视 / 口播），用于文案提示词与日志
+    pub fn style(&self) -> &'static str {
+        let p = self.profile.as_str();
+        if p.starts_with("duanju") || p.contains("duanju") {
+            "短剧解说"
+        } else if p.starts_with("yingshi") || p.contains("yingshi") {
+            "影视解说"
+        } else {
+            "口播解说"
+        }
+    }
+
+    /// 目录/文件名唯一后缀，如 `_1`；未设置 tag 时为空
+    fn tag_suffix(&self) -> String {
+        if self.tag.trim().is_empty() {
+            String::new()
+        } else {
+            format!("_{}", sj_core::safe_name(self.tag.trim()))
         }
     }
 }
@@ -65,6 +95,9 @@ pub struct TaskReport {
     pub stages: Vec<StageRec2>,
     pub encoder: String,
     pub error: String,
+    /// 导出的剪映草稿目录（未导出为空）
+    #[serde(default)]
+    pub draft: String,
 }
 
 pub struct Ctx2<'a> {
@@ -131,6 +164,7 @@ pub async fn rewrite_script(
     mode: &str,
     deep_think: bool,
     lang: &str,
+    style: &str,
 ) -> Result<String> {
     let (system, temp) = match mode {
         "deep" => (
@@ -151,8 +185,14 @@ pub async fn rewrite_script(
         "ja" => "\n\nOutput language: 日本語。",
         _ => "",
     };
+    // 方案即风格：短剧解说、影视解说、口播解说三套口吻
+    let style_hint = match style {
+        "短剧解说" => "本次任务：短剧解说。人物多、反转密，要说清谁在做什么、为什么，句子短、节奏快，避免书面词。\n",
+        "影视解说" => "本次任务：影视解说。按镜头顺序讲清剧情脉络与人物动机，用电影解说腔调，允许适度情绪渲染，但不剧透式罗列。\n",
+        _ => "",
+    };
     let user = format!(
-        "原始台词：\n{script}\n\n{}{}请输出改写后的解说文案。",
+        "{style_hint}原始台词：\n{script}\n\n{}{}请输出改写后的解说文案。",
         if deep_think { "要求：先在心里完成结构设计（钩子—冲突—反转—收尾），再输出成稿。\n" } else { "" },
         lang_hint
     );
@@ -334,11 +374,22 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     };
     tokio::fs::create_dir_all(&out_dir).await.ok();
 
-    let stem = sj_core::safe_name(
+    let src_stem = sj_core::safe_name(
         &input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "output".into()),
     );
-    let work = sj_core::work_dir().join(format!("{}-{}", sj_core::timestamp(), &stem));
+    // 批量「批量处理文件名」指定的成片名优先
+    let stem = if job.out_name.trim().is_empty() {
+        src_stem
+    } else {
+        sj_core::safe_name(job.out_name.trim())
+    };
+    let tag = job.tag_suffix();
+    let work = sj_core::work_dir().join(format!("{}-{}{}", sj_core::timestamp(), &stem, tag));
     tokio::fs::create_dir_all(&work).await.ok();
+    ctx.log(
+        "INFO",
+        &format!("任务开始：profile={} 风格={} 成片名={} 工作目录={}", job.profile, job.style(), stem, work.display()),
+    );
 
     // ---- P0 探测
     ctx.stage("P0 探测", 0.0);
@@ -391,7 +442,9 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         if mode != "off" && !script.is_empty() {
             ctx.stage("P3 文案", 0.0);
             let model = ctx.cfg.llm_model.clone();
-            match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code).await {
+            match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style())
+                .await
+            {
                 Ok(txt) => {
                     note3 = format!("{}：{} 字 → {} 字", mode, script.chars().count(), txt.chars().count());
                     script = txt;
@@ -498,7 +551,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     // ---- P6 合成
     ctx.stage("P6 合成", 0.0);
     let t = Instant::now();
-    let out_path = out_dir.join(format!("{}_{}.mp4", stem, sj_core::timestamp()));
+    let out_path = out_dir.join(format!("{}_{}{}.mp4", stem, sj_core::timestamp(), tag));
     let enc = sj_media::Encoder::from_name(&job.encoder).unwrap_or(ctx.tools.encoder);
     let pip = if task.use_pip_mask {
         let (sel, x, y, pw, ph) = if task.pip_portrait_has_sel {
@@ -625,24 +678,32 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         if task.auto_cover {
             let frame = work.join("cover_frame.jpg");
             if sj_media::extract_frame(&ctx.tools.ffmpeg, input, 1.0, &frame).await.is_ok() {
-                let lines: Vec<sj_media::CoverText> = task
-                    .cover_title_line_settings
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| (*i as u32) < task.cover_title_lines)
-                    .map(|(_, l)| sj_media::CoverText {
+                // 封面只出一行标题：多行样式共用同一句标题会重复三遍（旧版就是这个 bug）
+                let head = task.cover_title_line_settings.first().cloned();
+                let lines: Vec<sj_media::CoverText> = match head {
+                    Some(l) => vec![sj_media::CoverText {
                         text: if title.is_empty() { stem.clone() } else { title.clone() },
                         font: l.font_name.clone(),
                         size: 0,
                         color: l.text_color.clone(),
                         border: l.border_color.clone(),
                         bg: l.bg_color.clone(),
-                    })
-                    .collect();
-                for ratio in task.cover_ratios() {
+                    }],
+                    None => Vec::new(),
+                };
+                // 任务队列要求每条视频都有横版 + 竖版两张封面，所以这两档始终生成，其余比例按设置
+                let mut ratios: Vec<&str> = task.cover_ratios();
+                for need in ["16:9", "9:16"] {
+                    if !ratios.contains(&need) {
+                        ratios.push(need);
+                    }
+                }
+                for ratio in ratios {
                     let out = out_dir.join(format!("{}_封面_{}.jpg", stem, ratio.replace(':', "x")));
                     if sj_media::make_cover(&ctx.tools.ffmpeg, &frame, &out, ratio, &lines, &work).await.is_ok() {
                         covers.push(out.to_string_lossy().to_string());
+                    } else {
+                        ctx.log("WARN", &format!("封面 {ratio} 生成失败"));
                     }
                 }
             }
@@ -651,11 +712,15 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     }
 
     // ---- P8 剪映草稿
+    let mut draft_path = String::new();
     if job.export_jianying && !job.dedup_only {
         ctx.stage("P8 剪映草稿", 0.0);
         let t = Instant::now();
         match export_draft(ctx, job, &out_path, &segments, voice_wav.as_deref(), &title, info.duration) {
-            Ok(p) => timed("P8 剪映草稿", t, &format!("{}", p.display())),
+            Ok(p) => {
+                draft_path = p.to_string_lossy().to_string();
+                timed("P8 剪映草稿", t, &format!("{}", p.display()))
+            }
             Err(e) => {
                 ctx.log("WARN", &format!("剪映草稿失败：{e}"));
                 timed("P8 剪映草稿", t, "失败");
@@ -676,6 +741,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         stages,
         encoder: used.label().into(),
         error: String::new(),
+        draft: draft_path,
     })
 }
 
@@ -718,11 +784,16 @@ fn export_draft(
     } else {
         PathBuf::from(&job.jianying.jianying_dir)
     };
-    let name = if title.trim().is_empty() {
-        format!("速剪_{}", sj_core::timestamp())
+    // 草稿名带成片名 + 唯一后缀，批量并发时不会互相覆盖同一目录
+    let tag = job.tag_suffix();
+    let base = if !job.out_name.trim().is_empty() {
+        sj_core::safe_name(job.out_name.trim())
+    } else if !title.trim().is_empty() {
+        sj_core::safe_name(title)
     } else {
-        format!("{}_{}", sj_core::safe_name(title), sj_core::timestamp())
+        "速剪".to_string()
     };
+    let name = format!("{}_{}{}", base, sj_core::timestamp(), tag);
     let dir = root.join(&name);
     std::fs::create_dir_all(&dir).context("创建剪映草稿目录失败")?;
 
@@ -847,6 +918,30 @@ mod tests {
         let s = highlight_keywords("他说这不可能", &["不可能".to_string()], "#FFD400");
         assert!(s.contains("\\c&H0000D4FF&"));
         assert!(s.contains("不可能"));
+    }
+
+    #[test]
+    fn profile_drives_style() {
+        let mut t = TaskSettings::default();
+        t.use_modify_wenan = true;
+        let mut j = TaskJob::new("duanju", t.clone(), JianyingCfg::default());
+        assert_eq!(j.style(), "短剧解说");
+        j.profile = "yingshi".into();
+        assert_eq!(j.style(), "影视解说");
+        j.profile = "batch_jianying".into();
+        assert_eq!(j.style(), "口播解说");
+    }
+
+    #[test]
+    fn tag_and_out_name_isolate_batch() {
+        let mut t = TaskSettings::default();
+        t.use_modify_wenan = true;
+        let mut j = TaskJob::new("batch_zhichu", t, JianyingCfg::default());
+        assert_eq!(j.tag_suffix(), "");
+        j.tag = "3".into();
+        assert_eq!(j.tag_suffix(), "_3");
+        j.out_name = "  自定义名  ".into();
+        assert!(!j.out_name.trim().is_empty());
     }
 
     #[test]

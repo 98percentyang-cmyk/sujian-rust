@@ -1,14 +1,44 @@
 /* 速剪Rust —— 与原版 1:1 的界面样式
    配色取自原版截图：侧栏 #1a1a1a、主区 #151515、卡片 #202020、边框 #2b2b2b
-   主色：紫 #6f5bff / 蓝 #2f7ff0 / 绿 #22c55e / 黄 #f0b83c / 红 #ef4444 */
+   主色：紫 #6f5bff / 蓝 #2f7ff0 / 绿 #22c55e / 黄 #f0b83c / 红 #ef4444
+   字体：JetBrains Mono（Google 等宽字体）+ 等距更纱黑体 SC（中文等宽），均已内置在 ui/fonts，离线可用 */
+
+@import url('/fonts/sarasa-mono-sc.css');
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/JetBrainsMono-400-latin.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/fonts/JetBrainsMono-500-latin.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/fonts/JetBrainsMono-700-latin.woff2') format('woff2');
+}
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
 body {
   background: #151515;
   color: #e8e8e8;
-  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, sans-serif;
-  font-size: 14px;
+  /* 全部等宽：英数 JetBrains Mono（Google 字体），中文等距更纱黑体 SC */
+  font-family: 'JetBrains Mono', 'Sarasa Mono SC', 'Nano', 'Sarasa Term SC',
+    'Noto Sans Mono CJK SC', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  font-variant-ligatures: none;
+  font-feature-settings: 'calt' 0;
+  font-size: 13.5px;
+  letter-spacing: .2px;
   overflow: hidden;
   user-select: none;
 }
@@ -315,3 +345,46 @@ select.input { cursor: pointer; }
 .job-card .bar i { display: block; height: 100%; background: linear-gradient(90deg, #5b4ce0, #7b6bff); width: 0; }
 .job-card .lg { font-size: 11px; color: #7a7a7a; max-height: 68px; overflow-y: auto; line-height: 1.6; font-family: Consolas, monospace; }
 .job-card .out { margin-top: 6px; display: flex; gap: 10px; font-size: 11.5px; }
+
+/* ---------------------------------------------------------------- 任务队列 */
+.q-grid { display: flex; flex-direction: column; gap: 12px; margin-top: 6px; }
+.q-card {
+  border: 1px solid #2c2c2c; border-radius: 9px; background: #1c1c1c;
+  padding: 12px 14px; transition: border-color .15s;
+}
+.q-card:hover { border-color: #3a3a3a; }
+.q-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.q-name {
+  font-size: 13px; color: #ededed; font-weight: 500;
+  max-width: 62%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.q-meta { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.q-badge { font-size: 11px; padding: 2px 8px; border: 1px solid; border-radius: 20px; white-space: nowrap; }
+.q-dim { font-size: 11.5px; color: #7c7c7c; }
+.q-err { font-size: 11.5px; color: #ff6b6b; margin-top: 8px; line-height: 1.6; }
+.q-log { font-size: 10.5px; color: #6f6f6f; line-height: 1.7; margin-top: 8px; max-height: 58px; overflow-y: auto; }
+.bar { height: 4px; background: #2c2c2c; border-radius: 3px; margin: 9px 0 11px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: linear-gradient(90deg, #5b4ce0, #7b6bff); width: 0; transition: width .4s ease; }
+
+.q-media { display: grid; grid-template-columns: 1.15fr 1.15fr .9fr .55fr; gap: 10px; align-items: start; }
+.q-cell { min-width: 0; }
+.q-label { font-size: 10.5px; color: #7c7c7c; margin-bottom: 5px; letter-spacing: .3px; }
+.q-video {
+  width: 100%; aspect-ratio: 9 / 16; max-height: 300px; background: #101010;
+  border: 1px solid #2b2b2b; border-radius: 6px; display: block; object-fit: contain;
+}
+.q-cover {
+  width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #101010;
+  border: 1px solid #2b2b2b; border-radius: 6px; display: block; cursor: pointer;
+}
+.q-cover.tall { aspect-ratio: 9 / 16; max-height: 300px; object-fit: contain; }
+.q-ph {
+  display: flex; align-items: center; justify-content: center; height: 96px;
+  border: 1px dashed #333; border-radius: 6px; color: #666; font-size: 11.5px;
+}
+.q-foot { display: flex; align-items: center; gap: 12px; margin-top: 10px; font-size: 11.5px; }
+.q-acts { margin-left: auto; display: flex; gap: 12px; }
+.q-acts .red { color: #ff6b6b; }
+@media (max-width: 1100px) {
+  .q-media { grid-template-columns: 1fr 1fr; }
+}

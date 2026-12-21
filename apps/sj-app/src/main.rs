@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use axum::{
     body::Body,
     extract::{Query, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -28,10 +28,14 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 struct JobView {
     id: String,
     input: String,
+    /// 展示用任务名（批量重命名后的名字，缺省为源文件名）
+    #[serde(default)]
+    name: String,
     profile: String,
     status: String,
     stage: String,
@@ -44,6 +48,31 @@ struct JobView {
     total_ms: u128,
     stages: Vec<sj_pipeline::StageRec2>,
     error: String,
+    #[serde(default)]
+    draft: String,
+}
+
+impl Default for JobView {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            input: String::new(),
+            name: String::new(),
+            profile: String::new(),
+            status: String::new(),
+            stage: String::new(),
+            pct: 0.0,
+            started_at: String::new(),
+            logs: Vec::new(),
+            output: String::new(),
+            covers: Vec::new(),
+            title: String::new(),
+            total_ms: 0,
+            stages: Vec::new(),
+            error: String::new(),
+            draft: String::new(),
+        }
+    }
 }
 
 struct App {
@@ -52,16 +81,40 @@ struct App {
     jobs: Mutex<HashMap<String, JobView>>,
     cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
     tools: RwLock<Option<Tools>>,
+    /// 同时处理的视频数上限（批量任务排队执行）
+    sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl App {
     fn new(cfg: Config, settings: SettingsFile) -> Arc<Self> {
+        let permits = std::env::var("SUJIAN_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(1);
+        // 启动时恢复历史任务：否则每次重启都会把上一个任务的记录冲掉
+        let mut jobs: HashMap<String, JobView> = HashMap::new();
+        if let Ok(txt) = std::fs::read_to_string(sj_core::jobs_path()) {
+            if let Ok(list) = serde_json::from_str::<Vec<JobView>>(&txt) {
+                for mut j in list.into_iter().take(200) {
+                    if j.status == "running" || j.status == "queued" {
+                        j.status = "error".into();
+                        j.stage = "中断".into();
+                        j.error = "上次退出时任务未完成".into();
+                    }
+                    if !j.id.is_empty() {
+                        jobs.insert(j.id.clone(), j);
+                    }
+                }
+            }
+        }
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             settings: RwLock::new(settings),
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(jobs),
             cancel: Mutex::new(HashMap::new()),
             tools: RwLock::new(None),
+            sem: Arc::new(tokio::sync::Semaphore::new(permits)),
         })
     }
 
@@ -326,6 +379,43 @@ async fn app_js() -> Response {
         ui_src("app.js", APP_JS),
     )
         .into_response()
+}
+
+/// 字体文件（ui/fonts/*）：内置等宽字体，断网也能用
+async fn ui_font(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let ok_ext = name.ends_with(".woff2") || name.ends_with(".css");
+    if !ok_ext || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return (StatusCode::NOT_FOUND, "no").into_response();
+    }
+    let ct = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "font/woff2" };
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(d) = std::env::var("SUJIAN_UI_DIR") {
+        if !d.trim().is_empty() {
+            dirs.push(std::path::PathBuf::from(d).join("fonts"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            dirs.push(p.join("ui").join("fonts"));
+            if let Some(p2) = p.parent() {
+                dirs.push(p2.join("ui").join("fonts"));
+            }
+        }
+    }
+    for d in dirs {
+        let f = d.join(&name);
+        if let Ok(b) = std::fs::read(&f) {
+            return (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::CACHE_CONTROL, "public, max-age=604800"),
+                ],
+                Body::from(b),
+            )
+                .into_response();
+        }
+    }
+    (StatusCode::NOT_FOUND, "字体未找到").into_response()
 }
 
 /// 电脑编号：沿用原版"机器码"的观感，但只做展示，不参与任何校验。
@@ -630,6 +720,68 @@ async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
     }))
 }
 
+/// 扫描目录下的视频文件（批量导入文件夹用）；recursive=true 时递归子目录
+fn scan_videos(dir: &Path, recursive: bool) -> Vec<PathBuf> {
+    fn is_video(n: &str) -> bool {
+        [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v", ".wmv"]
+            .iter()
+            .any(|x| n.ends_with(x))
+    }
+    fn walk(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<PathBuf>) {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if recursive && depth < 6 {
+                    walk(&e.path(), recursive, depth + 1, out);
+                }
+            } else if is_video(&name) && out.len() < 2000 {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, recursive, 0, &mut out);
+    }
+    out.sort();
+    out
+}
+
+#[derive(Deserialize)]
+struct ScanReq {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+/// POST /api/scan {path, recursive} → 目录下视频清单（供批量页「导入文件夹」）
+async fn api_scan(Json(req): Json<ScanReq>) -> impl IntoResponse {
+    let p = PathBuf::from(req.path.trim());
+    if !p.is_dir() {
+        return Json(json!({"ok": false, "error": "目录不存在"}));
+    }
+    let v = scan_videos(&p, req.recursive);
+    let files: Vec<_> = v
+        .iter()
+        .map(|x| {
+            json!({
+                "path": x.to_string_lossy(),
+                "name": x.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                "size": x.metadata().map(|m| m.len()).unwrap_or(0),
+            })
+        })
+        .collect();
+    Json(json!({"ok": true, "count": files.len(), "files": files}))
+}
+
 fn drives() -> Vec<String> {
     let mut v = Vec::new();
     for c in b'C'..=b'Z' {
@@ -647,8 +799,14 @@ fn drives() -> Vec<String> {
 struct JobReq {
     #[serde(default)]
     inputs: Vec<String>,
+    /// 与 inputs 一一对应的成片名（批量「批量处理文件名」）；缺省或空串则用源文件名
+    #[serde(default)]
+    names: Vec<String>,
     #[serde(default)]
     input_dir: String,
+    /// 目录是否递归找视频（批量导入文件夹）
+    #[serde(default)]
+    recursive: bool,
     #[serde(default)]
     profile: String,
     #[serde(default)]
@@ -662,21 +820,14 @@ struct JobReq {
 
 async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl IntoResponse {
     let mut inputs: Vec<PathBuf> = req.inputs.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+    let mut names: Vec<String> = req.names.clone();
+    names.truncate(inputs.len());
     if !req.input_dir.trim().is_empty() {
-        if let Ok(rd) = std::fs::read_dir(&req.input_dir) {
-            let mut v: Vec<PathBuf> = Vec::new();
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_lowercase();
-                if [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v"]
-                    .iter()
-                    .any(|x| n.ends_with(x))
-                {
-                    v.push(e.path());
-                }
-            }
-            v.sort();
-            inputs.extend(v);
-        }
+        let found = scan_videos(Path::new(req.input_dir.trim()), req.recursive);
+        let offset = names.len();
+        inputs.extend(found);
+        names.resize(offset, String::new());
+        names.resize(inputs.len(), String::new());
     }
     if inputs.is_empty() {
         return Json(json!({"ok": false, "error": "没有可处理的视频"}));
@@ -700,12 +851,23 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
     job.task = task;
 
     let mut ids = Vec::new();
-    for input in &inputs {
-        let id = format!("{}-{}", sj_core::now_ms(), ids.len());
+    for (idx, input) in inputs.iter().enumerate() {
+        let id = format!("{}-{}", sj_core::now_ms(), idx);
         let view = JobView {
             id: id.clone(),
             input: input.to_string_lossy().to_string(),
             profile: job.profile.clone(),
+            name: {
+                let n = names.get(idx).cloned().unwrap_or_default();
+                if n.trim().is_empty() {
+                    input
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "未命名".into())
+                } else {
+                    n
+                }
+            },
             status: "queued".into(),
             stage: "排队".into(),
             pct: 0.0,
@@ -717,6 +879,7 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
             total_ms: 0,
             stages: Vec::new(),
             error: String::new(),
+            draft: String::new(),
         };
         app.jobs.lock().unwrap().insert(id.clone(), view);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -725,7 +888,11 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
 
         let app2 = app.clone();
         let input2 = input.clone();
-        let job2 = job.clone();
+        let tag = id.rsplit('-').next().unwrap_or("0").to_string();
+        let mut job2 = job.clone();
+        // 每条任务独立的唯一标记与成片名，批量并发不会撞目录/撞文件名
+        job2.tag = tag;
+        job2.out_name = names.get(idx).cloned().unwrap_or_default();
         tokio::spawn(async move {
             run_task_job(app2, id, input2, job2, cancel).await;
         });
@@ -736,6 +903,19 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
 }
 
 async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipeline::TaskJob, cancel: Arc<AtomicBool>) {
+    // 并发闸门：Whisper / CosyVoice 本机各只有一个实例，多个视频同时跑只会互相抢 CPU
+    // 实测 2 个 5s 视频并发 276s，串行各 33s，所以默认同一时刻只跑 1 个，其余排队
+    let _permit = match app.sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+        if j.status == "queued" {
+            j.status = "running".into();
+            j.stage = "启动".into();
+        }
+    }
+    app.save_jobs();
     let cfg = app.cfg();
     let rep = AppReporter { app: app.clone(), id: id.clone() };
     let tools = match ensure_tools(&app).await {
@@ -767,6 +947,7 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
                 j.title = r.title;
                 j.total_ms = r.total_ms;
                 j.stages = r.stages;
+                j.draft = r.draft.clone();
             }
             Err(e) => {
                 j.status = "error".into();
@@ -1044,7 +1225,17 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("simple").to_string();
             let cfg = app.cfg();
-            match sj_pipeline::rewrite_script(&cfg, &cfg.llm_model, &text, &mode, s.task.deep_think, &s.task.language_code).await {
+            match sj_pipeline::rewrite_script(
+                &cfg,
+                &cfg.llm_model,
+                &text,
+                &mode,
+                s.task.deep_think,
+                &s.task.language_code,
+                "口播解说",
+            )
+            .await
+            {
                 Ok(t) => Json(json!({"ok": true, "text": t})),
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
@@ -1066,7 +1257,7 @@ struct FileQ {
     path: String,
 }
 
-async fn api_file(Query(q): Query<FileQ>) -> Response {
+async fn api_file(Query(q): Query<FileQ>, headers: HeaderMap) -> Response {
     let p = PathBuf::from(&q.path);
     if !p.is_file() {
         return (StatusCode::NOT_FOUND, "文件不存在").into_response();
@@ -1089,6 +1280,43 @@ async fn api_file(Query(q): Query<FileQ>) -> Response {
         "srt" | "txt" | "ass" => "text/plain; charset=utf-8",
         _ => return (StatusCode::FORBIDDEN, "该类型不允许预览").into_response(),
     };
+    // 视频要能拖动进度，必须支持 Range；只读请求的那一段，避免整片读进内存
+    let total = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().strip_prefix("bytes=").map(|x| x.to_string()));
+    if let Some(r) = range {
+        let (a, b) = match r.split_once('-') {
+            Some((x, y)) => (x.trim().parse::<u64>().unwrap_or(0), y.trim().parse::<u64>().unwrap_or(0)),
+            None => (0, 0),
+        };
+        let start = a.min(total.saturating_sub(1));
+        let end = if b == 0 || b >= total { total.saturating_sub(1) } else { b };
+        if start <= end {
+            let len = end - start + 1;
+            let mut buf = vec![0u8; len.min(8 * 1024 * 1024) as usize];
+            use std::io::{Read, Seek, SeekFrom};
+            if let Ok(mut f) = std::fs::File::open(&p) {
+                if f.seek(SeekFrom::Start(start)).is_ok() {
+                    if let Ok(n) = f.read(&mut buf) {
+                        buf.truncate(n);
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_TYPE, ct.to_string()),
+                                (header::ACCEPT_RANGES, "bytes".to_string()),
+                                (header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, start + n as u64 - 1, total)),
+                                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                            ],
+                            Body::from(buf),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1096,6 +1324,7 @@ async fn api_file(Query(q): Query<FileQ>) -> Response {
     (
         [
             (header::CONTENT_TYPE, ct),
+            (header::ACCEPT_RANGES, "bytes"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         Body::from(bytes),
@@ -1153,6 +1382,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/", get(index))
         .route("/app.css", get(app_css))
         .route("/app.js", get(app_js))
+        .route("/fonts/:name", get(ui_font))
         .route("/api/service", post(api_service))
         .route("/api/state", get(api_state))
         .route("/api/doctor", post(api_doctor))
@@ -1161,6 +1391,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/settings/import", post(api_import_task))
         .route("/api/probe", post(api_probe))
         .route("/api/browse", post(api_browse))
+        .route("/api/scan", post(api_scan))
         .route("/api/task", post(api_task))
         .route("/api/job/cancel", post(api_cancel))
         .route("/api/tts", post(api_tts))

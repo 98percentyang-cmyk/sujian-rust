@@ -16,11 +16,13 @@ const ICONS = {
   ai: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>',
   voice: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/></svg>',
   export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3.5v11"/><path d="M8 10.5l4 4 4-4"/><path d="M4.5 20.5h15"/></svg>',
-  sub: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M7 14h4M13.5 14h3.5"/></svg>'
+  sub: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M7 14h4M13.5 14h3.5"/></svg>',
+  queue: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.5" y="4" width="19" height="5" rx="1.5"/><rect x="2.5" y="11.5" width="19" height="5" rx="1.5"/><path d="M2.5 19h12"/></svg>'
 };
 
 const PAGES = [
   { id: 'home', title: '首页', icon: 'home' },
+  { id: 'queue', title: '任务队列', icon: 'queue' },
   { group: '内容创作' },
   { id: 'duanju', title: '短剧解说', icon: 'duanju', profile: 'duanju', kind: 'single' },
   { id: 'yingshi', title: '影视解说', icon: 'yingshi', profile: 'yingshi', kind: 'single' },
@@ -107,6 +109,7 @@ function go(id) {
   v.classList.toggle('tight', false);
   v.scrollTop = 0;
   if (id === 'home') renderHome();
+  else if (id === 'queue') renderQueue();
   else if (p.profile) renderCreate(p);
   else if (id === 'tools') renderTools();
   else if (id === 'aimodel') renderAiModel();
@@ -199,7 +202,109 @@ function renderJobs() {
   }).join('');
 }
 
-// ------------------------------------------------------------------ 创作页
+// ------------------------------------------------------------------ 任务队列
+// 每条任务一张卡：原视频、生成视频、横版封面、竖版封面 + 进度与耗时
+let queueSig = '';
+function fileUrl(p) {
+  return '/api/file?path=' + encodeURIComponent(p || '');
+}
+function coverOf(j, ratio) {
+  const list = j.covers || [];
+  // 文件名形如 xxx_封面_16x9.jpg / xxx_封面_9x16.jpg
+  return list.find(c => c.replace(/\\/g, '/').toLowerCase().includes('_' + ratio)) || '';
+}
+function queueCard(j) {
+  const stMap = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' };
+  const st = stMap[j.status] || j.status;
+  const color = j.status === 'done' ? '#4ecb71' : j.status === 'error' ? '#ff6b6b' : j.status === 'queued' ? '#f0b83c' : '#7fb4ff';
+  const pct = Math.round((j.pct || 0) * 100);
+  const ms = j.total_ms || 0;
+  const cost = ms ? `${(ms / 1000).toFixed(1)}s` : (j.status === 'running' ? '计时中' : '-');
+  const c16 = coverOf(j, '16x9');
+  const c916 = coverOf(j, '9x16');
+  const name = j.name || (j.input || '').split(/[\\/]/).pop();
+  return `<div class="q-card" id="q-${esc(j.id)}">
+    <div class="q-head">
+      <div class="q-name" title="${esc(j.input)}">${esc(name)}</div>
+      <div class="q-meta">
+        <span class="q-badge" data-role="st" style="color:${color};border-color:${color}33">${esc(st)}${j.status === 'running' && j.stage ? ' · ' + esc(j.stage) : ''}</span>
+        <span class="q-dim">${esc(profileMeta(j.profile).title)}</span>
+        <span class="q-dim" data-role="cost">${cost}</span>
+      </div>
+    </div>
+    <div class="bar"><i data-role="bar" style="width:${pct}%"></i></div>
+    <div class="q-media">
+      <div class="q-cell">
+        <div class="q-label">原视频</div>
+        <video class="q-video" preload="metadata" muted playsinline src="${fileUrl(j.input)}#t=0.3"></video>
+      </div>
+      <div class="q-cell">
+        <div class="q-label">生成视频</div>
+        ${j.output ? `<video class="q-video" preload="metadata" controls playsinline src="${fileUrl(j.output)}#t=0.3"></video>` : `<div class="q-ph">${j.status === 'done' ? '无成片' : '生成中…'}</div>`}
+      </div>
+      <div class="q-cell">
+        <div class="q-label">封面 · 横版 16:9</div>
+        ${c16 ? `<img class="q-cover" src="${fileUrl(c16)}" onclick="playFile('${esc(c16)}')">` : `<div class="q-ph">未生成</div>`}
+      </div>
+      <div class="q-cell">
+        <div class="q-label">封面 · 竖版 9:16</div>
+        ${c916 ? `<img class="q-cover tall" src="${fileUrl(c916)}" onclick="playFile('${esc(c916)}')">` : `<div class="q-ph">未生成</div>`}
+      </div>
+    </div>
+    <div class="q-foot">
+      <span class="q-dim">${esc(j.title || '')}</span>
+      <span class="q-acts">
+        ${j.output ? `<span class="link" onclick="playFile('${esc(j.output)}')">播放成片</span>
+        <span class="link" onclick="openPath('${esc(j.output)}')">打开目录</span>` : ''}
+        ${j.draft ? `<span class="link" onclick="openPath('${esc(j.draft)}')">打开剪映草稿</span>` : ''}
+        ${j.status === 'running' || j.status === 'queued' ? `<span class="link red" onclick="cancelJob('${esc(j.id)}')">取消</span>` : ''}
+      </span>
+    </div>
+    ${j.error ? `<div class="q-err">${esc(j.error).slice(0, 300)}</div>` : ''}
+    <div class="q-log">${(j.logs || []).slice(-3).map(esc).join('<br>')}</div>
+  </div>`;
+}
+function renderQueue() {
+  const jobs = (S.jobs || []).slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+  queueSig = jobs.map(j => j.id).join(',');
+  const running = jobs.filter(j => j.status === 'running').length;
+  const queued = jobs.filter(j => j.status === 'queued').length;
+  const done = jobs.filter(j => j.status === 'done').length;
+  $('#view').innerHTML = `
+    <section class="card">
+      <div class="card-head"><h3>全部任务</h3>
+        <span class="hint" style="margin-left:auto">处理中 ${running} · 排队 ${queued} · 完成 ${done} · 共 ${jobs.length}</span></div>
+      <div class="card-body">
+        ${jobs.length ? `<div class="q-grid" id="qGrid">${jobs.map(queueCard).join('')}</div>`
+          : `<div class="hint" style="padding:18px 2px">还没有任务。到「短剧解说 / 批量二创」页导入视频并开始处理，这里会显示原视频、成片和横竖两张封面。</div>`}
+      </div>
+    </section>`;
+}
+// 只改文本/进度，不重建 DOM：否则轮询会把正在播放的视频打断
+function refreshQueue() {
+  const jobs = S.jobs || [];
+  const sig = jobs.slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || '')).map(j => j.id).join(',');
+  if (sig !== queueSig || !$('#qGrid')) { renderQueue(); return; }
+  jobs.forEach(j => {
+    const card = $('#q-' + j.id.replace(/[^\w-]/g, ''));
+    if (!card) return;
+    const pct = Math.round((j.pct || 0) * 100);
+    const bar = card.querySelector('[data-role="bar"]');
+    if (bar) bar.style.width = pct + '%';
+    const st = card.querySelector('[data-role="st"]');
+    if (st) {
+      const map = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' };
+      st.textContent = (map[j.status] || j.status) + (j.status === 'running' && j.stage ? ' · ' + j.stage : '');
+    }
+    const cost = card.querySelector('[data-role="cost"]');
+    if (cost) cost.textContent = j.total_ms ? `${(j.total_ms / 1000).toFixed(1)}s` : (j.status === 'running' ? '计时中' : '-');
+  });
+}
+async function cancelJob(id) {
+  const r = await api('/api/job/cancel', { id });
+  toast(r.ok ? '已取消' : (r.error || '取消失败'), r.ok ? 'ok' : 'err');
+}
+
 function profileMeta(profile) {
   const m = {
     duanju: { title: '短剧解说', jianying: true, batch: false, desc: '导入短剧原片，自动识别台词→改写解说→配音→字幕→成片/剪映草稿' },
@@ -226,6 +331,7 @@ function renderCreate(page) {
     <div class="card-body">
       <div class="row">
         <button class="btn blue" onclick="pickFiles(${isBatch})">导入视频</button>
+        <button class="btn ${isBatch ? 'blue' : 'ghost'}" onclick="importFolder(${isBatch})" ${isBatch ? '' : 'disabled title="仅批量页支持整目录导入"'}>导入文件夹</button>
         <button class="btn ghost" onclick="batchRename()">批量处理文件名</button>
         <button class="btn red" onclick="clearFiles()">清空列表</button>
       </div>
@@ -921,7 +1027,32 @@ function pickFileInto(targetId, multi, accept, key = null) {
   showBrowser(prevDir || '', multi);
 }
 function pickDir(targetId, taskKey, jyKey = null) {
+  folderMode = false;
   showBrowser(prevDir || '', false, true, targetId, taskKey, jyKey);
+}
+
+// 批量页：选一个文件夹，把里面（含子目录）的视频一次性加入列表
+let folderMode = false;
+function importFolder(isBatch) {
+  if (!isBatch) { toast('仅批量页支持整目录导入', 'err'); return; }
+  folderMode = true;
+  pickerMode = { multi: false, kind: 'video', cb: null, target: null, key: null };
+  showBrowser(prevDir || '', false, true);
+}
+async function addFolderFiles(dir) {
+  const r = await api('/api/scan', { path: dir, recursive: true });
+  if (!r.ok) { toast(r.error, 'err'); return; }
+  if (!r.count) { toast('该目录下没有视频', 'err'); return; }
+  let added = 0;
+  (r.files || []).forEach(f => {
+    if (!S.files.find(x => x.path === f.path)) {
+      S.files.push({ path: f.path, name: f.name, status: '待处理' });
+      added++;
+    }
+  });
+  renderFileRows();
+  closeModal();
+  toast(`已加入 ${added} 个视频（共 ${S.files.length} 个）`, 'ok');
 }
 let prevDir = '';
 
@@ -938,7 +1069,7 @@ async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey
     ${crumb}
     <div class="row" style="margin:0 0 8px">
       <button class="btn ghost sm" onclick="showBrowser('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
-      ${dirMode ? `<button class="btn primary sm" onclick="choosePath('${esc(r.path).replace(/\\/g, '\\\\')}', false)">选择当前目录</button>` : ''}
+      ${dirMode ? `<button class="btn primary sm" onclick="choosePath('${esc(r.path).replace(/\\/g, '\\\\')}', false)">${folderMode ? '导入当前目录全部视频' : '选择当前目录'}</button>` : ''}
     </div>
     <div class="path-list">${drives}${dirs}${files || '<div class="path-item">（空）</div>'}</div>
     ${dirMode ? '' : '<div class="hint" style="margin-top:8px">多选请按顺序点击；每点一个就加入列表。</div>'}
@@ -955,6 +1086,11 @@ function fmtSize(n) {
   return v.toFixed(i ? 1 : 0) + u[i];
 }
 function choosePath(p, multi) {
+  if (folderMode && !pickerMode.target) {
+    folderMode = false;
+    addFolderFiles(p);
+    return;
+  }
   if (pickerMode.target) {
     const el = document.getElementById(pickerMode.target);
     if (el) el.value = p;
@@ -1010,6 +1146,7 @@ async function startTask(profile) {
   const jianying = profileMeta(profile).jianying;
   const r = await api('/api/task', {
     inputs: S.files.map(f => f.path),
+    names: S.files.map(f => (f.name || '').replace(/\.[^.]+$/, '')),
     profile,
     export_jianying: jianying
   });
@@ -1025,8 +1162,28 @@ async function pollJobs() {
   if (r.ok) {
     S.jobs = r.jobs || [];
     if (S.current === 'home') renderJobs();
+    else if (S.current === 'queue') refreshQueue();
+    else syncFileStatus();
   }
   setTimeout(pollJobs, 1500);
+}
+
+// 创作页（含批量）把任务状态回写到文件表格，能直接看到 排队/进度/完成
+function syncFileStatus() {
+  if (!S.files.length) return;
+  const byInput = {};
+  S.jobs.forEach(j => { byInput[j.input] = j; });
+  let changed = false;
+  S.files.forEach(f => {
+    const j = byInput[f.path];
+    if (!j) return;
+    const st = j.status === 'queued' ? '排队中'
+      : j.status === 'running' ? `${j.stage} ${Math.round((j.pct || 0) * 100)}%`
+      : j.status === 'done' ? '完成' : j.status === 'error' ? `失败：${(j.error || '').slice(0, 50)}`
+      : j.status;
+    if (f.status !== st) { f.status = st; changed = true; }
+  });
+  if (changed && $('#fileRows')) renderFileRows();
 }
 
 // ------------------------------------------------------------------ 工具调用
