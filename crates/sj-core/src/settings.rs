@@ -613,6 +613,22 @@ mod tests {
     }
 
     #[test]
+    fn dedup_master_switch_wins() {
+        // 子项全开，但总开关关掉时不能有任何画面处理
+        let mut t = TaskSettings::default();
+        t.dedup_scale = true;
+        t.dedup_rotate = true;
+        t.dedup_flip = true;
+        t.dedup_brightness = true;
+        t.dedup_contrast = true;
+        t.dedup_sharpen = true;
+        t.use_dedup = false;
+        assert!(!t.dedup_visual(), "总开关关闭时不应去重");
+        t.use_dedup = true;
+        assert!(t.dedup_visual(), "总开关打开且子项有勾选时应去重");
+    }
+
+    #[test]
     fn rewrite_mode_switches() {
         let mut t = TaskSettings::default();
         assert_eq!(t.rewrite_mode(), "simple");
