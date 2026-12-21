@@ -369,9 +369,9 @@ pub async fn make_cover(
         let border = l.border.trim_start_matches('#');
         let fontsize = if l.size > 0 { (h as f32 * l.size as f32 / 100.0) as u32 } else { fs };
         chain.push_str(&format!(
-            ",drawtext=textfile={}:fontfile='{}':fontsize={}:fontcolor=0x{}:borderw=4:bordercolor=0x{}:x=(w-tw)/2:y={}",
+            ",drawtext=textfile={}:fontfile={}:fontsize={}:fontcolor=0x{}:borderw=4:bordercolor=0x{}:x=(w-tw)/2:y={}",
             crate::filter_path(&tf),
-            font_file(&l.font),
+            crate::filter_path(Path::new(&font_file(&l.font))),
             fontsize,
             color,
             border,

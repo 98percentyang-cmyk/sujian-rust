@@ -640,6 +640,23 @@ async function genVoice() {
   setStatus(`生成完成：${okCount} 句`);
 }
 function setStatus(t) { const e = $('#ttsStatus'); if (e) e.textContent = t; }
+
+// 任何前端异常都要让用户看见，不允许"点了没反应"
+window.addEventListener('error', e => toast('脚本异常：' + (e.message || e.error), 'err'));
+window.addEventListener('unhandledrejection', e => toast('请求异常：' + (e.reason && e.reason.message || e.reason), 'err'));
+
+// 本机服务（字幕识别 / 配音）：状态 + 一键启动
+async function svcStatus() {
+  const r = await api('/api/service', { action: 'status' });
+  return r;
+}
+async function startSvc(name, label) {
+  toast(`正在启动${label}…首次加载模型可能要 30~90 秒`);
+  const r = await api('/api/service', { action: 'start', name });
+  if (r.ok) toast(`${label}已就绪（:${r.port}）`, 'ok');
+  else toast(`${label}启动失败：${r.error || ''}`, 'err');
+  return r;
+}
 function addRec(url, voice) {
   const box = $('#recList');
   if (!box) return;
@@ -665,7 +682,9 @@ function voiceParams() {
     <div class="row"><label class="k">火山 Token</label><input class="input grow" id="vTok" value="${esc(s.volcano_tts_token)}"></div>
     <div class="row"><label class="k">Cluster</label><input class="input grow" id="vClu" value="${esc(s.volcano_cluster || 'volcano_tts')}"></div>
     <div class="hr"></div>
-    <div class="row"><label class="k">本机配音地址</label><input class="input grow" id="vUrl" value="${esc(s.tts_url)}"></div>
+    <div class="row"><label class="k">本机配音地址</label><input class="input grow" id="vUrl" value="${esc(s.tts_url)}">
+      <button class="btn ghost" onclick="testService('tts')">测试</button>
+      <button class="btn blue" onclick="startSvc('cosyvoice','本机配音服务')">启动</button></div>
     <div class="row"><label class="k">参考音 wav</label><input class="input grow" id="vRef" value="${esc(s.voice_ref_wav || '')}" placeholder="3~10 秒干净人声"><button class="btn ghost" onclick="pickFileInto('vRef',false,[])">选择</button></div>
     <div class="hint">参考音只在「本机 CosyVoice」配音方式下生效；火山配音只需 AppID/Token。</div>
   `, [
@@ -735,7 +754,7 @@ function renderJianyingCfg() {
             <option value="2" ${jy.bgm_index === 2 ? 'selected' : ''}>不添加</option>
           </select></div>
         <div class="row"><label class="k">背景声强度</label>
-          <div class="grow">${slider('bgmDb', -30, 0, 0.1, jy.bgm_volume_db, "onJy('bgm_volume_db', this.valueAsNumber)", 'v => v.toFixed(1) + " dB"')}</div></div>
+          <div class="grow">${slider('bgmDb', -30, 0, 0.1, jy.bgm_volume_db, "onJy('bgm_volume_db', this.valueAsNumber)", 'v => v.toFixed(1) + \' dB\'')}</div></div>
       </div>
 
       <div class="row" style="margin-top:14px">
@@ -782,6 +801,7 @@ function renderZimu() {
       <div class="row"><label class="k">本机识别地址</label>
         <input class="input grow" value="${esc(s.whisper_url)}" onchange="onTask('whisper_url', this.value)">
         <button class="btn ghost" onclick="testService('whisper')">测试</button>
+        <button class="btn blue" onclick="startSvc('whisper','本机字幕识别')">启动</button>
       </div>
       <div class="row"><label class="k">火山 AppID</label>
         <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTask('volcano_app_id', this.value)">
@@ -790,9 +810,33 @@ function renderZimu() {
         <input class="input grow" value="${esc(s.volcano_token)}" onchange="onTask('volcano_token', this.value)">
       </div>
       <div class="hint" style="margin-left:74px">未配置火山凭据时，识别会自动回退到「本机电脑提取」。</div>
+      <div class="hr"></div>
+      <div class="row">
+        <label class="k">基础数据目录</label>
+        <input class="input grow" id="baseData" value="${esc(S.baseData || '')}" placeholder="BaseData 目录（含 Whisper / CosyVoice）">
+        <button class="btn ghost" onclick="pickDir('baseData', null)">浏览</button>
+        <button class="btn ghost" onclick="saveZimu()">指定</button>
+      </div>
+      <div class="row">
+        <label class="k">本机服务</label>
+        <span class="hint" id="svcState">检测中…</span>
+        <button class="btn ghost" style="margin-left:auto" onclick="startSvc('whisper','本机字幕识别')">启动字幕识别</button>
+        <button class="btn ghost" onclick="startSvc('cosyvoice','本机配音')">启动配音</button>
+      </div>
       <button class="btn primary" style="margin-top:16px;padding:0 30px" onclick="saveZimu()">保存</button>
     </div>
   </div>`;
+  refreshSvcState();
+}
+
+async function refreshSvcState() {
+  const r = await svcStatus();
+  S.baseData = r.base_data || '';
+  const el = $('#svcState');
+  if (!el) return;
+  const one = (x, n) => `${n}${x.open ? ' ✅' : (x.found ? ' ⬜ 可启动' : ' ❌ 未找到')}`;
+  el.textContent = `${one(r.whisper, '字幕识别')} · ${one(r.cosyvoice, '配音')}`;
+  el.className = 'hint ' + ((r.whisper.open || r.cosyvoice.open) ? 'green' : 'red');
 }
 
 // ------------------------------------------------------------------ 设置写回
@@ -840,7 +884,10 @@ async function saveJy() {
 }
 async function saveZimu() {
   const r = await api('/api/settings', { subtitle_source: S.settings.subtitle_source });
-  if (r.ok) { S.settings = r.settings; toast('已保存', 'ok'); } else toast(r.error, 'err');
+  const bd = $('#baseData') ? $('#baseData').value.trim() : '';
+  const r2 = await api('/api/config', { base_data: bd });
+  if (r.ok && r2.ok) { S.settings = r.settings; toast('已保存', 'ok'); refreshSvcState(); }
+  else toast(r.error || r2.error || '保存失败', 'err');
 }
 async function saveApiKey() {
   const v = $('#apiKey').value.trim();
@@ -1134,6 +1181,7 @@ async function boot() {
   S.voices = r.voices || [];
   S.jobs = r.jobs || [];
   S.machine = r.machine || '';
+  S.baseData = r.base_data || '';
   $('#verText').textContent = r.version;
   $('#verText2').textContent = r.version;
   $('#gpuSwitch').style.background = '#2ecc71';

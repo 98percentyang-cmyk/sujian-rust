@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+pub mod services;
 pub mod settings;
 pub use settings::{
     AiModels, CoverLine, JianyingCfg, ModelSlot, SettingsFile, TaskSettings,
@@ -17,6 +18,8 @@ pub use settings::{
 
 pub const APP_NAME: &str = "SujianRust";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 与原版对齐的软件版本号（界面展示用）
+pub const UI_VERSION: &str = "6.2.0";
 
 // ---------------------------------------------------------------- 配置
 
@@ -78,6 +81,10 @@ pub struct Config {
     pub subtitle: SubtitleStyle,
     /// BGM 素材目录；空则用 data_dir/bgm
     pub bgm_dir: String,
+    /// 原版 BaseData 目录（含 Whisper / CosyVoice 服务）；空则自动探测
+    pub base_data: String,
+    /// 启动时是否自动拉起本机字幕/配音服务（原版行为）
+    pub autostart_services: bool,
 }
 
 impl Default for Config {
@@ -102,11 +109,24 @@ impl Default for Config {
             max_parallel: 2,
             subtitle: SubtitleStyle::default(),
             bgm_dir: String::new(),
+            base_data: String::new(),
+            autostart_services: true,
         }
     }
 }
 
 impl Config {
+    /// 定位 BaseData：配置优先，其次自动探测
+    pub fn base_data_dir(&self) -> Option<PathBuf> {
+        if !self.base_data.trim().is_empty() {
+            let p = PathBuf::from(self.base_data.trim());
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        services::detect_base_data()
+    }
+
     /// 校验并修正不合法字段，返回被修正的说明
     pub fn sanitize(&mut self) -> Vec<String> {
         let mut notes = Vec::new();

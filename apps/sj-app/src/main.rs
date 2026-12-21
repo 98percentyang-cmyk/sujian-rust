@@ -164,6 +164,99 @@ async fn ensure_tools(app: &App) -> Result<Tools> {
 
 // ---------------------------------------------------------------- 基础页与状态
 
+// ---------------------------------------------------------------- 本机服务（字幕识别 / 声音克隆）
+
+/// 我们拉起来的服务进程（key: whisper / cosyvoice）
+fn svc_children() -> &'static Mutex<HashMap<String, std::process::Child>> {
+    static C: std::sync::OnceLock<Mutex<HashMap<String, std::process::Child>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn svc_log_path(name: &str) -> PathBuf {
+    sj_core::logs_dir().join(format!("svc-{name}.log"))
+}
+
+/// 确保某个本机服务在跑；返回 (是否可用, 说明)
+fn ensure_service(app: &App, which: &str) -> (bool, String) {
+    let cfg = app.cfg();
+    // 端口已经在听：不管是谁拉起来的，都算可用（原版也会复用已开的服务）
+    let port_first = if which == "whisper" { 6020 } else { 6010 };
+    if sj_core::services::port_open(port_first) {
+        return (true, format!(":{port_first} 已在监听"));
+    }
+    let base = match cfg.base_data_dir() {
+        Some(b) => b,
+        None => return (false, "未找到 BaseData 目录（可用 SUJIAN_BASE_DATA 环境变量指定）".into()),
+    };
+    let spec = match which {
+        "whisper" => sj_core::services::whisper_spec(&base),
+        "cosyvoice" => sj_core::services::cosyvoice_spec(&base),
+        _ => None,
+    };
+    let spec = match spec {
+        Some(s) => s,
+        None => {
+            return (
+                false,
+                format!("{} 里没有找到 {which} 服务（缺 python 或 service.py）", base.display()),
+            )
+        }
+    };
+    if sj_core::services::port_open(spec.port) {
+        return (true, format!(":{} 已在监听", spec.port));
+    }
+    let log = svc_log_path(which);
+    match sj_core::services::spawn(&spec, &log) {
+        Ok(child) => {
+            let pid = child.id();
+            svc_children().lock().unwrap().insert(which.to_string(), child);
+            sj_core::info(&format!("已拉起 {which} 服务 pid={pid} 日志={}", log.display()));
+            (true, format!("已拉起（pid {pid}），首次加载模型需要几十秒，日志：{}", log.display()))
+        }
+        Err(e) => (false, format!("拉起 {which} 失败：{e}")),
+    }
+}
+
+async fn api_service(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+    let which = body.get("name").and_then(|v| v.as_str()).unwrap_or("whisper");
+    match action {
+        "start" => {
+            // 阻塞式等待端口（最多 90 秒），前端就不用猜了
+            let (ok, msg) = ensure_service(&app, which);
+            if !ok {
+                return Json(json!({"ok": false, "error": msg}));
+            }
+            let port = if which == "whisper" { 6020 } else { 6010 };
+            let ready = tokio::task::spawn_blocking(move || {
+                sj_core::services::wait_port(port, Duration::from_secs(90))
+            })
+            .await
+            .unwrap_or(false);
+            Json(json!({"ok": ready, "detail": msg, "port": port,
+                "error": if ready { Value::Null } else { json!("端口未在 90 秒内就绪，模型可能仍在加载，稍后点「测试」再看") }}))
+        }
+        "stop" => {
+            let child = svc_children().lock().unwrap().remove(which);
+            if let Some(c) = child {
+                sj_core::services::kill(c.id());
+                Json(json!({"ok": true, "detail": format!("已停止 {which}")}))
+            } else {
+                Json(json!({"ok": false, "error": "该服务不是本程序拉起的，未做处理"}))
+            }
+        }
+        _ => {
+            let base = app.cfg().base_data_dir();
+            Json(json!({"ok": true,
+                "base_data": base.as_ref().map(|p| p.to_string_lossy().to_string()),
+                "whisper": {"port": 6020, "open": sj_core::services::port_open(6020),
+                    "found": base.as_ref().map(|b| sj_core::services::whisper_spec(b).is_some()).unwrap_or(false)},
+                "cosyvoice": {"port": 6010, "open": sj_core::services::port_open(6010),
+                    "found": base.as_ref().map(|b| sj_core::services::cosyvoice_spec(b).is_some()).unwrap_or(false)}}))
+        }
+    }
+}
+
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
@@ -228,13 +321,14 @@ async fn api_state(State(app): State<Arc<App>>) -> impl IntoResponse {
         "jobs": jobs,
         "voices": sj_ai::voice_catalog(),
         "machine": machine_id(),
+        "base_data": cfg.base_data_dir().map(|p| p.to_string_lossy().to_string()),
         "paths": {
             "data": sj_core::data_dir().to_string_lossy(),
             "logs": sj_core::logs_dir().to_string_lossy(),
             "work": sj_core::work_dir().to_string_lossy(),
         },
         "ffmpeg": ff.map(|p| p.to_string_lossy().to_string()),
-        "version": sj_core::VERSION,
+        "version": sj_core::UI_VERSION,
     }))
 }
 
@@ -390,6 +484,10 @@ async fn api_doctor(State(app): State<Arc<App>>) -> impl IntoResponse {
     let llm = !cfg.llm_base.trim().is_empty() && !cfg.llm_key.trim().is_empty();
     out.push(json!({"name":"文案模型","ok":llm,
         "detail": if llm { format!("{} @ {}", cfg.llm_model, cfg.llm_base) } else { "未配置（只影响改写文案/标题）".to_string() }}));
+    let base = cfg.base_data_dir();
+    out.push(json!({"name":"基础数据目录","ok":base.is_some(),
+        "detail": base.map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未找到 BaseData（可用「字幕提取配置 → 基础数据目录」指定）".into())}));
     let dir_ok = std::fs::create_dir_all(PathBuf::from(&cfg.out_dir)).is_ok();
     out.push(json!({"name":"输出目录","ok":dir_ok,"detail":cfg.out_dir.clone()}));
     out.push(json!({"name":"授权","ok":true,"detail":"已移除（无卡密/无机器码）"}));
@@ -405,6 +503,8 @@ async fn api_config(State(app): State<Arc<App>>, Json(body): Json<Value>) -> imp
         if o.contains_key("llm_model") { cfg.llm_model = s("llm_model", ""); }
         if o.contains_key("voice_ref_wav") { cfg.voice_ref_wav = s("voice_ref_wav", ""); }
         if o.contains_key("voice_prompt_text") { cfg.voice_prompt_text = s("voice_prompt_text", ""); }
+        if o.contains_key("base_data") { cfg.base_data = s("base_data", ""); }
+        if let Some(v) = o.get("autostart_services").and_then(|v| v.as_bool()) { cfg.autostart_services = v; }
         if let Some(v) = o.get("decode_gpu").and_then(|v| v.as_bool()) { cfg.decode_gpu = v; }
     }
     cfg.sanitize();
@@ -950,10 +1050,22 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
     sj_core::info(&format!("设置: {}", sj_core::settings::settings_path().display()));
     let app = App::new(cfg, settings);
 
+    // 原版行为：启动时自动把本机字幕/配音服务拉起来（找不到 BaseData 就跳过）
+    if app.cfg().autostart_services {
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || {
+            for which in ["whisper", "cosyvoice"] {
+                let (ok, msg) = ensure_service(&a, which);
+                sj_core::info(&format!("自动启动 {which}: {ok} {msg}"));
+            }
+        });
+    }
+
     let router = Router::new()
         .route("/", get(index))
         .route("/app.css", get(app_css))
         .route("/app.js", get(app_js))
+        .route("/api/service", post(api_service))
         .route("/api/state", get(api_state))
         .route("/api/doctor", post(api_doctor))
         .route("/api/config", post(api_config))
