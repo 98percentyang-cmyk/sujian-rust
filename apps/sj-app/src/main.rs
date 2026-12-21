@@ -6,8 +6,9 @@
 use anyhow::{bail, Context, Result};
 use axum::{
     body::Body,
-    extract::{Query, State},
-    http::{header, StatusCode},
+    extract::{Query, Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -222,19 +223,19 @@ async fn api_service(State(app): State<Arc<App>>, Json(body): Json<Value>) -> im
     let which = body.get("name").and_then(|v| v.as_str()).unwrap_or("whisper");
     match action {
         "start" => {
-            // 阻塞式等待端口（最多 90 秒），前端就不用猜了
+            // 立即返回（拉起进程只要几百毫秒），端口就绪交给后台线程等，
+            // 前端轮询 status 看 open 变 true，避免界面卡 90 秒。
             let (ok, msg) = ensure_service(&app, which);
             if !ok {
                 return Json(json!({"ok": false, "error": msg}));
             }
             let port = if which == "whisper" { 6020 } else { 6010 };
-            let ready = tokio::task::spawn_blocking(move || {
-                sj_core::services::wait_port(port, Duration::from_secs(90))
-            })
-            .await
-            .unwrap_or(false);
-            Json(json!({"ok": ready, "detail": msg, "port": port,
-                "error": if ready { Value::Null } else { json!("端口未在 90 秒内就绪，模型可能仍在加载，稍后点「测试」再看") }}))
+            let name = which.to_string();
+            std::thread::spawn(move || {
+                let ready = sj_core::services::wait_port(port, Duration::from_secs(180));
+                sj_core::info(&format!("{name} 端口 :{port} {}", if ready { "已就绪" } else { "180 秒未就绪" }));
+            });
+            Json(json!({"ok": true, "detail": msg, "port": port, "pending": true}))
         }
         "stop" => {
             let child = svc_children().lock().unwrap().remove(which);
@@ -283,6 +284,26 @@ fn ui_src(name: &str, embedded: &'static str) -> String {
         }
     }
     embedded.to_string()
+}
+
+/// 同源闸门：本服务只监听 127.0.0.1，但任何网页都能向 localhost 发请求，
+/// 因此对 /api/* 只看浏览器上报的 Sec-Fetch-Site，跨站一律 403。
+/// （本机不带该头的工具/脚本请求放行，行为与原来一致。）
+async fn same_origin_guard(req: Request, next: Next) -> Response {
+    let site = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if site == "cross-site" || site == "same-site" {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))],
+            "拒绝跨站请求",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn index() -> Html<String> {
@@ -710,6 +731,7 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
         });
     }
     app.save_jobs();
+    trim_jobs(&app);
     Json(json!({"ok": true, "ids": ids, "count": inputs.len()}))
 }
 
@@ -753,7 +775,36 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
             }
         }
     }
+    // 任务结束后释放取消位，避免 cancel 表随任务数无限增长
+    app.cancel.lock().unwrap().remove(&id);
     app.save_jobs();
+}
+
+/// 任务列表只保留最近 200 条，防止长时间运行内存与 jobs.json 无限膨胀
+fn trim_jobs(app: &Arc<App>) {
+    const KEEP: usize = 200;
+    let mut g = app.jobs.lock().unwrap();
+    if g.len() <= KEEP {
+        return;
+    }
+    let mut keys: Vec<(u64, String)> = g
+        .iter()
+        .map(|(k, v)| {
+            // id 形如 <毫秒时间戳>-<序号>，按前缀排序即时间序
+            let t = k.split('-').next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+            (t, k.clone())
+        })
+        .collect();
+    keys.sort();
+    let drop_n = keys.len() - KEEP;
+    for (_, k) in keys.into_iter().take(drop_n) {
+        if let Some(v) = g.get(&k) {
+            if v.status == "running" || v.status == "queued" {
+                continue; // 在跑的不删
+            }
+        }
+        g.remove(&k);
+    }
 }
 
 async fn api_cancel(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1020,27 +1071,36 @@ async fn api_file(Query(q): Query<FileQ>) -> Response {
     if !p.is_file() {
         return (StatusCode::NOT_FOUND, "文件不存在").into_response();
     }
+    // 只允许预览媒体/字幕类文件：这个接口能被任意网页 <img>/<video> 请求到，
+    // 不做白名单就等于把整台机器的文件读权限暴露给浏览器。
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ct = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "srt" | "txt" | "ass" => "text/plain; charset=utf-8",
+        _ => return (StatusCode::FORBIDDEN, "该类型不允许预览").into_response(),
+    };
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let lower = p.to_string_lossy().to_lowercase();
-    let ct = if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".wav") {
-        "audio/wav"
-    } else if lower.ends_with(".mp3") {
-        "audio/mpeg"
-    } else if lower.ends_with(".mp4") {
-        "video/mp4"
-    } else if lower.ends_with(".srt") || lower.ends_with(".txt") {
-        "text/plain; charset=utf-8"
-    } else {
-        "application/octet-stream"
-    };
-    ([(header::CONTENT_TYPE, ct)], Body::from(bytes)).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
 }
 
 async fn api_open(Json(body): Json<Value>) -> impl IntoResponse {
@@ -1108,6 +1168,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/tool", post(api_tool))
         .route("/api/file", get(api_file))
         .route("/api/open", post(api_open))
+        .layer(middleware::from_fn(same_origin_guard))
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))

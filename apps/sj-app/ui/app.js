@@ -654,10 +654,16 @@ async function svcStatus() {
   return r;
 }
 async function startSvc(name, label) {
-  toast(`正在启动${label}…首次加载模型可能要 30~90 秒`);
+  toast(`正在启动${label}…首次加载模型可能要 30~90 秒，这里会自动更新状态`);
   const r = await api('/api/service', { action: 'start', name });
-  if (r.ok) toast(`${label}已就绪（:${r.port}）`, 'ok');
-  else toast(`${label}启动失败：${r.error || ''}`, 'err');
+  if (!r.ok) { toast(`${label}启动失败：${r.error || ''}`, 'err'); return r; }
+  // 后端已立即返回，端口就绪靠轮询
+  for (let i = 0; i < 60; i++) {
+    await new Promise(res => setTimeout(res, 3000));
+    const st = await svcStatus();
+    if (st && st[name] && st[name].open) { toast(`${label}已就绪（:${r.port}）`, 'ok'); refreshSvcState(st); return r; }
+  }
+  toast(`${label}180 秒内未就绪，模型可能还在加载，稍后点「测试」再看`, 'err');
   return r;
 }
 function addRec(url, voice) {
@@ -1059,11 +1065,13 @@ function useTool(kind, name) {
         <button class="btn ghost" onclick="pickToolFiles(${need.multi ? 'true' : 'false'})">选择</button>
       </div>
       <div id="multiList" class="hint"></div>` : ''}
-    ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>
-      <div class="row"><label class="k">改写强度</label>
+    ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>` : ''}
+    ${kind === 'rewrite' || kind === 'title' ? `<div class="row"><label class="k">${kind === 'title' ? '标题风格' : '改写强度'}</label>
         <select class="input" id="toolMode" style="width:200px">
           <option value="simple">简单修改</option><option value="deep">深度修改</option><option value="no_change">不改写</option>
         </select></div>` : ''}
+    ${kind === 'split' ? `<div class="row"><label class="k">每行字数</label>
+        <input class="input" id="splitChars" type="number" min="4" max="60" value="${(S.settings && S.settings.jianying && S.settings.jianying.sub_max_chars) || 16}" style="width:100px"></div>` : ''}
     ${kind === 'wm' ? `<div class="row"><label class="k">水印区域</label>
         <input class="input" id="wmX" placeholder="x" style="width:70px" value="0">
         <input class="input" id="wmY" placeholder="y" style="width:70px" value="0">
@@ -1099,8 +1107,8 @@ async function runTool(kind) {
     }];
   }
   if (kind === 'quality') body.scale = +$('#qualScale').value || 2;
-  if (kind === 'rewrite') body.mode = $('#toolMode').value;
-  if (kind === 'split_lines') body.max_chars = S.settings.jianying.sub_max_chars;
+  if (kind === 'rewrite' || kind === 'title') body.mode = $('#toolMode') ? $('#toolMode').value : 'simple';
+  if (kind === 'split_lines') body.max_chars = ($('#splitChars') ? +$('#splitChars').value : 0) || S.settings.jianying.sub_max_chars;
   if (kind === 'merge') body.inputs = toolFiles.length ? toolFiles : (path ? [path] : []);
   if (kind === 'text' || kind === 'sub') {
     const r = await api('/api/asr', { path });

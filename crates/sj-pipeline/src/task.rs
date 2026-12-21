@@ -230,6 +230,10 @@ pub fn highlight_keywords(line: &str, keywords: &[String], color: &str) -> Strin
 pub struct SubStyle {
     pub font: String,
     pub size: u32,
+    /// 关键词独立字体（"默认随机" 表示跟随正文字体）
+    pub kw_font: String,
+    /// 关键词独立字号（0 表示按正文 ×1.06）
+    pub kw_size: u32,
     pub text_color: String,
     pub border_color: String,
     pub kw_color: String,
@@ -252,7 +256,12 @@ pub fn write_ass_full(
     // 字号按 1080 宽基准换算到实际画布
     let scale = st.play_h as f32 / 1920.0;
     let size = ((st.size as f32) * 4.2 * scale.max(0.4)).round().max(18.0);
-    let kw_size = size * 1.06;
+    let kw_size = if st.kw_size > 0 {
+        ((st.kw_size as f32) * 4.2 * scale.max(0.4)).round().max(18.0)
+    } else {
+        size * 1.06
+    };
+    let kw_font = if st.kw_font.trim().is_empty() { st.font.clone() } else { st.kw_font.clone() };
     let hz_size = size * 1.5;
     let mut s = String::new();
     s.push_str("[Script Info]\nScriptType: v4.00+\nWrapStyle: 2\nScaledBorderAndShadow: yes\n");
@@ -267,7 +276,7 @@ pub fn write_ass_full(
     ));
     s.push_str(&format!(
         "Style: Kw,{},{},{},&H000000FF,{},{},{},0,0,0,100,100,0,0,1,4,1,2,60,60,{},1\n",
-        st.font, kw_size as u32, hex_to_ass(&st.kw_color), hex_to_ass(&st.kw_border),
+        kw_font, kw_size as u32, hex_to_ass(&st.kw_color), hex_to_ass(&st.kw_border),
         hex_to_ass(&st.kw_color), bold,
         (st.play_h as f32 * 0.10) as u32
     ));
@@ -471,6 +480,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     let st = SubStyle {
         font: sj_media::font_file(&task.sub_font_name),
         size: task.sub_font_size,
+        kw_font: sj_media::font_file(&task.kw_font_name),
+        kw_size: task.kw_font_size,
         text_color: task.sub_text_color.clone(),
         border_color: task.sub_border_color.clone(),
         kw_color: task.kw_text_color.clone(),
@@ -518,13 +529,17 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         width: w,
         height: h,
         decode_gpu: job.decode_gpu,
-        dedup: DedupFlags {
-            scale: task.dedup_scale,
-            rotate: task.dedup_rotate,
-            flip: task.dedup_flip,
-            brightness: task.dedup_brightness,
-            contrast: task.dedup_contrast,
-            sharpen: task.dedup_sharpen,
+        // 总开关 use_dedup 必须生效：关掉就一点画面都不动
+        dedup: {
+            let dv = task.dedup_visual();
+            DedupFlags {
+                scale: dv && task.dedup_scale,
+                rotate: dv && task.dedup_rotate,
+                flip: dv && task.dedup_flip,
+                brightness: dv && task.dedup_brightness,
+                contrast: dv && task.dedup_contrast,
+                sharpen: dv && task.dedup_sharpen,
+            }
         },
         sweep: if task.use_sweep_light {
             Some(SweepSpec { transparency: task.sweep_transparency, speed: task.sweep_speed, width: task.sweep_width })
@@ -563,7 +578,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 width: w,
                 height: h,
                 decode_gpu: false,
-                dedup: DedupFlags { scale: task.dedup_scale, rotate: task.dedup_rotate, flip: task.dedup_flip, brightness: task.dedup_brightness, contrast: task.dedup_contrast, sharpen: task.dedup_sharpen },
+                dedup: {
+                    let dv = task.dedup_visual();
+                    DedupFlags { scale: dv && task.dedup_scale, rotate: dv && task.dedup_rotate, flip: dv && task.dedup_flip, brightness: dv && task.dedup_brightness, contrast: dv && task.dedup_contrast, sharpen: dv && task.dedup_sharpen }
+                },
                 sweep: if task.use_sweep_light { Some(SweepSpec { transparency: task.sweep_transparency, speed: task.sweep_speed, width: task.sweep_width }) } else { None },
                 pip,
                 mask,
@@ -588,8 +606,21 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         if task.auto_title && !script.is_empty() {
             match gen_title(ctx.cfg, &ctx.cfg.llm_model, &script, task.title_from_content).await {
                 Ok(t2) if !t2.is_empty() => title = t2,
-                _ => title = script.chars().take(20).collect(),
+                Ok(_) => {
+                    title = script.chars().take(20).collect();
+                    ctx.log("WARN", "标题模型返回空，已用文案前 20 字代替");
+                }
+                Err(e) => {
+                    title = script.chars().take(20).collect();
+                    ctx.log("WARN", &format!("生成标题失败，已用文案前 20 字代替：{e}"));
+                }
             }
+        }
+        if task.cover_ai || task.cover_title_only_ai {
+            ctx.log(
+                "WARN",
+                "AI 画面配封面/AI 只出标题暂未接入（需要多模态模型 + 画面匹配），本轮用原片抽帧 + 规则标题出封面",
+            );
         }
         if task.auto_cover {
             let frame = work.join("cover_frame.jpg");
@@ -822,7 +853,8 @@ mod tests {
     fn ass_has_three_styles() {
         let segs = vec![Segment { start: 0.0, end: 1.0, text: "测试一句话".into() }];
         let st = SubStyle {
-            font: "msyh".into(), size: 12, text_color: "#FFFFFF".into(),
+            font: "msyh".into(), size: 12, kw_font: String::new(), kw_size: 14,
+            text_color: "#FFFFFF".into(),
             border_color: "#000000".into(), kw_color: "#FFD400".into(), kw_border: "#000000".into(),
             play_w: 1080, play_h: 1920,
         };

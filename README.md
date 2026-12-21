@@ -126,7 +126,21 @@ $env:SUJIAN_UI_DIR='E:\BaiduNetdiskDownload\速剪AI\速剪Rust\apps\sj-app\ui'
 设了 `SUJIAN_UI_DIR`（或把 `ui\` 目录放到 exe 同级），界面文件就从磁盘实时读，改完刷新浏览器即可；
 没设就退回内嵌版本，单 exe 分发行为不变。跑 Rust 逻辑改动时先 `cargo check`，只改界面就别编译。
 
-## 六、自检
+## 六、CR 记录（2026-12-21 第二轮，逐条可验证）
+
+| 问题 | 影响 | 修法 | 验证 |
+|---|---|---|---|
+| `use_dedup` 总开关没被读 | 关掉“是否去重”仍会缩放/旋转/翻转 | 改用 `task.dedup_visual()` 与各子开关取与 | 单测 34 全绿 |
+| `kw_font_name` / `kw_font_size` 没接线 | 关键词字幕字体字号调了没反应 | `SubStyle` 增加 `kw_font`/`kw_size`，写进 ASS 的 `Kw` 样式 | ASS 三样式单测 |
+| 生成标题失败静默兜底 | 用户不知道标题是“前 20 字”凑的 | 失败/空结果都打 WARN 说明原因 | 日志可查 |
+| `cover_ai` / `cover_title_only_ai` 静默忽略 | 勾了 AI 封面，实际没生效也不吭声 | 明确 WARN：未接入，本轮用抽帧+规则标题 | 任务日志 |
+| `/api/file` 可读任意文件 | 任意网页的 `<img>` 就能读你整台机器的文件 | 扩展名白名单 + `nosniff` | `.wav` 200 / `settings.json` 403 |
+| `/api/*` 无同源限制 | 恶意网页可跨站调用本地接口 | `Sec-Fetch-Site: cross-site/same-site` → 403 | 带该头请求返回 403 |
+| 任务表与 cancel 表只增不减 | 长时间跑内存/`jobs.json` 无限涨 | 结束后移除 cancel 位，任务保留最近 200 条（在跑的不删） | 代码路径 |
+| 点“启动配音/启动字幕识别”卡 90 秒 | 界面像死了 | 后端拉起即返回，端口就绪交给后台线程 + 前端轮询 | 接口 203ms 返回，前端 toast 自动变“已就绪” |
+| 字幕分行弹窗给了“改写强度” | 字段驴唇不对马嘴，改不了每行字数 | 改成「每行字数」数字框并真正传给 `max_chars` | 实测 5 行输出 |
+
+## 七、自检
 
 ```powershell
 .\scripts\selfcheck.ps1                      # 编译 → 单测 → doctor → probe → 端到端
@@ -140,6 +154,6 @@ pwsh -File .\tools\api-selftest.ps1 -Video <视频> -WithAsr -WithTts   # 连重
 
 当前单测：sj-core 10、sj-media 8、sj-ai 4、sj-pipeline 7、sj-app 5，共 **34 个，全绿**。
 
-## 七、许可
+## 八、许可
 
 MIT。ffmpeg、faster-whisper、CosyVoice2 及其权重遵循各自许可。
