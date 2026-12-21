@@ -257,15 +257,43 @@ async fn api_service(State(app): State<Arc<App>>, Json(body): Json<Value>) -> im
     }
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+/// 界面资源读取：默认用内嵌的（单 exe 分发）；开发时设 `SUJIAN_UI_DIR`
+/// 或把 `ui\` 放在 exe 同级目录，就直接读磁盘文件——改界面不用重新编译，刷新即可。
+fn ui_src(name: &str, embedded: &'static str) -> String {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(d) = std::env::var("SUJIAN_UI_DIR") {
+        if !d.trim().is_empty() {
+            dirs.push(std::path::PathBuf::from(d));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            dirs.push(p.join("ui"));
+            if let Some(p2) = p.parent() {
+                dirs.push(p2.join("ui"));
+            }
+        }
+    }
+    for d in dirs {
+        let f = d.join(name);
+        if f.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&f) {
+                return s;
+            }
+        }
+    }
+    embedded.to_string()
+}
+
+async fn index() -> Html<String> {
+    Html(ui_src("index.html", INDEX_HTML))
 }
 
 async fn app_css() -> Response {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8"),
          (header::CACHE_CONTROL, "no-store")],
-        APP_CSS,
+        ui_src("app.css", APP_CSS),
     )
         .into_response()
 }
@@ -274,7 +302,7 @@ async fn app_js() -> Response {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
          (header::CACHE_CONTROL, "no-store")],
-        APP_JS,
+        ui_src("app.js", APP_JS),
     )
         .into_response()
 }

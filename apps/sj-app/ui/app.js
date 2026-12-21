@@ -146,13 +146,13 @@ function renderHome() {
   <div class="fn-grid">
     ${fnCard('短剧解说', '适合全平台', 'green', '导入一部短剧原片即可自动生成解说文案并匹配对应的画面。', [
       { t: '单个创作', cls: 'primary', go: 'duanju' },
-      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_duanju' }])}
+      { t: '批量创作', cls: 'ghost', go: 'batch_duanju' }])}
     ${fnCard('二创去重（剪映版）', '适合百家平台', 'blue', '导入你要处理的爆款视频进行解说二创，自动修改解说文案配音后自动导出到剪映草稿。', [
       { t: '单个创作', cls: 'primary', go: 'quchong_jianying' },
-      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_jianying' }])}
+      { t: '批量创作', cls: 'ghost', go: 'batch_jianying' }])}
     ${fnCard('二创去重（直出版）', '适合百家平台', 'blue', '导入你要处理的爆款视频进行解说二创，自动修改解说文案配音后，自动修改标题生成封面，并导出到你指定的目录。', [
       { t: '单个创作', cls: 'primary', go: 'quchong_zhichu' },
-      { t: '批量创作 🔒', cls: 'ghost', go: 'batch_zhichu' }])}
+      { t: '批量创作', cls: 'ghost', go: 'batch_zhichu' }])}
     ${fnCard('影视解说', '适合全平台', 'green', '导入一部电影、电视剧或综艺的原片，软件会自动解析视频，然后根据你的要求和提示词，生成对应的解说文案。', [
       { t: '立即创作', cls: 'primary', go: 'yingshi' }])}
     ${fnCard('小工具中心', '常用工具', 'gray', '常用的一些小功能，比如下载无水印视频、批量提取文案等。', [
@@ -184,10 +184,11 @@ function renderJobs() {
   }
   el.innerHTML = jobs.slice(0, 12).map(j => {
     const st = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' }[j.status] || j.status;
+    const stTxt = j.status === 'running' && j.stage ? `${st} · ${esc(j.stage)}` : st;
     const color = j.status === 'done' ? '#4ecb71' : j.status === 'error' ? '#ff6b6b' : '#7fb4ff';
     return `<div class="job-card">
       <div class="t"><span>${esc(j.input.split(/[\\/]/).pop())}</span>
-        <span class="st" style="color:${color}">${st} · ${esc(j.stage)}</span></div>
+        <span class="st" style="color:${color}">${stTxt}</span></div>
       <div class="bar"><i style="width:${Math.round((j.pct || 0) * 100)}%"></i></div>
       <div class="lg">${(j.logs || []).slice(-4).map(esc).join('<br>') || ''}</div>
       ${j.output ? `<div class="out"><span class="link" onclick="openPath('${esc(j.output)}')">打开成片目录</span>
