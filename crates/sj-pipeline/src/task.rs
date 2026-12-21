@@ -112,6 +112,14 @@ impl<'a> Ctx2<'a> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
+    /// 阶段边界检查取消位：取消后不再启动下一个阶段，避免白白跑完
+    fn check(&self) -> Result<()> {
+        if self.cancelled() {
+            self.log("WARN", "任务已取消，停止后续阶段");
+            anyhow::bail!("任务已取消");
+        }
+        Ok(())
+    }
     fn stage(&self, name: &str, pct: f32) {
         self.reporter.stage(self.job_id, name, pct);
     }
@@ -393,6 +401,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
 
     // ---- P0 探测
     ctx.stage("P0 探测", 0.0);
+    ctx.check()?;
     let t = Instant::now();
     let info: MediaInfo = sj_media::probe(&ctx.tools.ffprobe, input)?;
     ctx.log("INFO", &format!("探测：{} → {}", input.display(), info.brief()));
@@ -408,6 +417,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     if !job.dedup_only {
         // ---- P1 抽音
         ctx.stage("P1 抽音", 0.0);
+        ctx.check()?;
         let t = Instant::now();
         let wav = work.join("audio.wav");
         let mut has_audio = info.has_audio;
@@ -422,6 +432,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         // ---- P2 识别
         if has_audio {
             ctx.stage("P2 字幕识别", 0.0);
+            ctx.check()?;
             let t = Instant::now();
             match sj_ai::transcribe(&ctx.cfg.whisper_url, &wav).await {
                 Ok(asr) if !asr.segments.is_empty() => {
@@ -441,6 +452,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         let mut note3 = "沿用原文本".to_string();
         if mode != "off" && !script.is_empty() {
             ctx.stage("P3 文案", 0.0);
+            ctx.check()?;
             let model = ctx.cfg.llm_model.clone();
             match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style())
                 .await
@@ -463,6 +475,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
 
         // ---- P4 逐句配音
         ctx.stage("P4 配音", 0.0);
+        ctx.check()?;
         let t = Instant::now();
         let max_chars = job.jianying.max_chars();
         let lines = split_lines(&script, max_chars);
@@ -550,6 +563,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
 
     // ---- P6 合成
     ctx.stage("P6 合成", 0.0);
+    ctx.check()?;
     let t = Instant::now();
     let out_path = out_dir.join(format!("{}_{}{}.mp4", stem, sj_core::timestamp(), tag));
     let enc = sj_media::Encoder::from_name(&job.encoder).unwrap_or(ctx.tools.encoder);
@@ -655,6 +669,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     let mut covers: Vec<String> = Vec::new();
     if !job.dedup_only && (task.auto_title || task.auto_cover) {
         ctx.stage("P7 标题封面", 0.0);
+        ctx.check()?;
         let t = Instant::now();
         if task.auto_title && !script.is_empty() {
             match gen_title(ctx.cfg, &ctx.cfg.llm_model, &script, task.title_from_content).await {
@@ -715,6 +730,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     let mut draft_path = String::new();
     if job.export_jianying && !job.dedup_only {
         ctx.stage("P8 剪映草稿", 0.0);
+        ctx.check()?;
         let t = Instant::now();
         match export_draft(ctx, job, &out_path, &segments, voice_wav.as_deref(), &title, info.duration) {
             Ok(p) => {

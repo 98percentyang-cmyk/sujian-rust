@@ -219,7 +219,7 @@ function syncPlay(id) {
   if (!card) return;
   const out = card.querySelector('video.q-video.out');
   const src = card.querySelector('video.q-video.src');
-  const btn = card.querySelector('[data-role="sync"]');
+  const btn = card.querySelector('.q-foot [data-role="sync"]');
   if (!out || !src) { toast('这条任务还没有成片可比对', 'err'); return; }
   const label = t => { if (btn) btn.textContent = t; };
   const playing = !out.paused || !src.paused;
@@ -240,27 +240,42 @@ function syncPlay(id) {
   out.addEventListener('pause', done, { once: true });
   src.addEventListener('pause', done, { once: true });
 }
-function queueCard(j) {
-  const stMap = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' };
-  const st = stMap[j.status] || j.status;
-  const color = j.status === 'done' ? '#4ecb71' : j.status === 'error' ? '#ff6b6b' : j.status === 'queued' ? '#f0b83c' : '#7fb4ff';
-  const pct = Math.round((j.pct || 0) * 100);
+// ===== 任务队列：大批量「一行一条」折叠列表 =====
+let qOpen = new Set();
+try { qOpen = new Set(JSON.parse(localStorage.getItem('sujian.qOpen') || '[]')); } catch (e) { qOpen = new Set(); }
+let qFilter = 'all', qQuery = '', qLimit = 60;
+let qsTimer = 0;
+function qSaveOpen() { try { localStorage.setItem('sujian.qOpen', JSON.stringify([...qOpen].slice(-400))); } catch (e) {} }
+function qStyle(j) {
+  const map = {
+    queued: ['排队中', '#f0b83c'], running: ['处理中', '#7fb4ff'], done: ['已完成', '#4ecb71'],
+    error: ['失败', '#ff6b6b'], cancelled: ['已取消', '#8a8a8a']
+  };
+  return map[j.status] || [j.status || '-', '#8a8a8a'];
+}
+function qStatusText(j) {
+  return qStyle(j)[0] + (j.status === 'running' && j.stage ? ' · ' + j.stage : '');
+}
+function qCost(j) {
   const ms = j.total_ms || 0;
-  const cost = ms ? `${(ms / 1000).toFixed(1)}s` : (j.status === 'running' ? '计时中' : '-');
-  const c16 = coverOf(j, '16x9');
-  const c916 = coverOf(j, '9x16');
-  const name = j.name || (j.input || '').split(/[\\/]/).pop();
-  return `<div class="q-card" id="q-${esc(j.id)}">
-    <div class="q-head">
-      <div class="q-name" title="${esc(j.input)}">${esc(name)}</div>
-      <div class="q-meta">
-        <span class="q-badge" data-role="st" style="color:${color};border-color:${color}33">${esc(st)}${j.status === 'running' && j.stage ? ' · ' + esc(j.stage) : ''}</span>
-        <span class="q-dim">${esc(profileMeta(j.profile).title)}</span>
-        <span class="q-dim" data-role="cost">${cost}</span>
-      </div>
-    </div>
-    <div class="bar"><i data-role="bar" style="width:${pct}%"></i></div>
-    <div class="q-media">
+  return ms ? (ms / 1000).toFixed(1) + 's' : (j.status === 'running' ? '计时中' : '-');
+}
+function qAll() {
+  let js = (S.jobs || []).slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+  if (qFilter === 'active') js = js.filter(j => j.status === 'running' || j.status === 'queued');
+  else if (qFilter === 'done') js = js.filter(j => j.status === 'done');
+  else if (qFilter === 'err') js = js.filter(j => j.status === 'error' || j.status === 'cancelled');
+  if (qQuery) {
+    const q = qQuery.toLowerCase();
+    js = js.filter(j => ((j.name || '') + ' ' + (j.title || '') + ' ' + (j.input || '')).toLowerCase().includes(q));
+  }
+  return js;
+}
+// 展开时才创建 video/img 大图：几十上百条任务也只有折叠行，不卡
+function qBody(j) {
+  const c16 = coverOf(j, '16x9'), c916 = coverOf(j, '9x16');
+  const idq = esc(j.id);
+  return `<div class="q-media">
       <div class="q-cell">
         <div class="q-label">封面 · 横版 16:9</div>
         ${c16 ? `<img class="q-cover" src="${fileUrl(c16)}" onclick="playFile('${esc(c16)}')">` : `<div class="q-ph">未生成</div>`}
@@ -271,7 +286,7 @@ function queueCard(j) {
       </div>
       <div class="q-cell bbox">
         <div class="q-label"><span class="new">生成视频（新）</span></div>
-        ${j.output ? `<video class="q-video out" preload="metadata" controls playsinline src="${fileUrl(j.output)}#t=0.3"></video>` : `<div class="q-ph">${j.status === 'done' ? '无成片' : '生成中…'}</div>`}
+        ${j.output ? `<video class="q-video out" preload="metadata" controls playsinline src="${fileUrl(j.output)}#t=0.3"></video>` : `<div class="q-ph">${j.status === 'running' || j.status === 'queued' ? '生成中…' : '无成片'}</div>`}
       </div>
       <div class="q-cell bbox">
         <div class="q-label">原视频</div>
@@ -280,52 +295,150 @@ function queueCard(j) {
     </div>
     <div class="q-foot">
       <span class="q-dim">${esc(j.title || '')}</span>
-      <span class="q-acts">
-        ${j.output ? `<span class="link" data-role="sync" onclick="syncPlay('${esc(j.id)}')">▶ 同步比对</span>
-        <span class="link" onclick="playFile('${esc(j.output)}')">播放成片</span>
-        <span class="link" onclick="openPath('${esc(j.output)}')">打开目录</span>` : ''}
-        ${j.draft ? `<span class="link" onclick="openPath('${esc(j.draft)}')">打开剪映草稿</span>` : ''}
-        ${j.status === 'running' || j.status === 'queued' ? `<span class="link red" onclick="cancelJob('${esc(j.id)}')">取消</span>` : ''}
+      <span class="q-acts big">
+        ${j.output ? `<a onclick="syncPlay('${idq}')" data-role="sync">▶ 同步比对</a>
+        <a onclick="playFile('${esc(j.output)}')">播放成片</a>
+        <a onclick="openPath('${esc(j.output)}')">打开目录</a>` : ''}
+        ${j.draft ? `<a onclick="openPath('${esc(j.draft)}')">打开剪映草稿</a>` : ''}
+        ${j.status === 'running' || j.status === 'queued' ? `<a class="red" onclick="cancelJob('${idq}')">取消</a>` : ''}
       </span>
     </div>
     ${j.error ? `<div class="q-err">${esc(j.error).slice(0, 300)}</div>` : ''}
-    <div class="q-log">${(j.logs || []).slice(-3).map(esc).join('<br>')}</div>
+    <div class="q-log">${(j.logs || []).slice(-3).map(esc).join('<br>')}</div>`;
+}
+function qRow(j) {
+  const open = qOpen.has(j.id);
+  const [st, color] = qStyle(j);
+  const pct = Math.round((j.pct || 0) * 100);
+  const c16 = coverOf(j, '16x9');
+  const name = j.name || (j.input || '').split(/[\\/]/).pop();
+  const when = (j.started_at || '').replace('T', ' ').slice(5, 16);
+  const idq = esc(j.id);
+  return `<div class="q-card${open ? ' open' : ''}" id="q-${idq}">
+    <div class="q-row" onclick="toggleQ('${idq}')">
+      <span class="q-caret">▸</span>
+      <span class="q-thumb">${c16 ? `<img loading="lazy" decoding="async" src="${fileUrl(c16)}">` : `<span class="q-thumb-ph">无封面</span>`}</span>
+      <span class="q-main">
+        <b class="q-name" title="${esc(j.input)}">${esc(name)}</b>
+        <span class="q-sub">${esc(profileMeta(j.profile).title)} · ${esc(when)}${j.title ? ' · ' + esc(j.title) : ''}</span>
+      </span>
+      <span class="q-badge" data-role="st" style="color:${color};border-color:${color}44">${esc(qStatusText(j))}</span>
+      <span class="q-pw"><i data-role="bar" style="width:${pct}%"></i></span>
+      <span class="q-pct" data-role="pct">${pct}%</span>
+      <span class="q-cost" data-role="cost">${qCost(j)}</span>
+      <span class="q-acts">
+        ${j.output ? `<a onclick="event.stopPropagation();syncPlay('${idq}')" data-role="sync">比对</a>
+        <a onclick="event.stopPropagation();playFile('${esc(j.output)}')">播放</a>
+        <a onclick="event.stopPropagation();openPath('${esc(j.output)}')">目录</a>` : ''}
+        ${j.draft ? `<a onclick="event.stopPropagation();openPath('${esc(j.draft)}')">剪映</a>` : ''}
+        ${j.status === 'running' || j.status === 'queued' ? `<a class="red" onclick="event.stopPropagation();cancelJob('${idq}')">取消</a>` : ''}
+      </span>
+    </div>
+    <div class="q-body">${open ? qBody(j) : ''}</div>
   </div>`;
 }
+function toggleQ(id) {
+  const card = document.getElementById('q-' + id);
+  if (qOpen.has(id)) {
+    qOpen.delete(id);
+    // 收起时清空媒体，释放视频解码
+    if (card) { card.classList.remove('open'); const b = card.querySelector('.q-body'); if (b) b.innerHTML = ''; }
+  } else {
+    qOpen.add(id);
+    const j = (S.jobs || []).find(x => x.id === id);
+    if (card && j) {
+      card.classList.add('open');
+      const b = card.querySelector('.q-body');
+      if (b) b.innerHTML = qBody(j);
+    }
+  }
+  qSaveOpen();
+}
+function qSetFilter(k) { qFilter = k; qLimit = 60; renderQueue(); }
+function qDoSearch(v) {
+  qQuery = v;
+  clearTimeout(qsTimer);
+  qsTimer = setTimeout(() => { qLimit = 60; renderQueue(); }, 260);
+}
+function qExpandAll(flag) {
+  let list = qAll().slice(0, qLimit);
+  if (flag && list.length > 6) {
+    list = list.slice(0, 6);
+    toast('一次最多展开 6 条，避免同时解码太多视频', 'err');
+  }
+  list.forEach(j => { if (flag) qOpen.add(j.id); else qOpen.delete(j.id); });
+  qSaveOpen();
+  renderQueue();
+}
+function qMore() { qLimit += 120; renderQueue(); }
+function qClearFinished() {
+  showModal('清理历史', `<div class="hint" style="line-height:1.9">将删除所有「已完成 / 失败 / 已取消」的任务记录（成片、封面文件不会被删除）。<br>正在处理和排队的任务会保留。</div>`,
+    [{ t: '取消', fn: closeModal }, { t: '确认清理', cls: 'red', fn: qDoClearFinished }]);
+}
+async function qDoClearFinished() {
+  const r = await api('/api/jobs/clear', {});
+  if (!r.ok) { toast(r.error || '清理失败', 'err'); return; }
+  qOpen.clear(); qSaveOpen();
+  const st = await api('/api/state');
+  if (st.ok) S.jobs = st.jobs || [];
+  closeModal();
+  renderQueue();
+  toast(`已清理 ${r.dropped} 条历史记录`, 'ok');
+}
 function renderQueue() {
-  const jobs = (S.jobs || []).slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
-  queueSig = jobs.map(j => j.id).join(',');
-  const running = jobs.filter(j => j.status === 'running').length;
-  const queued = jobs.filter(j => j.status === 'queued').length;
-  const done = jobs.filter(j => j.status === 'done').length;
+  const all = (S.jobs || []).slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+  const run = all.filter(j => j.status === 'running').length;
+  const qd = all.filter(j => j.status === 'queued').length;
+  const done = all.filter(j => j.status === 'done').length;
+  const err = all.filter(j => j.status === 'error').length;
+  const list = qAll();
+  const show = list.slice(0, qLimit);
+  queueSig = all.map(j => j.id).join(',');
+  const sy = window.scrollY || 0;
+  const hadFocus = document.activeElement && document.activeElement.id === 'qSearch';
+  const tabs = [['all', '全部 ' + all.length], ['active', '进行中 ' + (run + qd)], ['done', '完成 ' + done], ['err', '失败 ' + err]];
   $('#view').innerHTML = `
-    <section class="card">
-      <div class="card-head"><h3>全部任务</h3>
-        <span class="hint" style="margin-left:auto">处理中 ${running} · 排队 ${queued} · 完成 ${done} · 共 ${jobs.length}</span></div>
-      <div class="card-body">
-        ${jobs.length ? `<div class="q-grid" id="qGrid">${jobs.map(queueCard).join('')}</div>`
-          : `<div class="hint" style="padding:18px 2px">还没有任务。到「短剧解说 / 批量二创」页导入视频并开始处理，这里会显示原视频、成片和横竖两张封面。</div>`}
-      </div>
-    </section>`;
+  <section class="card q-panel">
+    <div class="card-head"><h3>全部任务</h3>
+      <span class="hint" style="margin-left:auto">处理中 ${run} · 排队 ${qd} · 完成 ${done} · 共 ${all.length}</span></div>
+    <div class="q-tools">
+      <input id="qSearch" class="q-search" placeholder="搜索任务名 / 标题 / 路径" value="${esc(qQuery)}" oninput="qDoSearch(this.value)">
+      <div class="q-tabs">${tabs.map(([k, t]) => `<span class="q-tab${qFilter === k ? ' on' : ''}" onclick="qSetFilter('${k}')">${t}</span>`).join('')}</div>
+      <button class="btn ghost sm" onclick="qExpandAll(1)">展开全部</button>
+      <button class="btn ghost sm" onclick="qExpandAll(0)">收起全部</button>
+      <button class="btn ghost sm" onclick="qClearFinished()">清理已结束</button>
+      <span class="hint" style="margin-left:auto">显示 ${Math.min(qLimit, list.length)}/${list.length}</span>
+    </div>
+    <div class="q-head-row"><span></span><span>封面</span><span>任务 / 时间</span><span>状态</span><span>进度</span><span></span><span>耗时</span><span>操作</span></div>
+    <div class="q-list" id="qList">
+      ${show.length ? show.map(qRow).join('') : `<div class="hint" style="padding:16px 12px">${all.length ? '没有匹配的任务。' : '还没有任务。到「短剧解说 / 批量二创」页导入视频并开始处理。'}</div>`}
+    </div>
+    ${list.length > show.length ? `<div class="q-more"><button class="btn ghost sm" onclick="qMore()">加载更多（还有 ${list.length - show.length} 条）</button></div>` : ''}
+  </section>`;
+  window.scrollTo(0, sy);
+  if (hadFocus) { const el = $('#qSearch'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
 // 只改文本/进度，不重建 DOM：否则轮询会把正在播放的视频打断
 function refreshQueue() {
   const jobs = S.jobs || [];
   const sig = jobs.slice().sort((a, b) => (b.started_at || '').localeCompare(a.started_at || '')).map(j => j.id).join(',');
-  if (sig !== queueSig || !$('#qGrid')) { renderQueue(); return; }
+  if (sig !== queueSig || !$('#qList')) { renderQueue(); return; }
   jobs.forEach(j => {
-    const card = $('#q-' + j.id.replace(/[^\w-]/g, ''));
+    const card = document.getElementById('q-' + j.id);
     if (!card) return;
     const pct = Math.round((j.pct || 0) * 100);
     const bar = card.querySelector('[data-role="bar"]');
     if (bar) bar.style.width = pct + '%';
+    const pctEl = card.querySelector('[data-role="pct"]');
+    if (pctEl) pctEl.textContent = pct + '%';
     const st = card.querySelector('[data-role="st"]');
     if (st) {
-      const map = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' };
-      st.textContent = (map[j.status] || j.status) + (j.status === 'running' && j.stage ? ' · ' + j.stage : '');
+      const [t, color] = qStyle(j);
+      st.textContent = qStatusText(j);
+      st.style.color = color; st.style.borderColor = color + '44';
     }
     const cost = card.querySelector('[data-role="cost"]');
-    if (cost) cost.textContent = j.total_ms ? `${(j.total_ms / 1000).toFixed(1)}s` : (j.status === 'running' ? '计时中' : '-');
+    if (cost) cost.textContent = qCost(j);
   });
 }
 async function cancelJob(id) {
@@ -1350,7 +1463,7 @@ function showModal(title, body, buttons = []) {
     <div class="modal">
       <div class="modal-head"><h3>${esc(title)}</h3><span class="x" onclick="closeModal()">✕</span></div>
       <div class="modal-body">${body}</div>
-      <div class="modal-foot">${buttons.map((b, i) => `<button class="btn ${b.cls}" data-i="${i}">${b.t}</button>`).join('')}</div>
+      <div class="modal-foot">${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-i="${i}">${b.t}</button>`).join('')}</div>
     </div></div>`;
   $$('.modal-foot .btn').forEach((el, i) => el.onclick = buttons[i].fn);
 }

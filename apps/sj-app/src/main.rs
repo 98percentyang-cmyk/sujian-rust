@@ -909,6 +909,17 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
         Ok(p) => p,
         Err(_) => return,
     };
+    if cancel.load(Ordering::SeqCst) {
+        // 排队期间就被取消了：拿到许可后直接结束，不要白跑一遍
+        if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
+            j.status = "cancelled".into();
+            j.stage = "已取消".into();
+            j.logs.push("[WARN] 排队中被取消".into());
+        }
+        app.cancel.lock().unwrap().remove(&id);
+        app.save_jobs();
+        return;
+    }
     if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
         if j.status == "queued" {
             j.status = "running".into();
@@ -936,23 +947,41 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
         job_id: &id,
     };
     let res = sj_pipeline::run_task(&ctx, &input, &job).await;
+    let was_cancelled = cancel.load(Ordering::SeqCst);
     if let Some(j) = app.jobs.lock().unwrap().get_mut(&id) {
         match res {
             Ok(r) => {
-                j.status = if r.ok { "done".into() } else { "error".into() };
-                j.pct = 1.0;
-                j.stage = "完成".into();
-                j.output = r.output;
-                j.covers = r.covers;
-                j.title = r.title;
-                j.total_ms = r.total_ms;
-                j.stages = r.stages;
-                j.draft = r.draft.clone();
+                if was_cancelled {
+                    // 取消后跑完的残余结果不要盖成“完成”
+                    j.status = "cancelled".into();
+                    j.stage = "已取消".into();
+                    j.output = r.output;
+                    j.covers = r.covers;
+                    j.title = r.title;
+                    j.draft = r.draft.clone();
+                    j.logs.push("[WARN] 任务已取消".into());
+                } else {
+                    j.status = if r.ok { "done".into() } else { "error".into() };
+                    j.pct = 1.0;
+                    j.stage = "完成".into();
+                    j.output = r.output;
+                    j.covers = r.covers;
+                    j.title = r.title;
+                    j.total_ms = r.total_ms;
+                    j.stages = r.stages;
+                    j.draft = r.draft.clone();
+                }
             }
             Err(e) => {
-                j.status = "error".into();
-                j.error = format!("{e:#}");
-                j.logs.push(format!("[ERROR] {e:#}"));
+                if was_cancelled {
+                    j.status = "cancelled".into();
+                    j.stage = "已取消".into();
+                    j.logs.push("[WARN] 任务已取消".into());
+                } else {
+                    j.status = "error".into();
+                    j.error = format!("{e:#}");
+                    j.logs.push(format!("[ERROR] {e:#}"));
+                }
             }
         }
     }
@@ -986,6 +1015,18 @@ fn trim_jobs(app: &Arc<App>) {
         }
         g.remove(&k);
     }
+}
+
+/// 清理历史：删掉已结束（完成/失败/取消）的任务记录，正在跑和排队的保留
+async fn api_jobs_clear(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let dropped = {
+        let mut g = app.jobs.lock().unwrap();
+        let before = g.len();
+        g.retain(|_, j| j.status == "running" || j.status == "queued");
+        before - g.len()
+    };
+    app.save_jobs();
+    Json(json!({"ok": true, "dropped": dropped}))
 }
 
 async fn api_cancel(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1394,6 +1435,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/scan", post(api_scan))
         .route("/api/task", post(api_task))
         .route("/api/job/cancel", post(api_cancel))
+        .route("/api/jobs/clear", post(api_jobs_clear))
         .route("/api/tts", post(api_tts))
         .route("/api/asr", post(api_asr))
         .route("/api/tool", post(api_tool))
