@@ -491,7 +491,7 @@ async fn api_doctor(State(app): State<Arc<App>>) -> impl IntoResponse {
     let dir_ok = std::fs::create_dir_all(PathBuf::from(&cfg.out_dir)).is_ok();
     out.push(json!({"name":"输出目录","ok":dir_ok,"detail":cfg.out_dir.clone()}));
     out.push(json!({"name":"授权","ok":true,"detail":"已移除（无卡密/无机器码）"}));
-    Json(json!({"items": out, "version": sj_core::VERSION}))
+    Json(json!({"items": out, "version": sj_core::UI_VERSION}))
 }
 
 async fn api_config(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {

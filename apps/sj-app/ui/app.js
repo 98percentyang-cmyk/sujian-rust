@@ -96,7 +96,9 @@ function renderNav() {
 }
 
 function go(id) {
+  if (!PAGES.find(x => x.id === id)) id = 'home';
   S.current = id;
+  if (location.hash.slice(1) !== id) location.hash = id;
   const p = PAGES.find(x => x.id === id) || PAGES[0];
   $('#pageTitle').textContent = p.title;
   $('#noticeBar').style.display = id === 'home' ? 'flex' : 'none';
@@ -1186,7 +1188,8 @@ async function boot() {
   $('#verText2').textContent = r.version;
   $('#gpuSwitch').style.background = '#2ecc71';
   renderNav();
-  go('home');
+  go(location.hash.slice(1) || 'home');
+  window.addEventListener('hashchange', () => go(location.hash.slice(1) || 'home'));
   $('#collapseBtn').onclick = () => $('#sidebar').classList.toggle('collapsed');
   $('#checkUpdate').onclick = () => toast('当前已是最新版本（本地版无联网更新）');
   pollJobs();

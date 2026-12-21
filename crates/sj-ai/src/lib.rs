@@ -125,7 +125,7 @@ pub async fn tts(base: &str, text: &str, spk_audio: &str, prompt_text: &str, spe
         "prompt_text": prompt_text,
         "speed": speed,
     });
-    let c = client(1800)?;
+    let c = client(420)?;
     let r = c.post(&url).json(&body).send().await.with_context(|| format!("请求 {url} 失败"))?;
     if !r.status().is_success() {
         let code = r.status();
