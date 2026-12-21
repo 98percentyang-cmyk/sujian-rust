@@ -213,6 +213,33 @@ function coverOf(j, ratio) {
   // 文件名形如 xxx_封面_16x9.jpg / xxx_封面_9x16.jpg
   return list.find(c => c.replace(/\\/g, '/').toLowerCase().includes('_' + ratio)) || '';
 }
+// 新成片（左）与原视频（右）同时播放，用来比对画面/节奏是否一致
+function syncPlay(id) {
+  const card = document.getElementById('q-' + id);
+  if (!card) return;
+  const out = card.querySelector('video.q-video.out');
+  const src = card.querySelector('video.q-video.src');
+  const btn = card.querySelector('[data-role="sync"]');
+  if (!out || !src) { toast('这条任务还没有成片可比对', 'err'); return; }
+  const label = t => { if (btn) btn.textContent = t; };
+  const playing = !out.paused || !src.paused;
+  if (playing) {
+    out.pause(); src.pause();
+    out.muted = false; src.muted = true;
+    label('▶ 同步比对');
+    return;
+  }
+  // 以原视频当前进度为基准对齐新成片，再一起播；两边都静音避免重声
+  const t = src.currentTime || 0;
+  try { if (isFinite(out.duration) && out.duration) out.currentTime = Math.min(t, out.duration - 0.05); } catch (e) {}
+  src.muted = true; out.muted = true;
+  const done = () => label('▶ 同步比对');
+  Promise.resolve(src.play()).catch(done);
+  Promise.resolve(out.play()).catch(done);
+  label('⏸ 停止比对');
+  out.addEventListener('pause', done, { once: true });
+  src.addEventListener('pause', done, { once: true });
+}
 function queueCard(j) {
   const stMap = { queued: '排队中', running: '处理中', done: '已完成', error: '失败', cancelled: '已取消' };
   const st = stMap[j.status] || j.status;
@@ -235,14 +262,6 @@ function queueCard(j) {
     <div class="bar"><i data-role="bar" style="width:${pct}%"></i></div>
     <div class="q-media">
       <div class="q-cell">
-        <div class="q-label">原视频</div>
-        <video class="q-video" preload="metadata" muted playsinline src="${fileUrl(j.input)}#t=0.3"></video>
-      </div>
-      <div class="q-cell">
-        <div class="q-label">生成视频</div>
-        ${j.output ? `<video class="q-video" preload="metadata" controls playsinline src="${fileUrl(j.output)}#t=0.3"></video>` : `<div class="q-ph">${j.status === 'done' ? '无成片' : '生成中…'}</div>`}
-      </div>
-      <div class="q-cell">
         <div class="q-label">封面 · 横版 16:9</div>
         ${c16 ? `<img class="q-cover" src="${fileUrl(c16)}" onclick="playFile('${esc(c16)}')">` : `<div class="q-ph">未生成</div>`}
       </div>
@@ -250,11 +269,20 @@ function queueCard(j) {
         <div class="q-label">封面 · 竖版 9:16</div>
         ${c916 ? `<img class="q-cover tall" src="${fileUrl(c916)}" onclick="playFile('${esc(c916)}')">` : `<div class="q-ph">未生成</div>`}
       </div>
+      <div class="q-cell bbox">
+        <div class="q-label"><span class="new">生成视频（新）</span></div>
+        ${j.output ? `<video class="q-video out" preload="metadata" controls playsinline src="${fileUrl(j.output)}#t=0.3"></video>` : `<div class="q-ph">${j.status === 'done' ? '无成片' : '生成中…'}</div>`}
+      </div>
+      <div class="q-cell bbox">
+        <div class="q-label">原视频</div>
+        <video class="q-video src" preload="metadata" controls muted playsinline src="${fileUrl(j.input)}#t=0.3"></video>
+      </div>
     </div>
     <div class="q-foot">
       <span class="q-dim">${esc(j.title || '')}</span>
       <span class="q-acts">
-        ${j.output ? `<span class="link" onclick="playFile('${esc(j.output)}')">播放成片</span>
+        ${j.output ? `<span class="link" data-role="sync" onclick="syncPlay('${esc(j.id)}')">▶ 同步比对</span>
+        <span class="link" onclick="playFile('${esc(j.output)}')">播放成片</span>
         <span class="link" onclick="openPath('${esc(j.output)}')">打开目录</span>` : ''}
         ${j.draft ? `<span class="link" onclick="openPath('${esc(j.draft)}')">打开剪映草稿</span>` : ''}
         ${j.status === 'running' || j.status === 'queued' ? `<span class="link red" onclick="cancelJob('${esc(j.id)}')">取消</span>` : ''}
