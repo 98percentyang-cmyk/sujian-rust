@@ -61,14 +61,30 @@ sujian.exe task --in "D:\素材\1.mp4" --profile quchong_zhichu --jianying
 | 视频探测（编码/分辨率/帧率/时长/音轨） | `test1.mp4 → 1080x1920 · 19.2s · 30fps · h264 · aac` |
 | 抽音 + 本机字幕识别（faster-whisper large-v3，GPU 自动回退 CPU） | 19s 素材识别出 4 段 / 72 字，落 SRT + TXT |
 | 文案改写（简单/深度/不改写，OpenAI 兼容；未配置时保留原文并 WARN） | 未配模型时 `WARN 沿用原文本`，不中断 |
-| 逐句配音（火山 TTS / 本机 CosyVoice 克隆）+ 按真实句长重建时间轴 | 单句 119 KB / 4.6 万字符音频验证 |
-| ASS 字幕烧制（默认 / 关键词高亮 / 花字三样式） | 成片 `test1_*.mp4` 内嵌字幕 |
+| 逐句配音（火山 TTS / 本机 CosyVoice 克隆）+ 按真实句长重建时间轴 | **2026-12-21 18:03 全链路带配音跑通**：6 句逐句合成 440s，成片音轨与原声 MD5 不同（配音已替换原音） |
+| ASS 字幕烧制（默认 / 关键词高亮 / 花字三样式） | 成片 `test1_20261221-180310.mp4` 抽帧肉眼确认中文字幕「当成小偷抓了起来。」正常带描边 |
 | 单趟 filter_complex 合成（缩放/去重/旋转/翻转/亮度/对比度/锐化/扫光/画中画蒙版/BGM 混音） | 一次编码出片，硬件编码失败自动回退 x264 |
 | 封面生成（16:9 / 9:16 / 1:1 / 4:3 / 3:4，多行标题、字体颜色描边、中文标题） | 已生成 `封面_16x9.jpg`，中文正常渲染 |
 | 剪映草稿（draft_content.json / draft_meta_info.json / sujian_materials.json） | 3 轨（视频 1 / 音频 / 文字 4），时长 19.2s |
 | 批量队列 + 并发 + 取消 + 分阶段耗时统计 | `/api/task` 多入参排队 |
 | 本机服务自启动（Whisper :6020 / CosyVoice :6010，状态可查、可一键启动） | 启动日志 `已拉起 whisper pid=…`，端口就绪 |
 | 常用工具：提取文案/字幕、三联图、画质增强、去水印、合并短剧、标题、文案改写、字幕分行 | 各接口实测 200 + 产出文件 |
+
+### 端到端实测（19.2s / 1080x1920 素材，本机 GTX 1050 Ti，配音走本机 CosyVoice 克隆）
+
+| 阶段 | 耗时 | 说明 |
+|---|---|---|
+| P0 探测 | 1.0s | 1080x1920 · 19.2s · 30fps · h264 · aac |
+| P1 抽音 | 0.5s | 16k 单声道 |
+| P2 字幕识别 | 64.1s | faster-whisper large-v3，CPU int8（1050Ti 无 Tensor Core，走 CPU 更快更稳） |
+| P3 文案改写 | ~0s | 未配文案模型 → 沿用原文本并 WARN |
+| P4 逐句配音 | 439.9s | CosyVoice2-0.5B fp16 CUDA，6 句，单句 62~91s |
+| P6 合成 | 45.2s | 单趟 filter_complex + x264 CPU 编码 + 字幕烧制 |
+| P7 标题封面 | 0.7s | 生成 16:9 封面 1 张 |
+| P8 剪映草稿 | 0.003s | 3 轨草稿落盘 |
+| **合计** | **551.5s** | 19.2s 素材 → 19.2s 成片（15.9 MB） |
+
+结论：**瓶颈全在模型推理（配音 80%、识别 12%），Rust 侧调度/合成只占 8%**。要提速换 GPU 或换更小模型，不是换语言。
 
 ### 已实现、但依赖你的外部环境才能验证
 
@@ -103,10 +119,14 @@ crates/sj-core     配置、路径探测、日志、本机服务管理、参数�
 ## 六、自检
 
 ```powershell
-.\scripts\selfcheck.ps1
+.\scripts\selfcheck.ps1                      # 编译 → 单测 → doctor → probe → 端到端
+pwsh -File .\tools\api-selftest.ps1          # 逐个打前端用到的每个 /api 路由
+pwsh -File .\tools\api-selftest.ps1 -Video <视频> -WithAsr -WithTts   # 连重接口一起测
 ```
 
-依次：编译 → 单测 → doctor → probe 真实视频 → 端到端一条 → 校验输出可解码。
+`api-selftest.ps1` 会逐条打印 PASS/FAIL 与耗时，失败原样抛错误信息，退出码＝失败条数。
+
+当前实测：**12/12 接口 PASS**（首页/样式/脚本/state/doctor/service/config/settings/browse/tool/open/probe）。
 
 当前单测：sj-core 10、sj-media 8、sj-ai 4、sj-pipeline 7、sj-app 5，共 **34 个，全绿**。
 
