@@ -135,10 +135,20 @@ function renderHome() {
       <span class="hint">本版已彻底移除授权校验，无卡密、无解绑、无联网验证。</span>
     </div>
     <div class="line">
+      <span class="lbl">接口地址</span>
+      <input class="input" id="apiBase" placeholder="https://api.openlux.ai/v1（OpenAI 兼容中转，填到 /v1 为止）" value="${esc(s.api_base)}">
+    </div>
+    <div class="line">
       <span class="lbl">算力AIKey</span>
-      <input class="input" id="apiKey" placeholder="填写你自己的 API Key（OpenAI 兼容）" value="${esc(s.api_key)}">
+      <input class="input" id="apiKey" type="password" placeholder="sk-...（填中转站给你的 Key）" value="${esc(s.api_key)}">
+      <button class="btn ghost" onclick="toggleKey()">显示</button>
       <button class="btn ghost" onclick="saveApiKey()">保存</button>
+      <button class="btn primary" onclick="testAiConn()">测试连接</button>
       <span class="link" onclick="showApiHelp()">算力平台网站 ↗</span>
+    </div>
+    <div class="line" id="aiTestLine" style="display:none">
+      <span class="lbl">连通性</span>
+      <span class="hint" id="aiTestOut"></span>
     </div>
   </div>
 
@@ -758,6 +768,24 @@ function renderAiModel() {
   <div class="setting-wrap">
     <div class="setting-title">AI模型配置</div>
     <div class="setting-sub">为每个功能模块单独指定 AI 模型，修改后即时生效。</div>
+    <div class="setting-panel" style="margin-bottom:14px">
+      <div class="model-row">
+        <span class="name">接口地址</span>
+        <input class="input" id="apiBase" value="${esc(S.settings.api_base)}" placeholder="https://api.openlux.ai/v1">
+      </div>
+      <div class="model-row">
+        <span class="name">API Key</span>
+        <input class="input" id="apiKey" type="password" value="${esc(S.settings.api_key)}" placeholder="sk-...">
+        <button class="btn ghost" onclick="toggleKey()">显示</button>
+      </div>
+      <div class="row" style="margin-top:10px;align-items:center;gap:12px">
+        <button class="btn ghost" onclick="saveApiKey()">保存地址与 Key</button>
+        <button class="btn primary" onclick="testAiConn()">测试连接</button>
+        <button class="btn ghost" onclick="pullModels()">拉取模型列表</button>
+        <span class="hint" id="aiTestOut" style="flex:1"></span>
+      </div>
+      <div class="hint" style="margin-top:8px">任意 OpenAI 兼容中转都可以用（例：https://api.openlux.ai/v1）。模型名直接填中转支持的模型，如 gpt-5.5-pro、deepseek-chat。</div>
+    </div>
     <div class="setting-panel">
       ${rows.map(([k, n]) => `<div class="model-row">
         <span class="name">${n}</span>
@@ -766,7 +794,7 @@ function renderAiModel() {
       </div>`).join('')}
       <div class="row" style="margin-top:14px">
         <button class="btn primary" style="padding:0 30px" onclick="saveModels()">保存配置</button>
-        <span class="hint" style="margin-left:12px">接口地址与 Key 在首页「算力AIKey」里配置（OpenAI 兼容）</span>
+        <span class="hint" style="margin-left:12px">修改后即时生效；文案改写/标题生成都走这里的「生成文案」模型</span>
       </div>
     </div>
   </div>`;
@@ -1156,10 +1184,63 @@ async function saveZimu() {
   if (r.ok && r2.ok) { S.settings = r.settings; toast('已保存', 'ok'); refreshSvcState(); }
   else toast(r.error || r2.error || '保存失败', 'err');
 }
+// Key 默认打码，点一下才明文（避免截图/录屏泄露）
+function toggleKey() {
+  const i = $('#apiKey');
+  if (!i) return;
+  i.type = i.type === 'password' ? 'text' : 'password';
+}
 async function saveApiKey() {
   const v = $('#apiKey').value.trim();
-  const r = await api('/api/settings', { api_key: v });
-  if (r.ok) { S.settings = r.settings; toast('API Key 已保存', 'ok'); } else toast(r.error, 'err');
+  const b = ($('#apiBase') || {}).value ? $('#apiBase').value.trim() : S.settings.api_base;
+  const r = await api('/api/settings', { api_key: v, api_base: b });
+  if (r.ok) { S.settings = r.settings; toast('接口地址与 API Key 已保存', 'ok'); } else toast(r.error, 'err');
+}
+// 用当前（或表单里刚填的）base/key/model 发一次最小请求，明确告诉你通不通、卡在哪
+// 拉中转站真实可用的模型名，塞进 datalist，模型输入框点一下就能选
+async function pullModels() {
+  const out = $('#aiTestOut');
+  if (out) out.textContent = '正在拉取模型列表…';
+  const r = await api('/api/ai/models', {
+    api_base: ($('#apiBase') || {}).value ? $('#apiBase').value.trim() : '',
+    api_key: ($('#apiKey') || {}).value ? $('#apiKey').value.trim() : ''
+  });
+  if (!r.ok) { if (out) out.textContent = r.error || '拉取失败'; toast('拉取模型失败', 'err'); return; }
+  let dl = $('#modelList');
+  if (!dl) {
+    dl = document.createElement('datalist');
+    dl.id = 'modelList';
+    document.body.appendChild(dl);
+  }
+  dl.innerHTML = r.models.map(m => `<option value="${esc(m)}"></option>`).join('');
+  document.querySelectorAll('#view input[id^="m_"]').forEach(i => i.setAttribute('list', 'modelList'));
+  if (out) out.textContent = `已拉取 ${r.count} 个模型，模型输入框可直接下拉选择`;
+  toast(`可用模型 ${r.count} 个`, 'ok');
+}
+async function testAiConn() {
+  const out = $('#aiTestOut');
+  const line = $('#aiTestLine');
+  const btn = event && event.target ? event.target : null;
+  if (line) line.style.display = 'flex';
+  if (out) out.textContent = '正在请求…';
+  if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+  try {
+    const modelEl = $('#m_script');
+    const r = await api('/api/ai/test', {
+      api_base: ($('#apiBase') || {}).value ? $('#apiBase').value.trim() : '',
+      api_key: ($('#apiKey') || {}).value ? $('#apiKey').value.trim() : '',
+      model: modelEl ? modelEl.value.trim() : ''
+    });
+    if (r.ok) {
+      if (out) out.textContent = `连接正常 · ${r.ms}ms · 模型 ${r.model} · 返回「${r.reply}」`;
+      toast('文案模型连接正常', 'ok');
+    } else {
+      if (out) out.textContent = r.error || '连接失败';
+      toast('连接失败，原因见下方', 'err');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
+  }
 }
 async function testService(which) {
   const r = await api('/api/doctor', {});

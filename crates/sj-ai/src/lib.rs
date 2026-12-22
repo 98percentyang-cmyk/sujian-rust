@@ -161,16 +161,149 @@ struct Choice {
 }
 #[derive(Debug, Deserialize)]
 struct Msg {
+    /// 兼容 string 与 [{type:"text",text:"..."}] 两种返回形态
     #[serde(default)]
-    content: String,
+    content: serde_json::Value,
 }
 
-/// OpenAI 兼容 /chat/completions
-pub async fn chat(o: &ChatOpts) -> Result<String> {
-    if o.base.trim().is_empty() || o.key.trim().is_empty() {
-        bail!("未配置文案模型（base/key 为空）");
+/// 把 content（字符串或分段数组）拍平成纯文本
+fn content_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|p| {
+                let t = p.get("text").and_then(|x| x.as_str())?;
+                let ty = p.get("type").and_then(|x| x.as_str()).unwrap_or("text");
+                if ty == "text" || ty == "output_text" { Some(t.trim()) } else { None }
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
     }
-    let url = format!("{}/chat/completions", norm(&o.base));
+}
+
+/// 常见网关错误码 → 用户能看懂的话（先读上游 error.code/message，再退回按状态码猜）
+fn explain(code: u16, body: &str) -> String {
+    let brief: String = body.chars().take(300).collect();
+    let up = serde_json::from_str::<serde_json::Value>(body).ok();
+    let ecode = up
+        .as_ref()
+        .and_then(|v| v.pointer("/error/code").or_else(|| v.pointer("/error/type")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let emsg = up
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let low = emsg.to_lowercase();
+
+    if ecode.contains("model_not_found") || low.contains("none of the groups") || low.contains("model not found") {
+        return format!(
+            "模型名不可用：这个 Key 的分组里没有该模型的可用通道。换成中转确实支持的模型（如 gpt-6-sol、deepseek-v4.1-flash-1214），或先点「拉取模型列表」照抄名字。上游：{brief}"
+        );
+    }
+    if low.contains("temporarily unavailable") || low.contains("overloaded") {
+        return format!("模型服务临时不可用（上游故障，不是你的配置问题）。换一个模型或过几分钟重试。上游：{brief}");
+    }
+    if low.contains("insufficient") || low.contains("quota") || low.contains("balance") {
+        return format!("额度不足：中转账户余额/额度用尽。上游：{brief}");
+    }
+    if ecode.contains("invalid_api_key") || low.contains("invalid api key") || low.contains("incorrect api key") {
+        return format!("API Key 无效：Key 写错、被禁用或已过期。上游：{brief}");
+    }
+    match code {
+        401 => format!("API Key 无效或未授权（HTTP 401）。上游：{brief}"),
+        402 => format!("余额不足或额度用尽（HTTP 402）。上游：{brief}"),
+        403 => format!("无权限访问该模型（HTTP 403）。可能 Key 未开通这个模型。上游：{brief}"),
+        404 => format!("接口不存在（HTTP 404）。base 应形如 https://api.xxx.ai/v1，末尾不要带 /chat/completions。上游：{brief}"),
+        429 => format!("请求过于频繁或并发超限（HTTP 429）。降低并发或稍后重试。上游：{brief}"),
+        500..=599 => format!("上游服务异常（HTTP {code}），不是本地问题。稍后重试。上游：{brief}"),
+        _ => format!("文案模型返回 HTTP {code}: {brief}"),
+    }
+}
+
+/// GET {base}/models —— 拉中转站实际可用的模型名，避免用户猜模型名
+pub async fn list_models(base: &str, key: &str) -> Result<Vec<String>> {
+    if base.trim().is_empty() || key.trim().is_empty() {
+        bail!("接口地址或 API Key 为空");
+    }
+    let mut b = norm(base);
+    if let Some(i) = b.find("/chat/completions") {
+        b.truncate(i);
+    }
+    let url = format!("{b}/models");
+    let c = client(30)?;
+    let r = c
+        .get(&url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .with_context(|| format!("请求 {url} 失败（检查网络/代理/域名）"))?;
+    if !r.status().is_success() {
+        let code = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        bail!("{}", explain(code, &text));
+    }
+    let v: serde_json::Value = r.json().await.context("模型列表返回不是合法 JSON")?;
+    let mut ids: Vec<String> = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        bail!("模型列表为空（该 Key 可能未开通任何模型）");
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn chat_url(base: &str) -> String {
+    let b = norm(base);
+    if b.ends_with("/chat/completions") {
+        b
+    } else {
+        format!("{b}/chat/completions")
+    }
+}
+
+/// 部分中转要求 base 带 /v1，用户常只填域名；404 时补 /v1 再试一次
+fn chat_url_fallback(base: &str) -> Option<String> {
+    let b = norm(base);
+    if b.ends_with("/chat/completions") || b.contains("/v1") || b.ends_with("/v1/") {
+        return None;
+    }
+    Some(format!("{b}/v1/chat/completions"))
+}
+
+/// OpenAI 兼容 /chat/completions（支持自定义 base_url，如 api.openlux.ai/v1）
+pub async fn chat(o: &ChatOpts) -> Result<String> {
+    chat_with_meta(o).await.map(|r| r.reply)
+}
+
+/// 与 chat 相同，但额外返回耗时/model，供「测试连接」用
+pub struct ChatMeta {
+    pub reply: String,
+    pub url: String,
+    pub ms: u128,
+}
+
+pub async fn chat_with_meta(o: &ChatOpts) -> Result<ChatMeta> {
+    if o.base.trim().is_empty() || o.key.trim().is_empty() {
+        bail!("未配置文案模型：接口地址或 API Key 为空");
+    }
+    if o.model.trim().is_empty() {
+        bail!("未配置模型名（如 gpt-5.5-pro / deepseek-chat）");
+    }
     let body = serde_json::json!({
         "model": o.model,
         "temperature": o.temperature,
@@ -180,28 +313,43 @@ pub async fn chat(o: &ChatOpts) -> Result<String> {
         ],
     });
     let c = client(300)?;
-    let r = c
+    let started = std::time::Instant::now();
+    let mut url = chat_url(&o.base);
+    let mut r = c
         .post(&url)
         .bearer_auth(&o.key)
         .json(&body)
         .send()
         .await
-        .with_context(|| format!("请求 {url} 失败"))?;
-    if !r.status().is_success() {
-        let code = r.status();
-        let text = r.text().await.unwrap_or_default();
-        bail!("文案模型返回 HTTP {code}: {}", text.chars().take(300).collect::<String>());
+        .with_context(|| format!("请求 {url} 失败（检查网络/代理/域名）"))?;
+
+    // base 少了 /v1 造成 404 时自动补一次，避免用户被地址格式绊住
+    if r.status().as_u16() == 404 {
+        if let Some(alt) = chat_url_fallback(&o.base) {
+            if let Ok(r2) = c.post(&alt).bearer_auth(&o.key).json(&body).send().await {
+                if r2.status().is_success() {
+                    url = alt;
+                    r = r2;
+                }
+            }
+        }
     }
-    let resp: ChatResp = r.json().await.context("文案模型返回解析失败")?;
+
+    if !r.status().is_success() {
+        let code = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        bail!("{}", explain(code, &text));
+    }
+    let resp: ChatResp = r.json().await.context("文案模型返回不是合法 JSON（可能是 HTML 错误页）")?;
     let content = resp
         .choices
         .first()
-        .map(|c| c.message.content.trim().to_string())
+        .map(|c| content_text(&c.message.content))
         .unwrap_or_default();
     if content.is_empty() {
-        bail!("文案模型返回空内容");
+        bail!("文案模型返回空内容（检查模型名是否存在、或该模型只返回了推理字段）");
     }
-    Ok(content)
+    Ok(ChatMeta { reply: content, url, ms: started.elapsed().as_millis() })
 }
 
 // ---------------------------------------------------------------- 火山配音（原版默认配音方式）
@@ -378,5 +526,37 @@ mod tests {
     #[test]
     fn norm_strips_slash() {
         assert_eq!(norm("http://127.0.0.1:6010/"), "http://127.0.0.1:6010");
+    }
+
+    #[test]
+    fn chat_url_shapes() {
+        assert_eq!(chat_url("https://api.openlux.ai/v1"), "https://api.openlux.ai/v1/chat/completions");
+        assert_eq!(chat_url("https://api.openlux.ai/v1/"), "https://api.openlux.ai/v1/chat/completions");
+        assert_eq!(
+            chat_url("https://api.openlux.ai/v1/chat/completions"),
+            "https://api.openlux.ai/v1/chat/completions"
+        );
+        assert_eq!(chat_url_fallback("https://api.openlux.ai/v1"), None);
+        assert_eq!(
+            chat_url_fallback("https://api.openlux.ai").as_deref(),
+            Some("https://api.openlux.ai/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn content_accepts_string_and_array() {
+        let s = serde_json::json!("你好");
+        assert_eq!(content_text(&s), "你好");
+        let arr = serde_json::json!([
+            {"type": "text", "text": "第一段"},
+            {"type": "text", "text": "第二段"}
+        ]);
+        assert_eq!(content_text(&arr), "第一段第二段");
+        let mixed = serde_json::json!([
+            {"type": "reasoning", "text": "思考"},
+            {"type": "text", "text": "答案"}
+        ]);
+        assert_eq!(content_text(&mixed), "答案");
+        assert_eq!(content_text(&serde_json::Value::Null), "");
     }
 }

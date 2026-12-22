@@ -140,6 +140,10 @@ impl App {
         if !s.api_key.trim().is_empty() {
             c.llm_key = s.api_key.clone();
         }
+        // 模型名以「AI模型配置」里的填写为准，避免 config.json 的旧模型名一直生效
+        if !s.models.script.model.trim().is_empty() {
+            c.llm_model = s.models.script.model.trim().to_string();
+        }
         c.bgm_dir = s.bgm_dir.clone();
         c.subtitle = SubtitleStyle {
             font: sj_media::font_file(&s.task.sub_font_name),
@@ -1058,6 +1062,58 @@ async fn api_cancel(State(app): State<Arc<App>>, Json(body): Json<Value>) -> imp
 
 // ---------------------------------------------------------------- 配音试听 / 字幕识别
 
+/// 文案模型连通性测试：不改配置也能测表单里刚填的值
+async fn api_ai_test(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let s = app.settings();
+    let pick = |k: &str| body.get(k).and_then(|v| v.as_str()).map(|x| x.trim().to_string());
+    let base = pick("api_base").filter(|x| !x.is_empty()).unwrap_or_else(|| s.api_base.clone());
+    let key = pick("api_key").filter(|x| !x.is_empty()).unwrap_or_else(|| s.api_key.clone());
+    let model = pick("model")
+        .filter(|x| !x.is_empty())
+        .or_else(|| {
+            let m = &s.models;
+            [&m.script, &m.plot, &m.rewrite_analysis, &m.search_bg]
+                .into_iter()
+                .map(|x| x.model.trim().to_string())
+                .find(|x| !x.is_empty())
+        })
+        .unwrap_or_default();
+
+    if base.is_empty() {
+        return Json(json!({"ok": false, "error": "接口地址为空。填中转站给出的 base，例如 https://api.openlux.ai/v1"}));
+    }
+    if key.is_empty() {
+        return Json(json!({"ok": false, "error": "API Key 为空"}));
+    }
+    let opts = sj_ai::ChatOpts {
+        base: base.clone(),
+        key,
+        model: model.clone(),
+        system: "你是接口连通性测试助手，只按用户要求回复。".into(),
+        user: "只回复四个字：连接正常".into(),
+        temperature: 0.2,
+    };
+    match sj_ai::chat_with_meta(&opts).await {
+        Ok(m) => Json(json!({
+            "ok": true, "base": base, "model": model, "url": m.url, "ms": m.ms,
+            "reply": m.reply.chars().take(200).collect::<String>()
+        })),
+        Err(e) => Json(json!({"ok": false, "base": base, "model": model, "error": format!("{e:#}")})),
+    }
+}
+
+/// 拉取中转站可用模型列表（GET {base}/models）
+async fn api_ai_models(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let s = app.settings();
+    let pick = |k: &str| body.get(k).and_then(|v| v.as_str()).map(|x| x.trim().to_string());
+    let base = pick("api_base").filter(|x| !x.is_empty()).unwrap_or_else(|| s.api_base.clone());
+    let key = pick("api_key").filter(|x| !x.is_empty()).unwrap_or_else(|| s.api_key.clone());
+    match sj_ai::list_models(&base, &key).await {
+        Ok(ids) => Json(json!({"ok": true, "count": ids.len(), "models": ids})),
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
 async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
     let s = app.settings();
     let cfg = app.cfg();
@@ -1272,7 +1328,8 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
         "title" => {
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let cfg = app.cfg();
-            match sj_pipeline::gen_title(&cfg, &cfg.llm_model, &text, s.task.title_from_content).await {
+            let model = if s.models.script.model.trim().is_empty() { cfg.llm_model.clone() } else { s.models.script.model.clone() };
+            match sj_pipeline::gen_title(&cfg, &model, &text, s.task.title_from_content).await {
                 Ok(t) => Json(json!({"ok": true, "title": t})),
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
@@ -1281,9 +1338,15 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("simple").to_string();
             let cfg = app.cfg();
+            // 有单独的「一键改写分析」模型就用它，否则跟生成文案同一个模型
+            let model = if s.models.rewrite_analysis.model.trim().is_empty() {
+                cfg.llm_model.clone()
+            } else {
+                s.models.rewrite_analysis.model.clone()
+            };
             match sj_pipeline::rewrite_script(
                 &cfg,
-                &cfg.llm_model,
+                &model,
                 &text,
                 &mode,
                 s.task.deep_think,
@@ -1453,6 +1516,8 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/jobs/clear", post(api_jobs_clear))
         .route("/api/tts", post(api_tts))
         .route("/api/asr", post(api_asr))
+        .route("/api/ai/test", post(api_ai_test))
+        .route("/api/ai/models", post(api_ai_models))
         .route("/api/tool", post(api_tool))
         .route("/api/file", get(api_file))
         .route("/api/open", post(api_open))
