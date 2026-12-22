@@ -315,15 +315,41 @@ pub async fn chat_with_meta(o: &ChatOpts) -> Result<ChatMeta> {
     let c = client(300)?;
     let started = std::time::Instant::now();
     let mut url = chat_url(&o.base);
-    let mut r = c
-        .post(&url)
-        .bearer_auth(&o.key)
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("请求 {url} 失败（检查网络/代理/域名）"))?;
+
+    // 网络抖动/网关 5xx/限流在批量场景很常见，重试 3 次（1.5s、3s 退避），
+    // 否则一次抖动就会让整条片子退回原文本（实测 60s 素材上白等 168 秒）
+    let mut r: Option<reqwest::Response> = None;
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        let target = if attempt == 0 {
+            url.clone()
+        } else {
+            chat_url_fallback(&o.base).unwrap_or_else(|| url.clone())
+        };
+        match c.post(&target).bearer_auth(&o.key).json(&body).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 429 || code >= 500 {
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = explain(code, &text);
+                } else {
+                    url = target;
+                    r = Some(resp);
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = format!("请求 {target} 失败（{e}）");
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(1500 * (attempt + 1))).await;
+        }
+    }
+    let r = r.ok_or_else(|| anyhow::anyhow!("{last_err}（已重试 3 次）"))?;
 
     // base 少了 /v1 造成 404 时自动补一次，避免用户被地址格式绊住
+    let mut r = r;
     if r.status().as_u16() == 404 {
         if let Some(alt) = chat_url_fallback(&o.base) {
             if let Ok(r2) = c.post(&alt).bearer_auth(&o.key).json(&body).send().await {
