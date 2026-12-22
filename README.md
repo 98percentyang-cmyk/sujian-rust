@@ -190,3 +190,8 @@ pwsh -File .\tools\api-selftest.ps1 -Video <视频> -WithAsr -WithTts   # 连重
 ## 九、许可
 
 MIT。ffmpeg、faster-whisper、CosyVoice2 及其权重遵循各自许可。
+
+- 2026-12-22 工具页文件选择：pickToolFiles 支持 image（三联图能选 jpg）、picker 独立到 #pickerRoot（不再冲掉工具表单）、choosePath 增加 tool 分支（选完不污染创作列表）、多选改为累积 + 「清空已选」
+- 2026-12-22 配音页：生成中禁用按钮、逐句进度「正在生成第 n/N 句」、每句成功即入「配音记录」（带句子片段）；本机 CosyVoice 1050Ti 实测每句 30~130s
+- 2026-12-22 /api/task 增加方案白名单（duanju/yingshi/quchong_*/batch_*），非法值回退 quchong_zhichu；实测批量直出 3 条（各 ~150~200s）、剪映草稿 3 轨、去水印、画质增强 2x 均真产出
+- 2026-12-22 首页授权区只留说明文字，激活卡密/激活/解绑按钮彻底移除

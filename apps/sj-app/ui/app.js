@@ -131,10 +131,8 @@ function renderHome() {
   <div class="card activate-card">
     <div class="line"><span class="lbl">电脑编号</span><span class="machine-id">${esc(S.machine)}</span></div>
     <div class="line">
-      <span class="lbl">激活卡密</span>
-      <input class="input" placeholder="已移除授权校验，无需卡密" disabled>
-      <button class="btn primary" disabled>激活</button>
-      <button class="btn ghost" disabled>解绑</button>
+      <span class="lbl">授权</span>
+      <span class="hint">本版已彻底移除授权校验，无卡密、无解绑、无联网验证。</span>
     </div>
     <div class="line">
       <span class="lbl">算力AIKey</span>
