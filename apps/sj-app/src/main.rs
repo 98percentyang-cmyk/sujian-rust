@@ -818,6 +818,19 @@ struct JobReq {
     dedup_only: Option<bool>,
 }
 
+/// 方案 id 白名单（与前端 PAGES / profileMeta 对齐），非法值回退 quchong_zhichu
+fn normalize_profile(p: &str) -> &'static str {
+    match p.trim() {
+        "duanju" => "duanju",
+        "yingshi" => "yingshi",
+        "quchong_jianying" => "quchong_jianying",
+        "batch_jianying" => "batch_jianying",
+        "batch_zhichu" => "batch_zhichu",
+        "batch_duanju" => "batch_duanju",
+        _ => "quchong_zhichu",
+    }
+}
+
 async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl IntoResponse {
     let mut inputs: Vec<PathBuf> = req.inputs.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
     let mut names: Vec<String> = req.names.clone();
@@ -835,8 +848,10 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
 
     let s = app.settings();
     let mut task = s.task.clone();
+    // 方案白名单：非法值一律回退 quchong_zhichu，避免前端传错导致解说风格/流程走偏
+    let profile = normalize_profile(&req.profile);
     let mut job = sj_pipeline::TaskJob::new(
-        if req.profile.is_empty() { "quchong_zhichu" } else { &req.profile },
+        profile,
         task.clone(),
         s.jianying.clone(),
     );
