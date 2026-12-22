@@ -878,16 +878,29 @@ async function tryVoice(name) {
 async function genVoice() {
   const text = $('#ttsText').value.trim();
   if (!text) { toast('请先输入配音文案', 'err'); return; }
-  setStatus('正在生成配音…');
-  const lines = await api('/api/tool', { tool: 'split_lines', text, max_chars: S.settings.jianying.sub_max_chars });
+  const btn = document.querySelector('#view button[onclick="genVoice()"]');
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; btn.dataset.old = btn.textContent; btn.textContent = '生成中…'; }
+  setStatus('正在生成配音…（本机 CosyVoice 每句约 30~120 秒）');
   let okCount = 0, lastUrl = '';
-  for (const line of (lines.lines || [text])) {
-    const r = await api('/api/tts', { text: line });
-    if (r.ok) { okCount++; lastUrl = r.url; } else { toast(r.error, 'err'); break; }
-    setStatus(`已生成 ${okCount}/${(lines.lines || []).length} 句`);
+  try {
+    const lines = await api('/api/tool', { tool: 'split_lines', text, max_chars: S.settings.jianying.sub_max_chars });
+    const arr = lines.lines || [text];
+    for (const line of arr) {
+      setStatus(`正在生成第 ${okCount + 1}/${arr.length} 句：${line.slice(0, 18)}…`);
+      const r = await api('/api/tts', { text: line });
+      if (r.ok) {
+        okCount++; lastUrl = r.url;
+        // 每句成功就先落进记录，不必等全部跑完
+        addRec(r.url, S.settings.task.voice_name, line);
+      } else { toast(r.error, 'err'); break; }
+      setStatus(`已生成 ${okCount}/${arr.length} 句`);
+    }
+    setStatus(lastUrl ? `生成完成：${okCount}/${arr.length} 句` : '未生成任何音频');
+    if (lastUrl) toast(`配音完成：${okCount} 句`, 'ok');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = btn.dataset.old || '生成配音'; }
   }
-  if (lastUrl) addRec(lastUrl, S.settings.task.voice_name);
-  setStatus(`生成完成：${okCount} 句`);
 }
 function setStatus(t) { const e = $('#ttsStatus'); if (e) e.textContent = t; }
 
@@ -913,7 +926,7 @@ async function startSvc(name, label) {
   toast(`${label}180 秒内未就绪，模型可能还在加载，稍后点「测试」再看`, 'err');
   return r;
 }
-function addRec(url, voice) {
+function addRec(url, voice, lineText) {
   const box = $('#recList');
   if (!box) return;
   const empty = box.querySelector('.rec-empty');
@@ -921,7 +934,7 @@ function addRec(url, voice) {
   const d = document.createElement('div');
   d.className = 'rec-item';
   d.innerHTML = `<div style="flex:1;min-width:0"><div>${esc(voice)}</div>
-    <div class="hint">${new Date().toLocaleTimeString()}</div></div><audio controls src="${url}"></audio>`;
+    <div class="hint">${new Date().toLocaleTimeString()}${lineText ? ' · ' + esc(lineText.slice(0, 16)) : ''}</div></div><audio controls src="${url}"></audio>`;
   box.prepend(d);
   $('#recCount').textContent = `(${box.querySelectorAll('.rec-item').length})`;
 }
@@ -1193,7 +1206,7 @@ async function addFolderFiles(dir) {
     }
   });
   renderFileRows();
-  closeModal();
+  closePicker();
   toast(`已加入 ${added} 个视频（共 ${S.files.length} 个）`, 'ok');
 }
 let prevDir = '';
@@ -1212,8 +1225,8 @@ async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey
   const drives = (r.drives || []).map(d => `<span class="path-item" onclick="browseInto('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
   const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="browseInto('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
   const files = (r.files || []).map(f => `<div class="path-item" onclick="choosePath('${esc(joinPath(r.path, f.name)).replace(/\\/g, '\\\\')}', ${multi})">
-      ${dirMode ? '🗂' : '🎬'} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
-  showModal(dirMode ? '选择目录' : '选择视频', `
+      ${dirMode ? '🗂' : (pickerMode.kind === 'image' ? '🖼' : '🎬')} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
+  showPicker(dirMode ? '选择目录' : (pickerMode.kind === 'image' ? '选择图片' : '选择视频'), `
     ${crumb}
     <div class="row" style="margin:0 0 8px">
       <button class="btn ghost sm" onclick="browseInto('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
@@ -1221,7 +1234,22 @@ async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey
     </div>
     <div class="path-list">${drives}${dirs}${files || '<div class="path-item">（空）</div>'}</div>
     ${dirMode ? '' : '<div class="hint" style="margin-top:8px">多选请按顺序点击；每点一个就加入列表。</div>'}
-  `, [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
+  `, [{ t: '关闭', cls: 'ghost', fn: closePicker }]);
+}
+// 选择器独立一层（#pickerRoot），不覆盖工具/任务弹窗
+function showPicker(title, body, buttons = []) {
+  $('#pickerRoot').innerHTML = `<div class="modal-mask" onclick="if(event.target===this)closePicker()">
+    <div class="modal">
+      <div class="modal-head"><h3>${esc(title)}</h3><span class="x" onclick="closePicker()">✕</span></div>
+      <div class="modal-body">${body}</div>
+      <div class="modal-foot">${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-i="${i}">${b.t}</button>`).join('')}</div>
+    </div></div>`;
+  $$('#pickerRoot .modal-foot .btn').forEach((el, i) => { el.onclick = buttons[i].fn; });
+}
+function closePicker() { $('#pickerRoot').innerHTML = ''; }
+function closeAnyPicker() {
+  if ($('#pickerRoot') && $('#pickerRoot').innerHTML.trim()) closePicker();
+  else closeModal();
 }
 function joinPath(a, b) {
   return a.endsWith('\\') ? a + b : a + '\\' + b;
@@ -1243,7 +1271,21 @@ function choosePath(p, multi) {
     const el = document.getElementById(pickerMode.target);
     if (el) el.value = p;
     if (pickerMode.key) onTask(pickerMode.key, p);
-    closeModal();
+    closeAnyPicker();
+    return;
+  }
+  // 工具弹窗里选文件：只回填工具表单，绝不能塞进创作页的文件列表
+  if (pickerMode.tool) {
+    if (pickerMode.multi) {
+      if (!toolFiles.includes(p)) toolFiles.push(p);
+      const list = document.getElementById('multiList');
+      if (list) list.innerHTML = toolFiles.map((x, i) => `${i + 1}. ${esc(x.split('\\').pop())}`).join('<br>');
+      closePicker();
+    } else {
+      const el = document.getElementById('toolPath');
+      if (el) el.value = p;
+      closePicker();
+    }
     return;
   }
   const name = p.split('\\').pop();
@@ -1343,7 +1385,7 @@ function useTool(kind, name) {
   const need = {
     text: { input: true, hint: '选择视频，自动抽音识别 → 导出 TXT' },
     sub: { input: true, hint: '选择视频，识别后生成 SRT + TXT' },
-    triple: { input: true, hint: '选择一张 16:9 封面图' },
+    triple: { input: true, image: true, hint: '选择一张 16:9 封面图' },
     qual: { input: true, hint: '选择视频，按 2 倍超分增强画质' },
     wm: { input: true, hint: '选择视频并给出水印区域（像素）' },
     merge: { multi: true, hint: '按顺序选择要合并的视频（多选）' },
@@ -1371,9 +1413,9 @@ function useTool(kind, name) {
     ${need.input || need.multi ? `
       <div class="row"><label class="k">文件</label>
         <input class="input grow" id="toolPath" placeholder="点右侧选择">
-        <button class="btn ghost" onclick="pickToolFiles(${need.multi ? 'true' : 'false'})">选择</button>
+        <button class="btn ghost" onclick="pickToolFiles(${need.multi ? 'true' : 'false'}, '${need.image ? 'image' : 'video'}')">选择</button>
       </div>
-      <div id="multiList" class="hint"></div>` : ''}
+      <div id="multiList" class="hint"></div>${need.multi ? `<div class="hint" style="margin-top:4px"><span class="link" onclick="clearToolFiles()">清空已选</span></div>` : ''}` : ''}
     ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>` : ''}
     ${kind === 'rewrite' || kind === 'title' ? `<div class="row"><label class="k">${kind === 'title' ? '标题风格' : '改写强度'}</label>
         <select class="input" id="toolMode" style="width:200px">
@@ -1396,10 +1438,17 @@ function useTool(kind, name) {
 }
 
 let toolFiles = [];
-function pickToolFiles(multi) {
+function pickToolFiles(multi, kind) {
+  // 多选是"往列表里继续加"，不要每次打开都清空；单选每次重置
+  if (!multi) toolFiles = [];
+  folderMode = false;
+  pickerMode = { multi: !!multi, kind: kind || 'video', cb: null, target: null, key: null, tool: true };
+  showBrowser(prevDir || '', !!multi);
+}
+function clearToolFiles() {
   toolFiles = [];
-  pickerMode = { multi: true, kind: 'video', cb: null, target: null, key: null, tool: true };
-  showBrowser(prevDir || '', true);
+  const list = document.getElementById('multiList');
+  if (list) list.innerHTML = '';
 }
 async function runTool(kind) {
   const MAP = { triple: 'triple_cover', qual: 'quality', wm: 'watermark', split: 'split_lines' };

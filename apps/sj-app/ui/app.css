@@ -312,6 +312,8 @@ select.input { cursor: pointer; }
   position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex;
   align-items: center; justify-content: center; z-index: 90;
 }
+/* 文件选择器是独立一层，压在工具/任务弹窗之上，关掉后原弹窗内容还在 */
+#pickerRoot .modal-mask { z-index: 120; }
 .modal {
   background: #262626; border: 1px solid #3a3a3a; border-radius: 8px; width: 640px;
   max-width: 92vw; max-height: 84vh; display: flex; flex-direction: column;
