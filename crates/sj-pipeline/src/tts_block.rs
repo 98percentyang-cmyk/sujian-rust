@@ -1,0 +1,244 @@
+//! P4 整段配音：按句分块 → 并行请求 → 词边界对齐 → 逐句切分 + 句间补静音 → 单文件 voice.wav
+//!
+//! 为什么这样做：
+//!   * 逐句请求的开销几乎全是固定成本（TLS + WS 握手 + speech.config + 服务端排队约 1.28s/句），
+//!     与文本长度基本无关；把 211 次请求压成 4 次，等于直接消掉 200 多次握手。
+//!   * 微软在 `wordBoundaryEnabled` 下会返回每个词的 offset/duration（100ns），
+//!     因此整段合成后仍能精确还原每句的时间轴，不需要靠字数猜。
+//!   * 逐句独立请求时每句自带约 0.15s 头静音 + 0.7s 尾静音，整段合成会把句间停顿压到 0.2s 左右；
+//!     为了让成片时长与原版逐句一致，句末按 `pad_ms` 补静音（默认 650，实测 211 句累计差 179s）。
+
+use anyhow::{bail, Context, Result};
+use sj_ai::{edge_tts_meta, EdgeTts, WordBoundary};
+use sj_media::Segment;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// 单块的目标字数（实测 660 字约 115s 音频，合成约 30s；4 块并行服务端无明显限流）
+const BLOCK_CHARS: usize = 660;
+/// 最后一块小于这个字数就并入前一块，避免出现很短的碎块
+const MIN_TAIL_CHARS: usize = 180;
+/// 句末留一点余音再切，避免把尾音切掉
+const TAIL_PAD_SEC: f64 = 0.10;
+
+pub struct BlockOutcome {
+    pub voice_wav: PathBuf,
+    pub segments: Vec<Segment>,
+    pub note: String,
+}
+
+fn is_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '！' | '？' | '；' | '：' | '、' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》'
+            | '…' | '—' | '·' | ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '-'
+    )
+}
+
+/// 会被读出来的字数（排除标点与空白），用于把词边界归并到句子
+fn spoken_chars(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace() && !is_punct(*c)).count()
+}
+
+/// 解析 RIFF wav 的 data 段
+fn wav_pcm(buf: &[u8]) -> Result<Vec<u8>> {
+    if buf.len() < 44 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+        bail!("不是合法 wav 数据（{} 字节）", buf.len());
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= buf.len() {
+        let id = &buf[pos..pos + 4];
+        let sz = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+        if id == b"data" {
+            let end = (pos + 8 + sz).min(buf.len());
+            return Ok(buf[pos + 8..end].to_vec());
+        }
+        pos += 8 + sz + (sz & 1);
+    }
+    bail!("wav 缺少 data 段");
+}
+
+/// 写 24kHz / 单声道 / 16bit 的 wav
+fn write_wav_24k(path: &Path, pcm: &[u8]) -> Result<()> {
+    let data_len = pcm.len() as u32;
+    let mut h = Vec::with_capacity(44);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&(36 + data_len).to_le_bytes());
+    h.extend_from_slice(b"WAVEfmt ");
+    h.extend_from_slice(&16u32.to_le_bytes());
+    h.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    h.extend_from_slice(&1u16.to_le_bytes()); // mono
+    h.extend_from_slice(&24000u32.to_le_bytes());
+    h.extend_from_slice(&48000u32.to_le_bytes()); // byte rate = 24000*1*2
+    h.extend_from_slice(&2u16.to_le_bytes()); // block align
+    h.extend_from_slice(&16u16.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&data_len.to_le_bytes());
+    let mut f = std::fs::File::create(path).with_context(|| format!("创建 {}", path.display()))?;
+    f.write_all(&h)?;
+    f.write_all(pcm)?;
+    Ok(())
+}
+
+/// 把一块的词边界按原文句子归并，返回每句在块内 PCM 的样本区间 [start, end)
+fn align_block(lines: &[String], wbs: &[WordBoundary], total_samples: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut wi = 0usize;
+    let mut cur = 0usize;
+    for (k, line) in lines.iter().enumerate() {
+        let need = spoken_chars(line).max(1);
+        let mut acc = 0usize;
+        let mut end_sec = 0.0f64;
+        while wi < wbs.len() && acc < need {
+            acc += spoken_chars(&wbs[wi].text).max(1);
+            end_sec = wbs[wi].end_sec();
+            wi += 1;
+        }
+        // 最后一句直接收到音频末尾，避免尾部余音被丢掉
+        if k + 1 == lines.len() || wi >= wbs.len() {
+            end_sec = total_samples as f64 / 24000.0;
+        }
+        let cut = (((end_sec + TAIL_PAD_SEC) * 24000.0) as usize).clamp(cur, total_samples);
+        out.push((cur, cut));
+        cur = cut;
+    }
+    out
+}
+
+/// 按句聚块（不切断句子）
+fn split_blocks(lines: &[String]) -> Vec<Vec<usize>> {
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut acc = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let n = spoken_chars(l);
+        if !cur.is_empty() && acc + n > BLOCK_CHARS {
+            blocks.push(std::mem::take(&mut cur));
+            acc = 0;
+        }
+        cur.push(i);
+        acc += n;
+    }
+    if !cur.is_empty() {
+        let tail_small = acc < MIN_TAIL_CHARS && !blocks.is_empty();
+        if tail_small {
+            if let Some(last) = blocks.last_mut() {
+                last.extend(cur);
+            }
+        } else {
+            blocks.push(cur);
+        }
+    }
+    if blocks.is_empty() && !lines.is_empty() {
+        blocks.push((0..lines.len()).collect());
+    }
+    blocks
+}
+
+/// 整段配音主入口
+pub async fn synth_blocks(
+    edge: &EdgeTts,
+    lines: &[String],
+    work: &Path,
+    ffmpeg: &Path,
+    pad_ms: u32,
+) -> Result<BlockOutcome> {
+    if lines.is_empty() {
+        bail!("没有可配音的句子");
+    }
+    let blocks = split_blocks(lines);
+    let nblocks = blocks.len();
+
+    // 1) 并行请求每块（每块一条独立连接，走正常协议用法，不做同连接复用）
+    let mut handles = Vec::with_capacity(nblocks);
+    for (bi, idxs) in blocks.iter().enumerate() {
+        let text: String = idxs.iter().map(|&i| lines[i].as_str()).collect::<Vec<_>>().join("");
+        let edge = edge.clone();
+        handles.push(tokio::spawn(async move {
+            let r = edge_tts_meta(&edge, &text).await;
+            (bi, r)
+        }));
+    }
+    let mut raws: Vec<Option<(Vec<u8>, Vec<WordBoundary>)>> = (0..nblocks).map(|_| None).collect();
+    for h in handles {
+        let (bi, r) = h.await.context("配音任务异常退出")?;
+        match r {
+            Ok(v) => raws[bi] = Some(v),
+            Err(e) => return Err(e).with_context(|| format!("第 {} 块配音失败", bi + 1)),
+        }
+    }
+
+    // 2) 逐块转成 24k 单声道 wav 并解析 PCM（块数很少，串行即可，总共几百毫秒）
+    let mut pcms: Vec<Vec<u8>> = Vec::with_capacity(nblocks);
+    for (bi, raw) in raws.iter().enumerate() {
+        let (mp3, _) = raw.as_ref().expect("已检查");
+        let mp3p = work.join(format!("blk{:02}.mp3", bi));
+        tokio::fs::write(&mp3p, mp3).await.with_context(|| format!("写 {}", mp3p.display()))?;
+        let wavp = work.join(format!("blk{:02}.wav", bi));
+        sj_media::transcode_audio(ffmpeg, &mp3p, &wavp, 24000).await?;
+        let buf = std::fs::read(&wavp).with_context(|| format!("读 {}", wavp.display()))?;
+        pcms.push(wav_pcm(&buf)?);
+        let _ = tokio::fs::remove_file(&mp3p).await;
+    }
+
+    // 3) 逐块对齐到句，按块序拼 PCM，并在每句后补静音
+    let pad_samples = ((pad_ms as f64 / 1000.0) * 24000.0).round() as usize;
+    let silence = vec![0u8; pad_samples * 2];
+    let mut out: Vec<u8> = Vec::new();
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut cur_sec = 0.0f64;
+    let mut filled = 0usize;
+    for (bi, idxs) in blocks.iter().enumerate() {
+        let pcm = &pcms[bi];
+        let total = pcm.len() / 2;
+        let sub: Vec<String> = idxs.iter().map(|&i| lines[i].clone()).collect();
+        let wbs = &raws[bi].as_ref().expect("已检查").1;
+        let spans = align_block(&sub, wbs, total);
+        for (k, &i) in idxs.iter().enumerate() {
+            let (a, b) = spans[k];
+            let (a, b) = (a.min(total), b.min(total));
+            let n = b.saturating_sub(a);
+            // 音频与时间轴必须同源：切不出音频时补等长静音，绝不只推进时间轴
+            let dur = if n > 0 {
+                out.extend_from_slice(&pcm[a * 2..b * 2]);
+                n as f64 / 24000.0
+            } else {
+                filled += 1;
+                let d = sj_core::estimate_seconds(&lines[i]);
+                let m = (d * 24000.0).round().max(2400.0) as usize;
+                out.extend(std::iter::repeat(0u8).take(m * 2));
+                m as f64 / 24000.0
+            };
+            segments.push(Segment { start: cur_sec, end: cur_sec + dur, text: lines[i].clone() });
+            cur_sec += dur;
+            if !silence.is_empty() {
+                out.extend_from_slice(&silence);
+                cur_sec += pad_ms as f64 / 1000.0;
+            }
+        }
+    }
+
+    if out.is_empty() {
+        bail!("整段配音没有产出任何音频");
+    }
+    let voice = work.join("voice.wav");
+    write_wav_24k(&voice, &out)?;
+
+    let note = if filled > 0 {
+        format!(
+            "{} 句 · {} 块 · 整段合成 · 配音 {:.1}s · {} 句对齐失败按预估补静音",
+            lines.len(),
+            nblocks,
+            cur_sec,
+            filled
+        )
+    } else {
+        format!("{} 句 · {} 块 · 整段合成 · 配音 {:.1}s", lines.len(), nblocks, cur_sec)
+    };
+
+    Ok(BlockOutcome {
+        voice_wav: voice,
+        segments,
+        note,
+    })
+}

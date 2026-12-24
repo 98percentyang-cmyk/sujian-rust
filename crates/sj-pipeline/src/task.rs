@@ -523,14 +523,34 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         };
         if tts_ready {
             ctx.log("INFO", &format!("配音方式：{}（{}）", task.voice_platform, task.voice_name));
-            let mut parts: Vec<(PathBuf, f64)> = Vec::new();
+            let mut parts: Vec<(usize, PathBuf, f64)> = Vec::new();
             let edge = sj_ai::EdgeTts {
                 voice: task.voice_code.clone(),
                 rate: task.speed.max(0.1),
                 pitch: task.pitch,
                 volume: task.volume,
             };
+
+            // 微软配音走「整段分块合成」：把 N 次握手压成 2~6 次。
+            // 词边界元数据保证每句时间轴精确；句末补静音使总时长与原版逐句一致。
+            let mut block_done = false;
+            if kind == "edge" {
+                let pad_ms = if job.jianying.end_padding_ms > 0 { job.jianying.end_padding_ms } else { 650 };
+                match crate::tts_block::synth_blocks(&edge, &lines, &work, &ctx.tools.ffmpeg, pad_ms).await {
+                    Ok(o) => {
+                        segments = o.segments;
+                        voice_wav = Some(o.voice_wav);
+                        note4 = o.note;
+                        block_done = true;
+                    }
+                    Err(e) => ctx.log("WARN", &format!("整段配音失败，回退逐句合成：{e:#}")),
+                }
+            }
+
             for (i, line) in lines.iter().enumerate() {
+                if block_done {
+                    break;
+                }
                 if ctx.cancelled() {
                     bail!("任务已取消");
                 }
@@ -591,16 +611,20 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 if ok {
                     // 真实时长：逐句探测，用于精确时间轴
                     let d = sj_media::probe(&ctx.tools.ffprobe, &p).map(|m| m.duration).unwrap_or_else(|_| sj_core::estimate_seconds(line));
-                    parts.push((p, d));
-                } else if !err_msg.is_empty() {
-                    ctx.log("WARN", &format!("第 {} 句配音失败：{err_msg}", i + 1));
+                    parts.push((i, p, d));
+                } else {
+                    // 写盘失败等静默路径也要留痕，否则成片缺句却查不到原因
+                    let why = if err_msg.is_empty() { "音频写入磁盘失败".to_string() } else { err_msg };
+                    ctx.log("WARN", &format!("第 {} 句配音失败：{why}", i + 1));
                 }
                 ctx.stage("P4 配音", (i as f32 + 1.0) / lines.len() as f32);
             }
-            if !parts.is_empty() {
+            if block_done {
+                // 整段路径已产出 voice.wav 与 segments
+            } else if !parts.is_empty() {
                 let list = work.join("voice_list.txt");
                 let mut c = String::new();
-                for (p, _) in &parts {
+                for (_, p, _) in &parts {
                     c.push_str(&format!("file '{}'\n", p.to_string_lossy().replace('\\', "/")));
                 }
                 tokio::fs::write(&list, c).await.ok();
@@ -610,8 +634,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     let pad = job.jianying.end_padding_ms as f64 / 1000.0;
                     let mut cur = 0.0f64;
                     let mut segs = Vec::new();
-                    for (i, (_p, d)) in parts.iter().enumerate() {
-                        let text = lines.get(i).cloned().unwrap_or_default();
+                    for (li, _p, d) in parts.iter() {
+                        let text = lines.get(*li).cloned().unwrap_or_default();
                         if text.is_empty() {
                             continue;
                         }

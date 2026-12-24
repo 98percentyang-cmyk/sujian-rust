@@ -924,6 +924,186 @@ async fn edge_tts_once(p: &EdgeTts, text: &str) -> Result<Vec<u8>> {
     Ok(audio)
 }
 
+/// 词级时间戳（微软返回的音视频元数据，单位 100 纳秒）
+#[derive(Debug, Clone)]
+pub struct WordBoundary {
+    pub text: String,
+    /// 起始偏移（100ns）
+    pub offset: u64,
+    /// 持续时长（100ns）
+    pub duration: u64,
+}
+
+impl WordBoundary {
+    pub fn start_sec(&self) -> f64 {
+        self.offset as f64 / 1e7
+    }
+    pub fn end_sec(&self) -> f64 {
+        (self.offset + self.duration) as f64 / 1e7
+    }
+}
+
+/// 合成一段文本，同时返回词级时间戳（打开 wordBoundaryEnabled）。
+///
+/// 与 `edge_tts` 的唯一差别：请求 head 里 `wordBoundaryEnabled` 为 true，
+/// 服务端会在音频之间插入 `Path:audio.metadata` 文本帧，含每个词的 offset/duration。
+/// 音频字节与 `edge_tts` 完全一致（同一 outputFormat），因此可用于「整段合成 + 事后按元数据对齐字幕」。
+pub async fn edge_tts_meta(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<WordBoundary>)> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match edge_tts_meta_once(p, text).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(400 + attempt as u64 * 700)).await;
+                }
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("微软配音失败"))).context("微软配音连续 3 次失败")
+}
+
+async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<WordBoundary>)> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("配音文本为空");
+    }
+    let voice = if p.voice.trim().is_empty() { "zh-CN-YunxiNeural" } else { p.voice.trim() };
+    if !voice.to_ascii_lowercase().contains("neural") {
+        bail!("微软配音音色名不合法（应形如 zh-CN-YunxiNeural）：{voice}");
+    }
+
+    let gec = sec_ms_gec();
+    let url = format!(
+        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={EDGE_TOKEN}&ConnectionId={}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={EDGE_GEC_VERSION}",
+        rand_hex()
+    );
+    let mut req = url.into_client_request().context("构造微软配音连接失败")?;
+    {
+        let h = req.headers_mut();
+        let hv = |s: &str| tokio_tungstenite::tungstenite::http::HeaderValue::from_str(s).unwrap();
+        let major = EDGE_FULL_VER.split('.').next().unwrap_or("143");
+        h.insert("Origin", hv("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"));
+        h.insert(
+            "User-Agent",
+            hv(&format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36 Edg/{major}.0.0.0"
+            )),
+        );
+        h.insert("Accept-Encoding", hv("gzip, deflate, br, zstd"));
+        h.insert("Accept-Language", hv("en-US,en;q=0.9"));
+        h.insert("Pragma", hv("no-cache"));
+        h.insert("Cache-Control", hv("no-cache"));
+        h.insert("Cookie", hv(&format!("muid={};", rand_hex().to_uppercase())));
+    }
+
+    let (mut ws, _resp) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(req))
+        .await
+        .context("连接微软配音服务超时（检查网络/代理）")?
+        .context("连接微软配音服务失败（可能需要代理）")?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // 与 edge_tts 唯一差别：打开 wordBoundaryEnabled
+    let config = format!(
+        "X-Timestamp:{ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\
+{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"true\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
+    );
+    ws.send(Message::Text(config.into())).await.context("发送微软配音配置失败")?;
+
+    let ssml = format!(
+        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n\
+<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>\
+<voice name='{voice}'><prosody pitch='{}' rate='{}' volume='{}'>{}</prosody></voice></speak>",
+        rand_hex(),
+        edge_hz(p.pitch),
+        edge_pct(p.rate),
+        edge_pct(p.volume),
+        xml_escape(text)
+    );
+    ws.send(Message::Text(ssml.into())).await.context("发送微软配音请求失败")?;
+
+    let mut audio: Vec<u8> = Vec::new();
+    let mut wbs: Vec<WordBoundary> = Vec::new();
+    let started = std::time::Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(600) {
+            bail!("微软配音超时（600 秒未返回完整音频），已收到 {} 字节", audio.len());
+        }
+        let next = tokio::time::timeout(Duration::from_secs(120), ws.next()).await;
+        let msg = match next {
+            Ok(Some(m)) => m.context("读取微软配音数据失败")?,
+            Ok(None) => break,
+            Err(_) => {
+                if audio.is_empty() {
+                    bail!("微软配音无响应（120 秒内没有数据）");
+                }
+                break;
+            }
+        };
+        match msg {
+            Message::Binary(b) => {
+                if b.len() < 2 {
+                    continue;
+                }
+                let hlen = u16::from_be_bytes([b[0], b[1]]) as usize;
+                if b.len() < 2 + hlen {
+                    continue;
+                }
+                let header = String::from_utf8_lossy(&b[2..2 + hlen]);
+                if header.contains("Path:audio") {
+                    audio.extend_from_slice(&b[2 + hlen..]);
+                }
+            }
+            Message::Text(t) => {
+                let s = t.as_str();
+                if s.contains("Path:turn.end") {
+                    break;
+                }
+                if s.contains("Path:audio.metadata") {
+                    if let Some(pos) = s.find("\r\n\r\n") {
+                        let body = &s[pos + 4..];
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            if let Some(arr) = v["Metadata"].as_array() {
+                                for item in arr {
+                                    if item["Type"].as_str() == Some("WordBoundary") {
+                                        let d = &item["Data"];
+                                        let w = d["text"]["Text"].as_str().unwrap_or("").to_string();
+                                        let o = d["Offset"].as_u64().unwrap_or(0);
+                                        let du = d["Duration"].as_u64().unwrap_or(0);
+                                        if !w.is_empty() {
+                                            wbs.push(WordBoundary { text: w, offset: o, duration: du });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+
+    if audio.is_empty() {
+        bail!("微软配音没有返回音频（音色名是否有效？试 zh-CN-YunxiNeural）");
+    }
+    if audio.len() < 1024 {
+        bail!("微软配音返回音频过短（{} 字节）", audio.len());
+    }
+    Ok((audio, wbs))
+}
+
 /// 微软在线配音的常用中文音色（与原版「配音员」列表同构）
 pub fn edge_voice_catalog() -> Vec<VoiceItem> {
     let mk = |n: &str, c: &str, d: &str| VoiceItem { name: n.into(), code: c.into(), desc: d.into() };
