@@ -434,6 +434,9 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     // 只做去重/扫光时，跳过一切 AI 步骤
     let mut script = String::new();
     let mut segments: Vec<Segment> = Vec::new();
+    // 原片自己的字幕段（时间轴 = 原片时间轴）。P4 之后 `segments` 会被换成配音时间轴，
+    // 这一份留作「画面逐句映射」的锚点：新句子按字符位置回落到原片段，取它的 start 当画面起点。
+    let mut asr_segs: Vec<Segment> = Vec::new();
     let mut voice_wav: Option<PathBuf> = None;
     let mut bgm_path: Option<PathBuf> = None;
     let mut title = String::new();
@@ -465,6 +468,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 Ok(asr) if !asr.segments.is_empty() => {
                     script = asr.full_text();
                     segments = asr.segments;
+                    asr_segs = segments.clone();
                     ctx.log("INFO", &format!("识别 {} 段 / {} 字", segments.len(), script.chars().count()));
                 }
                 Ok(_) => ctx.log("WARN", "识别结果为空"),
@@ -731,12 +735,55 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     });
     // 配音比画面短时按配音长度封口；keep_original 是「保留原片对话」的开关，
     // 与是否裁剪画面无关（默认值 true 曾导致裁剪永远不生效）。
+    // 逐句画面映射：把每个配音句对回原片对应的那段画面，按各自「源时长 / 配音时长」变速后
+    // 首尾相接（对应原版 ExportJianYing.CalculateSubSegments 的做法）。画面逐句跟着语音走，
+    // 成片总长 = 配音总长，不再需要「整片铺完之后把尾巴切掉」那种粗暴封口。
+    let timeline = if job.decode_gpu {
+        // setpts/fps 是 CPU 滤镜，GPU 解码时帧还在显存里接不上去；宁可退化成整片铺，
+        // 也不能让日志说"已逐句映射"而实际没映射（静默不一致比慢更糟）。
+        if voice_wav.is_some() {
+            ctx.log("WARN", "开启 GPU 解码时不支持逐句画面映射，本片退回整片铺（关闭 GPU 解码即可启用）");
+        }
+        None
+    } else if voice_wav.is_some() && asr_segs.len() >= 2 && segments.len() >= 2 {
+        match crate::timeline::build_expr(&asr_segs, &segments, info.duration) {
+            Some((expr, n, avg)) => {
+                ctx.log(
+                    "INFO",
+                    &format!(
+                        "画面逐句映射：{} 句配音 ↔ {} 段原片字幕 → {} 个变速块，平均 {:.3} 倍速（原片 {:.2}s → 成片 {:.2}s）",
+                        segments.len(),
+                        asr_segs.len(),
+                        n,
+                        avg,
+                        info.duration,
+                        voice_dur.unwrap_or(0.0)
+                    ),
+                );
+                ctx.log(
+                    "INFO",
+                    &format!("映射表达式 {} 字符（ffmpeg 解析上限实测 90 块，超了会退化成聚类后的大段）", expr.len()),
+                );
+                Some(expr)
+            }
+            None => {
+                ctx.log("WARN", "画面逐句映射不可用（对齐块不足 2 个），本片退回整片铺");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let cut_at = match voice_dur {
         Some(d) if d > 0.5 && d < info.duration - 0.05 => Some(d),
         _ => None,
     };
-    match (cut_at, voice_dur) {
-        (Some(t), _) => ctx.log(
+    match (&timeline, cut_at) {
+        (Some(_), _) => ctx.log(
+            "INFO",
+            "画面收尾：逐句映射后画面长度由配音决定，末帧与最后一句配音同时结束（不再整体裁尾）",
+        ),
+        (None, Some(t)) => ctx.log(
             "INFO",
             &format!(
                 "画面封口：原片 {:.2}s → 按配音 {:.2}s 裁剪（差 {:.2}s），末帧随配音结束，不留无人声画面",
@@ -745,11 +792,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 info.duration - t
             ),
         ),
-        (None, Some(d)) => ctx.log(
+        (None, None) => ctx.log(
             "INFO",
-            &format!("画面不裁剪：原片 {:.2}s，配音 {:.2}s（配音不短于画面）", info.duration, d),
+            &format!("画面不裁剪：原片 {:.2}s，配音 {:.2}s（配音不短于画面）", info.duration, voice_dur.unwrap_or(0.0)),
         ),
-        (None, None) => ctx.log("INFO", &format!("画面不裁剪：原片 {:.2}s，无配音轨", info.duration)),
     }
     let plan = ComposePlan {
         input: input.to_path_buf(),
@@ -785,6 +831,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         duration: info.duration,
         trim_to_audio: voice_wav.is_some() && !task.keep_original,
         cut_at,
+        timeline: timeline.clone(),
+        fps: info.fps,
     };
     let args = sj_media::build_plan_args(&plan);
     let rp = ctx.reporter;
@@ -823,6 +871,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 duration: info.duration,
                 trim_to_audio: voice_wav.is_some() && !task.keep_original,
                 cut_at,
+                timeline: timeline.clone(),
+                fps: info.fps,
             };
             p2.decode_gpu = false;
             let a2 = sj_media::build_plan_args(&p2);

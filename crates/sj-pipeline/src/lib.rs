@@ -16,6 +16,7 @@ use sj_media::{ComposeSpec, Encoder, MediaInfo, Segment};
 
 pub mod cover;
 pub mod task;
+pub mod timeline;
 pub mod tts_block;
 pub use task::{
     gen_title, highlight_keywords, rewrite_script, run_task, split_lines, write_ass_full, Ctx2,

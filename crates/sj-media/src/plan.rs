@@ -88,6 +88,16 @@ pub struct ComposePlan {
     /// 显式裁剪时长（秒）。`-shortest` 对 filter_complex 的输出流并不可靠，
     /// 配音短于画面时末尾会留下大段没人声的干画面，因此这里直接给 `-t`。
     pub cut_at: Option<f64>,
+    /// 逐句画面映射的 `setpts` 表达式（由 sj-pipeline 的 timeline 模块生成）。
+    ///
+    /// 有值时视频流先按它重排时间轴（逐句变速、首尾相接），再走缩放/去重/字幕链，
+    /// 于是每个画面段都落在对应那句配音的时间位置上，成片总长 = 配音总长。
+    /// 这对应原版 `ExportJianYing.CalculateSubSegments` 的逐句变速映射，
+    /// 取代早期「整片铺 + 尾部截断」的做法。
+    pub timeline: Option<String>,
+    /// 源帧率。时间轴被重排后需要 `fps` 滤镜把时间戳重采样回恒定帧率，
+    /// 否则 pptx 之外的播放器按可变帧率解析会出现顿挫。
+    pub fps: f64,
 }
 
 fn even(v: u32, dft: u32) -> u32 {
@@ -123,10 +133,14 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
     // 配音比画面短时，在输入级就把画面截到配音长度：
     // 输出级的 -t / -shortest 对 filter_complex 生成的两条流都不可靠，实测都会被忽略，
     // 结果留下几十秒没人声的干画面。输入级 -t 只作用于紧随其后的这一个 -i，稳定生效。
-    if let Some(t) = p.cut_at {
-        if t > 0.1 {
-            a.push("-t".into());
-            a.push(format!("{t:.3}"));
+    // 但走逐句映射（timeline）时绝不能在输入级截断：setpts 要用到整段原片，
+    // 输入级一截，尾部那几句就没画面可映射了，成片结尾会空掉。
+    if p.timeline.is_none() {
+        if let Some(t) = p.cut_at {
+            if t > 0.1 {
+                a.push("-t".into());
+                a.push(format!("{t:.3}"));
+            }
         }
     }
     a.push("-i".into());
@@ -153,16 +167,26 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
     };
 
     // ---- 视频链
-    let mut g = String::new();
+    // 逐句变速放在链路最前面：后续缩放/去重/扫光/字幕全都跑在重排后的时间轴上，
+    // 于是 `t`（扫光周期、模糊时长）与 ass 字幕时间轴自动和配音对齐。
+    // GPU 解码时帧还在显存里，setpts/fps 是 CPU 滤镜，接不上去，这种情况下保持原链路。
+    let head = match &p.timeline {
+        Some(e) if !p.decode_gpu => {
+            let fps = if p.fps > 0.5 { p.fps } else { 30.0 };
+            format!("[0:v]setpts='{e}',fps={fps:.3}")
+        }
+        _ => "[0:v]".to_string(),
+    };
+    let mut g = head;
     let base = if p.decode_gpu {
-        format!("[0:v]scale_cuda={w}:{h},hwdownload,format=nv12,setsar=1")
+        format!(",scale_cuda={w}:{h},hwdownload,format=nv12,setsar=1")
     } else if p.pip.is_some() {
         // 画中画：背景用拉伸铺满（变形），再叠加缩放到选区内的原画面
         format!(
-            "[0:v]split=2[bg0][fg0];[bg0]scale={w}:{h},setsar=1,gblur=sigma=28[bg];[fg0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[fg]",
+            ",split=2[bg0][fg0];[bg0]scale={w}:{h},setsar=1,gblur=sigma=28[bg];[fg0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[fg]",
         )
     } else {
-        format!("[0:v]scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        format!(",scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad={sw}:{sh}:(ow-iw)/2:(oh-ih)/2,setsar=1")
     };
     g.push_str(&base);
 
@@ -605,6 +629,8 @@ mod tests {
             duration: 30.0,
             trim_to_audio: true,
             cut_at: None,
+            timeline: None,
+            fps: 30.0,
         }
     }
 
@@ -639,9 +665,32 @@ mod tests {
         assert!(s.contains("gblur"));
     }
 
+    /// 逐句映射：setpts 必须出现在视频链最前，且输入级不能再带 -t（否则尾部画面被截掉）
     #[test]
-    fn font_file_exists_on_windows() {
-        let f = font_file("默认随机");
+    fn timeline_goes_first_and_disables_input_trim() {
+        let mut p = plan(DedupFlags::default());
+        p.sweep = None;
+        p.cut_at = Some(456.0);
+        p.timeline = Some("T+(0.5)*clip(T-0\\,0\\,10)/TB".into());
+        p.fps = 30.0;
+        let a = build_plan_args(&p);
+        let s = a.join(" ");
+        let g = a
+            .iter()
+            .position(|x| x == "-filter_complex")
+            .map(|i| a[i + 1].clone())
+            .unwrap();
+        assert!(g.starts_with("[0:v]setpts='"), "setpts 必须在链首，实际: {}", &g[..40.min(g.len())]);
+        assert!(g.contains("fps=30.000"));
+        // 输入级 -t：第一个 -i 之前不应出现
+        let first_i = a.iter().position(|x| x == "-i").unwrap();
+        assert!(!a[..first_i].iter().any(|x| x == "-t"), "逐句映射时输入级不能裁断");
+        // 输出级 -t 仍要保留（让音画同时结束）
+        assert!(s.contains("-t 456.000"));
+    }
+
+    #[test]
+    fn font_file_exists_on_windows() {        let f = font_file("默认随机");
         assert!(f.ends_with(".ttc") || f.ends_with(".ttf"));
     }
 }
