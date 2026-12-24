@@ -60,6 +60,10 @@ pub struct Config {
     pub ffmpeg_dir: String,
     pub cosyvoice_url: String,
     pub whisper_url: String,
+    /// 本机字幕识别引擎：whisper（large-v3，慢但准）| sensevoice（SenseVoice int8，快一倍）
+    pub asr_engine: String,
+    /// SenseVoice 服务地址（默认 :6021）
+    pub sensevoice_url: String,
     /// OpenAI 兼容接口，例如 https://api.deepseek.com/v1
     pub llm_base: String,
     pub llm_key: String,
@@ -99,6 +103,8 @@ impl Default for Config {
             ffmpeg_dir: String::new(),
             cosyvoice_url: "http://127.0.0.1:6010".into(),
             whisper_url: "http://127.0.0.1:6020".into(),
+            asr_engine: "whisper".into(),
+            sensevoice_url: "http://127.0.0.1:6021".into(),
             llm_base: String::new(),
             llm_key: String::new(),
             llm_model: "deepseek-chat".into(),
@@ -156,7 +162,26 @@ impl Config {
         if self.out_dir.trim().is_empty() {
             self.out_dir = default_out_dir().to_string_lossy().to_string();
         }
+        match self.asr_engine.as_str() {
+            "whisper" | "sensevoice" => {}
+            _ => {
+                self.asr_engine = "whisper".into();
+                notes.push("asr_engine 取值非法，已重置为 whisper".into());
+            }
+        }
+        if self.sensevoice_url.trim().is_empty() {
+            self.sensevoice_url = "http://127.0.0.1:6021".into();
+        }
         notes
+    }
+
+    /// 当前生效的字幕识别地址（按引擎选择）
+    pub fn asr_url(&self) -> &str {
+        if self.asr_engine == "sensevoice" {
+            &self.sensevoice_url
+        } else {
+            &self.whisper_url
+        }
     }
 }
 

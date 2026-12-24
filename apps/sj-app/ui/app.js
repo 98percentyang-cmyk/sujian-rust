@@ -1122,11 +1122,19 @@ function renderZimu() {
           ${rad('subSrc', 'volcano', '火山字幕提取', s.subtitle_source === 'volcano' ? 'volcano' : 'x', "onTask('subtitle_source','volcano')")}
         </div>
       </div>
-      <div class="row"><label class="k">本机识别地址</label>
-        <input class="input grow" value="${esc(s.whisper_url)}" onchange="onTask('whisper_url', this.value)">
-        <button class="btn ghost" onclick="testService('whisper')">测试</button>
-        <button class="btn blue" onclick="startSvc('whisper','本机字幕识别')">启动</button>
+      <div class="row"><label class="k" style="width:74px">本机引擎</label>
+        <div class="grow" style="display:flex;gap:26px">
+          ${rad('asrEng', 'whisper', 'Whisper large-v3（准，慢）', (s.asr_engine || 'whisper') === 'whisper' ? 'whisper' : 'x', "switchAsrEngine('whisper')")}
+          ${rad('asrEng', 'sensevoice', 'SenseVoice（快一倍，略错字）', s.asr_engine === 'sensevoice' ? 'sensevoice' : 'x', "switchAsrEngine('sensevoice')")}
+        </div>
       </div>
+      <div class="row"><label class="k">识别地址</label>
+        <input class="input grow" value="${esc((s.asr_engine === 'sensevoice') ? s.sensevoice_url : s.whisper_url)}"
+          onchange="onTask('${(s.asr_engine === 'sensevoice') ? 'sensevoice_url' : 'whisper_url'}', this.value)">
+        <button class="btn ghost" onclick="testService('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}')">测试</button>
+        <button class="btn blue" onclick="startSvc('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}','本机字幕识别')">启动</button>
+      </div>
+      <div class="hint" style="margin-left:74px">两个引擎可同时装有、随时切换；同一时间只跑选中的那个，避免抢 CPU。</div>
       <div class="row"><label class="k">火山 AppID</label>
         <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTask('volcano_app_id', this.value)">
       </div>
@@ -1159,8 +1167,10 @@ async function refreshSvcState() {
   const el = $('#svcState');
   if (!el) return;
   const one = (x, n) => `${n}${x.open ? ' ✅' : (x.found ? ' ⬜ 可启动' : ' ❌ 未找到')}`;
-  el.textContent = `${one(r.whisper, '字幕识别')} · ${one(r.cosyvoice, '配音')}`;
-  el.className = 'hint ' + ((r.whisper.open || r.cosyvoice.open) ? 'green' : 'red');
+  const eng = (S.settings && S.settings.asr_engine) === 'sensevoice' ? 'sensevoice' : 'whisper';
+  const asrBox = eng === 'sensevoice' ? (r.sensevoice || r.whisper) : r.whisper;
+  el.textContent = `${one(asrBox, eng === 'sensevoice' ? 'SenseVoice' : 'Whisper')} · ${one(r.cosyvoice, '配音')}`;
+  el.className = 'hint ' + ((asrBox.open || r.cosyvoice.open) ? 'green' : 'red');
 }
 
 // ------------------------------------------------------------------ 设置写回
@@ -1207,11 +1217,25 @@ async function saveJy() {
   if (r.ok) { S.settings = r.settings; toast('剪映导出模板已保存', 'ok'); } else toast(r.error, 'err');
 }
 async function saveZimu() {
-  const r = await api('/api/settings', { subtitle_source: S.settings.subtitle_source });
+  const r = await api('/api/settings', {
+    subtitle_source: S.settings.subtitle_source,
+    asr_engine: S.settings.asr_engine || 'whisper',
+    sensevoice_url: S.settings.sensevoice_url,
+    whisper_url: S.settings.whisper_url
+  });
   const bd = $('#baseData') ? $('#baseData').value.trim() : '';
-  const r2 = await api('/api/config', { base_data: bd });
+  const r2 = await api('/api/config', { base_data: bd, asr_engine: S.settings.asr_engine || 'whisper' });
   if (r.ok && r2.ok) { S.settings = r.settings; toast('已保存', 'ok'); refreshSvcState(); }
   else toast(r.error || r2.error || '保存失败', 'err');
+}
+// 切换本机识别引擎：存设置 + 拉起对应服务（另一个不关，避免人为打断正在跑的任务）
+async function switchAsrEngine(eng) {
+  const r = await api('/api/settings', { asr_engine: eng });
+  if (!r.ok) { toast(r.error || '切换失败', 'err'); return; }
+  S.settings = r.settings;
+  await api('/api/config', { asr_engine: eng });
+  await startSvc(eng, eng === 'sensevoice' ? 'SenseVoice 识别' : 'Whisper 识别');
+  go('zimu');
 }
 // Key 默认打码，点一下才明文（避免截图/录屏泄露）
 function toggleKey() {
@@ -1274,7 +1298,7 @@ async function testAiConn() {
 async function testService(which) {
   const r = await api('/api/doctor', {});
   const items = r.items || [];
-  const hit = items.find(i => which === 'whisper' ? i.name.includes('字幕识别') : true);
+  const hit = items.find(i => (which === 'whisper' || which === 'sensevoice') ? i.name.includes('字幕识别') : true);
   toast(hit ? `${hit.name}: ${hit.ok ? '在线' : '离线'} · ${hit.detail}` : '测试完成', hit && hit.ok ? 'ok' : 'err');
 }
 

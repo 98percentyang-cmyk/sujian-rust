@@ -458,6 +458,11 @@ pub struct SettingsFile {
     pub api_key: String,
     /// 本机 ASR / TTS 服务
     pub whisper_url: String,
+    /// 本机识别引擎：whisper | sensevoice
+    #[serde(default = "default_asr_engine")]
+    pub asr_engine: String,
+    #[serde(default = "default_sensevoice_url")]
+    pub sensevoice_url: String,
     pub tts_url: String,
     pub bgm_dir: String,
     /// 配音员收藏
@@ -479,6 +484,8 @@ impl Default for SettingsFile {
             api_base: String::new(),
             api_key: String::new(),
             whisper_url: "http://127.0.0.1:6020".into(),
+            asr_engine: default_asr_engine(),
+            sensevoice_url: default_sensevoice_url(),
             tts_url: "http://127.0.0.1:6010".into(),
             bgm_dir: String::new(),
             fav_voices: vec!["小何 2.0".into()],
@@ -488,6 +495,14 @@ impl Default for SettingsFile {
 
 pub fn settings_path() -> PathBuf {
     super::data_dir().join("settings.json")
+}
+
+fn default_asr_engine() -> String {
+    "whisper".into()
+}
+
+fn default_sensevoice_url() -> String {
+    "http://127.0.0.1:6021".into()
 }
 
 impl SettingsFile {

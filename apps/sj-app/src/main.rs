@@ -131,6 +131,12 @@ impl App {
         if !s.whisper_url.trim().is_empty() {
             c.whisper_url = s.whisper_url.clone();
         }
+        if !s.asr_engine.trim().is_empty() {
+            c.asr_engine = s.asr_engine.clone();
+        }
+        if !s.sensevoice_url.trim().is_empty() {
+            c.sensevoice_url = s.sensevoice_url.clone();
+        }
         if !s.tts_url.trim().is_empty() {
             c.cosyvoice_url = s.tts_url.clone();
         }
@@ -238,7 +244,11 @@ fn svc_log_path(name: &str) -> PathBuf {
 fn ensure_service(app: &App, which: &str) -> (bool, String) {
     let cfg = app.cfg();
     // 端口已经在听：不管是谁拉起来的，都算可用（原版也会复用已开的服务）
-    let port_first = if which == "whisper" { 6020 } else { 6010 };
+    let port_first = match which {
+        "whisper" => 6020,
+        "sensevoice" => 6021,
+        _ => 6010,
+    };
     if sj_core::services::port_open(port_first) {
         return (true, format!(":{port_first} 已在监听"));
     }
@@ -248,6 +258,7 @@ fn ensure_service(app: &App, which: &str) -> (bool, String) {
     };
     let spec = match which {
         "whisper" => sj_core::services::whisper_spec(&base),
+        "sensevoice" => sj_core::services::sensevoice_spec(&base),
         "cosyvoice" => sj_core::services::cosyvoice_spec(&base),
         _ => None,
     };
@@ -286,7 +297,11 @@ async fn api_service(State(app): State<Arc<App>>, Json(body): Json<Value>) -> im
             if !ok {
                 return Json(json!({"ok": false, "error": msg}));
             }
-            let port = if which == "whisper" { 6020 } else { 6010 };
+            let port = match which {
+                "whisper" => 6020,
+                "sensevoice" => 6021,
+                _ => 6010,
+            };
             let name = which.to_string();
             std::thread::spawn(move || {
                 let ready = sj_core::services::wait_port(port, Duration::from_secs(180));
@@ -309,6 +324,8 @@ async fn api_service(State(app): State<Arc<App>>, Json(body): Json<Value>) -> im
                 "base_data": base.as_ref().map(|p| p.to_string_lossy().to_string()),
                 "whisper": {"port": 6020, "open": sj_core::services::port_open(6020),
                     "found": base.as_ref().map(|b| sj_core::services::whisper_spec(b).is_some()).unwrap_or(false)},
+                "sensevoice": {"port": 6021, "open": sj_core::services::port_open(6021),
+                    "found": base.as_ref().map(|b| sj_core::services::sensevoice_spec(b).is_some()).unwrap_or(false)},
                 "cosyvoice": {"port": 6010, "open": sj_core::services::port_open(6010),
                     "found": base.as_ref().map(|b| sj_core::services::cosyvoice_spec(b).is_some()).unwrap_or(false)}}))
         }
@@ -618,8 +635,9 @@ async fn api_doctor(State(app): State<Arc<App>>) -> impl IntoResponse {
         }
         None => out.push(json!({"name":"ffmpeg","ok":false,"detail":"未找到"})),
     }
-    let wh = sj_ai::check("字幕识别", &cfg.whisper_url).await;
-    out.push(json!({"name":"本机字幕识别","ok":wh.online,"detail":wh.detail.unwrap_or_default()}));
+    let asr_name = if cfg.asr_engine == "sensevoice" { "本机字幕识别(SenseVoice)" } else { "本机字幕识别(Whisper)" };
+    let wh = sj_ai::check("字幕识别", cfg.asr_url()).await;
+    out.push(json!({"name": asr_name, "ok": wh.online, "detail": wh.detail.unwrap_or_default()}));
     let cv = sj_ai::check("本机配音", &cfg.cosyvoice_url).await;
     out.push(json!({"name":"本机配音(CosyVoice)","ok":cv.online,"detail":cv.detail.unwrap_or_default()}));
     let vol = !s.volcano_tts_app_id.trim().is_empty() && !s.volcano_tts_token.trim().is_empty();
@@ -648,6 +666,8 @@ async fn api_config(State(app): State<Arc<App>>, Json(body): Json<Value>) -> imp
         if o.contains_key("voice_ref_wav") { cfg.voice_ref_wav = s("voice_ref_wav", ""); }
         if o.contains_key("voice_prompt_text") { cfg.voice_prompt_text = s("voice_prompt_text", ""); }
         if o.contains_key("base_data") { cfg.base_data = s("base_data", ""); }
+        if o.contains_key("asr_engine") { cfg.asr_engine = s("asr_engine", "whisper"); }
+        if o.contains_key("sensevoice_url") { cfg.sensevoice_url = s("sensevoice_url", "http://127.0.0.1:6021"); }
         if let Some(v) = o.get("autostart_services").and_then(|v| v.as_bool()) { cfg.autostart_services = v; }
         if let Some(v) = o.get("decode_gpu").and_then(|v| v.as_bool()) { cfg.decode_gpu = v; }
     }
@@ -1245,7 +1265,7 @@ async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
     if let Err(e) = sj_media::extract_audio(&tools.ffmpeg, Path::new(&path), &wav).await {
         return Json(json!({"ok": false, "error": format!("抽音失败: {e:#}")}));
     }
-    match sj_ai::transcribe(&cfg.whisper_url, &wav).await {
+    match sj_ai::transcribe(cfg.asr_url(), &wav).await {
         Ok(asr) => {
             let text = asr.full_text();
             // 顺手落一份 SRT / TXT，工具页可直接用
@@ -1257,7 +1277,7 @@ async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
                 "srt": srt.to_string_lossy(), "txt": txt.to_string_lossy(),
                 "srt_url": format!("/api/file?path={}", urlenc(&srt.to_string_lossy())),
                 "txt_url": format!("/api/file?path={}", urlenc(&txt.to_string_lossy())),
-                "source": s.subtitle_source}))
+                "source": s.subtitle_source, "engine": cfg.asr_engine}))
         }
         Err(e) => Json(json!({"ok": false, "error": format!("字幕识别失败: {e:#}")})),
     }
@@ -1540,7 +1560,9 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
     if app.cfg().autostart_services {
         let a = app.clone();
         tokio::task::spawn_blocking(move || {
-            for which in ["whisper", "cosyvoice"] {
+            // 只拉起当前选中的识别引擎：4 核机器同时跑 whisper + SenseVoice 会互相抢 CPU
+            let engine = if a.cfg().asr_engine == "sensevoice" { "sensevoice" } else { "whisper" };
+            for which in [engine, "cosyvoice"] {
                 let (ok, msg) = ensure_service(&a, which);
                 sj_core::info(&format!("自动启动 {which}: {ok} {msg}"));
             }
@@ -1636,7 +1658,7 @@ async fn main() -> Result<()> {
                 }
                 None => println!("[!!] ffmpeg 未找到"),
             }
-            for (n, u) in [("本机字幕识别", &cfg.whisper_url), ("本机配音", &cfg.cosyvoice_url)] {
+            for (n, u) in [("本机字幕识别", cfg.asr_url()), ("本机配音", cfg.cosyvoice_url.as_str())] {
                 let h = sj_ai::check(n, u).await;
                 println!("[{}] {} {} {}", if h.online { "OK" } else { "!!" }, n, h.url,
                     if h.online { "" } else { "（离线，相关步骤会跳过）" });

@@ -458,7 +458,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             ctx.stage("P2 字幕识别", 0.0);
             ctx.check()?;
             let t = Instant::now();
-            match sj_ai::transcribe(&ctx.cfg.whisper_url, &wav).await {
+            let asr_url = ctx.cfg.asr_url().to_string();
+            let engine = if ctx.cfg.asr_engine == "sensevoice" { "SenseVoice" } else { "Whisper" };
+            ctx.log("INFO", &format!("字幕识别引擎：{engine}（{asr_url}）"));
+            match sj_ai::transcribe(&asr_url, &wav).await {
                 Ok(asr) if !asr.segments.is_empty() => {
                     script = asr.full_text();
                     segments = asr.segments;
@@ -467,7 +470,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 Ok(_) => ctx.log("WARN", "识别结果为空"),
                 Err(e) => ctx.log("WARN", &format!("字幕识别不可用：{e}")),
             }
-            timed("P2 字幕识别", t, &format!("{} 段", segments.len()));
+            timed("P2 字幕识别", t, &format!("{} 段 · {engine}", segments.len()));
         }
 
         // ---- P3 文案

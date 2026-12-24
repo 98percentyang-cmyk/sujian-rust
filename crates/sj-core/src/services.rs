@@ -112,6 +112,39 @@ pub fn cosyvoice_spec(base: &Path) -> Option<ServiceSpec> {
     }
 }
 
+/// SenseVoice 识别服务：复用 Whisper 目录下的 python（已装 sherpa-onnx），
+/// 脚本与模型放在 `BaseData\SenseVoice\`，端口 6021，与 Whisper(:6020) 并存。
+pub fn sensevoice_spec(base: &Path) -> Option<ServiceSpec> {
+    let dir = base.join("SenseVoice");
+    let script = dir.join("service.py");
+    let model = dir.join("model").join("model.int8.onnx");
+    // python 优先用 SonicVoice 自带，其次借用 Whisper 的那套（sherpa-onnx 装在那里）
+    let py_own = dir.join("python").join("python.exe");
+    let py_whisper = base.join("Whisper").join("python_whisper").join("python.exe");
+    let python = if py_own.is_file() {
+        py_own
+    } else if py_whisper.is_file() {
+        py_whisper
+    } else {
+        return None;
+    };
+    if script.is_file() && model.is_file() {
+        Some(ServiceSpec {
+            name: "sensevoice",
+            port: 6021,
+            python,
+            script,
+            workdir: dir,
+            env: vec![
+                ("PYTHONIOENCODING", "utf-8".into()),
+                ("SENSEVOICE_PORT", "6021".into()),
+            ],
+        })
+    } else {
+        None
+    }
+}
+
 /// 以隐藏窗口的方式拉起服务，stdout/stderr 落到日志文件
 pub fn spawn(spec: &ServiceSpec, log_path: &Path) -> std::io::Result<Child> {
     if let Some(p) = log_path.parent() {
