@@ -531,12 +531,11 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 volume: task.volume,
             };
 
-            // 微软配音走「整段分块合成」：把 N 次握手压成 2~6 次。
-            // 词边界元数据保证每句时间轴精确；句末补静音使总时长与原版逐句一致。
+            // 微软配音走「逐句并发合成」：保持原版每句独立合成的音质，只把串行改并发。
+            // （整段分块合成后硬切重拼会产生咔哒与对齐失败补静音，听感一卡一卡，故不用。）
             let mut block_done = false;
             if kind == "edge" {
-                let pad_ms = if job.jianying.end_padding_ms > 0 { job.jianying.end_padding_ms } else { 650 };
-                match crate::tts_block::synth_blocks(&edge, &lines, &work, &ctx.tools.ffmpeg, pad_ms).await {
+                match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg).await {
                     Ok(o) => {
                         segments = o.segments;
                         voice_wav = Some(o.voice_wav);

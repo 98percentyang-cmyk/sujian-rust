@@ -9,7 +9,7 @@
 //!     为了让成片时长与原版逐句一致，句末按 `pad_ms` 补静音（默认 650，实测 211 句累计差 179s）。
 
 use anyhow::{bail, Context, Result};
-use sj_ai::{edge_tts_meta, EdgeTts, WordBoundary};
+use sj_ai::{edge_tts, edge_tts_meta, EdgeTts, WordBoundary};
 use sj_media::Segment;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,96 @@ fn split_blocks(lines: &[String]) -> Vec<Vec<usize>> {
         blocks.push((0..lines.len()).collect());
     }
     blocks
+}
+
+/// 逐句并发配音：保持原版「每句独立合成」的音质，只把串行请求改成并发。
+///
+/// 为什么不用整段分块：整段合成后必须按词边界硬切 PCM 再拼回句子，切点落在波形
+/// 非零点会咔哒、尾音被截断，对齐失败的句子只能补纯静音，听起来就是「一卡一卡」。
+/// 原版之所以连贯，是因为每句都是独立合成、自带自然的头尾静音。
+pub async fn synth_parallel(edge: &EdgeTts, lines: &[String], work: &Path, ffmpeg: &Path) -> Result<BlockOutcome> {
+    /// 并发路数：实测 12 路时服务端无明显限流，再高收益递减
+    const CONCURRENCY: usize = 12;
+    /// 单句失败重试次数（并发偶尔会被服务端掐断）
+    const RETRY: usize = 2;
+
+    if lines.is_empty() {
+        bail!("没有可配音的句子");
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+    let mut handles = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        let edge = edge.clone();
+        let line = line.clone();
+        let work = work.to_path_buf();
+        let ffmpeg = ffmpeg.to_path_buf();
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore");
+            let mut last = String::new();
+            for _ in 0..=RETRY {
+                match edge_tts(&edge, &line).await {
+                    Ok(mp3) => {
+                        let mp3p = work.join(format!("v{:04}.mp3", i));
+                        let wavp = work.join(format!("v{:04}.wav", i));
+                        if tokio::fs::write(&mp3p, &mp3).await.is_err() {
+                            last = "写 mp3 失败".into();
+                            continue;
+                        }
+                        let r = sj_media::transcode_audio(&ffmpeg, &mp3p, &wavp, 24000).await;
+                        let _ = tokio::fs::remove_file(&mp3p).await;
+                        match r {
+                            Ok(()) => match std::fs::read(&wavp) {
+                                Ok(buf) => match wav_pcm(&buf) {
+                                    Ok(pcm) if !pcm.is_empty() => return (i, Ok(pcm)),
+                                    Ok(_) => last = "音频为空".into(),
+                                    Err(e) => last = format!("{e}"),
+                                },
+                                Err(e) => last = format!("读 wav 失败：{e}"),
+                            },
+                            Err(e) => last = format!("{e}"),
+                        }
+                    }
+                    Err(e) => last = format!("{e}"),
+                }
+            }
+            (i, Err(last))
+        }));
+    }
+
+    let mut got: Vec<Option<Vec<u8>>> = (0..lines.len()).map(|_| None).collect();
+    let mut fails: Vec<(usize, String)> = Vec::new();
+    for h in handles {
+        let (i, r) = h.await.context("配音任务异常退出")?;
+        match r {
+            Ok(pcm) => got[i] = Some(pcm),
+            Err(e) => fails.push((i, e)),
+        }
+    }
+    if !fails.is_empty() {
+        fails.sort_by_key(|(i, _)| *i);
+        let (i, e) = &fails[0];
+        bail!("{} 句配音失败，首个是第 {} 句：{}", fails.len(), i + 1, e);
+    }
+
+    // 按原句序拼接 PCM。原版 pad=0 时就是每句原样拼接，靠每句自带的头尾静音形成停顿。
+    let mut out: Vec<u8> = Vec::new();
+    let mut segments: Vec<Segment> = Vec::with_capacity(lines.len());
+    let mut cur_sec = 0.0f64;
+    for (i, pcm) in got.iter().enumerate() {
+        let pcm = pcm.as_ref().expect("已检查");
+        let dur = pcm.len() as f64 / 2.0 / 24000.0;
+        out.extend_from_slice(pcm);
+        segments.push(Segment { start: cur_sec, end: cur_sec + dur, text: lines[i].clone() });
+        cur_sec += dur;
+    }
+    let voice = work.join("voice.wav");
+    write_wav_24k(&voice, &out)?;
+    Ok(BlockOutcome {
+        voice_wav: voice,
+        segments,
+        note: format!("{} 句 · 并发 {} 路 · 逐句合成 · 配音 {:.1}s", lines.len(), CONCURRENCY, cur_sec),
+    })
 }
 
 /// 整段配音主入口
