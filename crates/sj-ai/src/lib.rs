@@ -529,9 +529,198 @@ pub fn split_sentences(text: &str, max_len: usize) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------- 封面：文案包 + 生图
+
+/// 封面文案包（由文案模型产出，再交给生图模型/ffmpeg 使用）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoverCopy {
+    /// 内容类型：影视 / 历史 / 生活 / 科普 / 情感 / 悬疑 / 搞笑 / 其他
+    #[serde(default)]
+    pub genre: String,
+    /// 主标题：≤10 字，必须是最能勾住人的那一句
+    #[serde(default)]
+    pub title: String,
+    /// 副标题：≤16 字，交代冲突/反差，不重复主标题
+    #[serde(default)]
+    pub sub: String,
+    /// 画面主体：谁、在哪、在做什么，给生图模型看
+    #[serde(default)]
+    pub visual: String,
+    /// 色调氛围：如「冷蓝夜色 + 暖橙火光」
+    #[serde(default)]
+    pub palette: String,
+}
+
+/// 让文案模型输出封面文案包（严格 JSON）；解析失败时从文本里抠出第一个 JSON 对象
+pub async fn cover_copy(o: &ChatOpts) -> Result<CoverCopy> {
+    let txt = chat(o).await?;
+    let s = txt.trim();
+    let json_str = match (s.find('{'), s.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &s[a..=b],
+        _ => s,
+    };
+    let mut c: CoverCopy = serde_json::from_str(json_str).unwrap_or_default();
+    c.title = c.title.trim().trim_matches('「').trim_matches('」').trim().to_string();
+    c.sub = c.sub.trim().trim_matches('「').trim_matches('」').trim().to_string();
+    c.visual = c.visual.trim().to_string();
+    c.palette = c.palette.trim().to_string();
+    c.genre = c.genre.trim().to_string();
+    if c.title.is_empty() {
+        let brief: String = txt.chars().take(120).collect();
+        bail!("封面文案为空或不是 JSON：{brief}");
+    }
+    Ok(c)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImageOpts {
+    pub base: String,
+    pub key: String,
+    pub model: String,
+    pub prompt: String,
+    /// 1080x1920 / 1920x1080 / 1024x1024
+    pub size: String,
+    /// 图生图参考（data:image/jpeg;base64,...）；上游不认 image 字段时自动降级为纯文生图
+    pub ref_data_url: Option<String>,
+}
+
+pub struct ImageOut {
+    pub bytes: Vec<u8>,
+    pub url: String,
+    pub ms: u128,
+}
+
+fn images_url(base: &str) -> String {
+    let mut b = norm(base);
+    if let Some(i) = b.find("/chat/completions") {
+        b.truncate(i);
+    }
+    if b.ends_with("/images/generations") {
+        return b;
+    }
+    format!("{b}/images/generations")
+}
+
+/// 把本地图片编码成 data URL，供图生图参考（不依赖额外 crate）
+pub fn data_url_jpeg(bytes: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", b64_encode(bytes))
+}
+
+fn b64_encode(src: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((src.len() + 2) / 3 * 4);
+    for chunk in src.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// OpenAI 兼容 /images/generations；返回图片原始字节
+pub async fn gen_image(o: &ImageOpts) -> Result<ImageOut> {
+    if o.base.trim().is_empty() || o.key.trim().is_empty() {
+        bail!("未配置图像模型：接口地址或 API Key 为空");
+    }
+    if o.model.trim().is_empty() {
+        bail!("未配置图像模型名（如 doubao-seedream-5-5-261028 / gpt-image-2）");
+    }
+    let url = images_url(&o.base);
+    let c = client(300)?;
+    let started = std::time::Instant::now();
+    let mut last_err = String::new();
+
+    // 先带参考图；上游 400/422 拒绝 image 字段时去掉再试一次（降级为纯文生图）
+    for with_ref in [true, false] {
+        if with_ref && o.ref_data_url.is_none() {
+            continue;
+        }
+        let mut body = serde_json::json!({
+            "model": o.model,
+            "prompt": o.prompt,
+            "size": o.size,
+            "n": 1,
+            "response_format": "url",
+        });
+        if with_ref {
+            body["image"] = serde_json::json!(o.ref_data_url.as_deref().unwrap_or(""));
+        }
+        let resp = match c.post(&url).bearer_auth(&o.key).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("请求 {url} 失败（{e}）");
+                continue;
+            }
+        };
+        let code = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&code) {
+            last_err = explain(code, &text);
+            if with_ref && (code == 400 || code == 422) {
+                continue;
+            }
+            bail!("{last_err}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&text).context("图像接口返回不是 JSON")?;
+        let d = v.pointer("/data/0").cloned().unwrap_or_default();
+        if let Some(u) = d.get("url").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+            let img = c
+                .get(u)
+                .send()
+                .await
+                .with_context(|| format!("下载生成图失败 {u}"))?;
+            if !img.status().is_success() {
+                bail!("下载生成图失败：HTTP {}", img.status());
+            }
+            let bytes = img.bytes().await.context("读取生成图字节失败")?.to_vec();
+            if bytes.len() < 1024 {
+                bail!("生成图异常（{} 字节）", bytes.len());
+            }
+            return Ok(ImageOut { bytes, url: u.to_string(), ms: started.elapsed().as_millis() });
+        }
+        if let Some(b) = d.get("b64_json").and_then(|x| x.as_str()) {
+            let bytes = b64_decode(b)?;
+            if bytes.len() < 1024 {
+                bail!("生成图异常（{} 字节）", bytes.len());
+            }
+            return Ok(ImageOut { bytes, url: String::new(), ms: started.elapsed().as_millis() });
+        }
+        last_err = "图像接口没有返回图片（data 为空）".to_string();
+    }
+    bail!("{last_err}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_url_shapes() {
+        assert_eq!(
+            images_url("https://api.openlux.ai/v1"),
+            "https://api.openlux.ai/v1/images/generations"
+        );
+        assert_eq!(
+            images_url("https://api.openlux.ai/v1/"),
+            "https://api.openlux.ai/v1/images/generations"
+        );
+        assert_eq!(
+            images_url("https://api.openlux.ai/v1/chat/completions"),
+            "https://api.openlux.ai/v1/images/generations"
+        );
+    }
+
+    #[test]
+    fn b64_roundtrip() {
+        let src = b"hello world! \xe4\xbd\xa0\xe5\xa5\xbd".to_vec();
+        let e = b64_encode(&src);
+        assert_eq!(b64_decode(&e).unwrap(), src);
+        assert_eq!(b64_encode(b"a"), "YQ==");
+        assert_eq!(b64_encode(b"ab"), "YWI=");
+    }
 
     #[test]
     fn split_by_punct() {

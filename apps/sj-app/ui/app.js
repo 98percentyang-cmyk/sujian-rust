@@ -640,6 +640,7 @@ function renderCreate(page) {
           ${rad('coverMode', 'title_ai', '根据标题AI生成（需要算力）', t.cover_title_only_ai ? 'title_ai' : 'x', "onCoverMode('title_ai')")}
         </div>
       </div>
+      ${(t.cover_ai || t.cover_title_only_ai) ? `<div class="row"><span class="hint" style="margin-left:88px;line-height:1.8">AI 模式：文案模型出「主标题 + 副标题 + 画面主体 + 色调」，生图模型再按内容类型（影视 / 历史 / 生活 / 科普 / 情感 / 悬疑 / 搞笑）分别设计横版与竖版，标题区自动压暗保证可读。<br>每个比例约 15~25 秒、消耗生图额度；成品图保留平台「AI生成」标识（发布时请勾选 AI 内容声明）；生图失败自动回退首帧版式。</span></div>` : ''}
       <div class="row">
         <label class="k">封面尺寸：</label>
         <div class="grow" style="display:flex;gap:18px">

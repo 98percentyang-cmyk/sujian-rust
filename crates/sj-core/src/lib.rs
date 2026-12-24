@@ -85,6 +85,11 @@ pub struct Config {
     pub base_data: String,
     /// 启动时是否自动拉起本机字幕/配音服务（原版行为）
     pub autostart_services: bool,
+    /// 封面生图模型（走同一个 OpenAI 兼容接口）；留空用内置默认
+    pub cover_image_model: String,
+    /// 封面生图尺寸档：1080x1920 / 1920x1080
+    pub cover_image_size_v: String,
+    pub cover_image_size_h: String,
 }
 
 impl Default for Config {
@@ -111,6 +116,9 @@ impl Default for Config {
             bgm_dir: String::new(),
             base_data: String::new(),
             autostart_services: true,
+            cover_image_model: "doubao-seedream-5-5-261028".into(),
+            cover_image_size_v: "1080x1920".into(),
+            cover_image_size_h: "1920x1080".into(),
         }
     }
 }

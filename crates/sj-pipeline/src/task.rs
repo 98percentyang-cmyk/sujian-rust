@@ -684,15 +684,50 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 }
             }
         }
-        if task.cover_ai || task.cover_title_only_ai {
-            ctx.log(
-                "WARN",
-                "AI 画面配封面/AI 只出标题暂未接入（需要多模态模型 + 画面匹配），本轮用原片抽帧 + 规则标题出封面",
-            );
+        let frame = work.join("cover_frame.jpg");
+        let frame_ok = sj_media::extract_frame(&ctx.tools.ffmpeg, input, 1.0, &frame).await.is_ok();
+
+        // 封面比例：任务队列要求每条视频都有横版 + 竖版两张，所以这两档始终生成，其余按设置
+        let mut ratios: Vec<String> = task.cover_ratios().iter().map(|s| s.to_string()).collect();
+        for need in ["16:9", "9:16"] {
+            if !ratios.iter().any(|r| r == need) {
+                ratios.push(need.to_string());
+            }
         }
-        if task.auto_cover {
-            let frame = work.join("cover_frame.jpg");
-            if sj_media::extract_frame(&ctx.tools.ffmpeg, input, 1.0, &frame).await.is_ok() {
+
+        // AI 封面：首帧参考+标题AI生成 / 根据标题AI生成
+        if task.auto_cover && (task.cover_ai || task.cover_title_only_ai) {
+            let use_ref = task.cover_ai && !task.cover_title_only_ai;
+            ctx.stage("P7 标题封面", 0.05);
+            match ai_make_covers(
+                ctx,
+                &script,
+                &title,
+                &frame,
+                frame_ok,
+                use_ref,
+                &ratios,
+                &out_dir,
+                &stem,
+                &mut covers,
+            )
+            .await
+            {
+                Ok(t2) => {
+                    if title.is_empty() && !t2.is_empty() {
+                        title = t2.clone();
+                    }
+                }
+                Err(e) => ctx.log(
+                    "WARN",
+                    &format!("AI 封面失败，回退首帧+规则标题版式：{e}"),
+                ),
+            }
+        }
+
+        // 首帧底图版式（AI 未开、或 AI 失败时兜底）
+        if task.auto_cover && covers.is_empty() {
+            if frame_ok {
                 // 封面只出一行标题：多行样式共用同一句标题会重复三遍（旧版就是这个 bug）
                 let head = task.cover_title_line_settings.first().cloned();
                 let lines: Vec<sj_media::CoverText> = match head {
@@ -707,13 +742,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     None => Vec::new(),
                 };
                 // 任务队列要求每条视频都有横版 + 竖版两张封面，所以这两档始终生成，其余比例按设置
-                let mut ratios: Vec<&str> = task.cover_ratios();
-                for need in ["16:9", "9:16"] {
-                    if !ratios.contains(&need) {
-                        ratios.push(need);
-                    }
-                }
-                for ratio in ratios {
+                for ratio in &ratios {
                     let out = out_dir.join(format!("{}_封面_{}.jpg", stem, ratio.replace(':', "x")));
                     if sj_media::make_cover(&ctx.tools.ffmpeg, &frame, &out, ratio, &lines, &work).await.is_ok() {
                         covers.push(out.to_string_lossy().to_string());
@@ -905,6 +934,123 @@ fn export_draft(
     )?;
     Ok(dir)
 }
+
+/// AI 封面：文案模型出「文案包」→ 生图模型出 9:16 与 16:9 两张带设计的封面。
+/// 返回文案包主标题（可能为空），供标题为空时回填。
+#[allow(clippy::too_many_arguments)]
+async fn ai_make_covers(
+    ctx: &Ctx2<'_>,
+    script: &str,
+    title: &str,
+    frame: &Path,
+    frame_ok: bool,
+    use_ref: bool,
+    ratios: &[String],
+    out_dir: &Path,
+    stem: &str,
+    covers: &mut Vec<String>,
+) -> Result<String> {
+    if ctx.cfg.llm_base.trim().is_empty() || ctx.cfg.llm_key.trim().is_empty() {
+        bail!("未配置接口地址或 API Key（AI 模型配置页）");
+    }
+    if script.trim().is_empty() && title.trim().is_empty() {
+        bail!("没有文案也没有标题，无法生成封面文案");
+    }
+
+    // 1) 文案包
+    let (system, user) = crate::cover::copy_prompt(script, title, "");
+    let o = sj_ai::ChatOpts {
+        base: ctx.cfg.llm_base.clone(),
+        key: ctx.cfg.llm_key.clone(),
+        model: ctx.cfg.llm_model.clone(),
+        system,
+        user,
+        temperature: 0.85,
+    };
+    let copy = crate::cover::sanitize(sj_ai::cover_copy(&o).await.context("封面文案包生成失败")?);
+    if copy.title.is_empty() {
+        bail!("封面文案包缺少主标题");
+    }
+    ctx.log(
+        "INFO",
+        &format!("封面文案：[{}] 主「{}」副「{}」", copy.genre, copy.title, copy.sub),
+    );
+
+    // 2) 首帧参考（仅「首帧参考+标题AI生成」模式）
+    let ref_url = if use_ref && frame_ok {
+        std::fs::read(frame).ok().map(|b| sj_ai::data_url_jpeg(&b))
+    } else {
+        None
+    };
+
+    let model = if ctx.cfg.cover_image_model.trim().is_empty() {
+        "doubao-seedream-5-5-261028".to_string()
+    } else {
+        ctx.cfg.cover_image_model.trim().to_string()
+    };
+    let size_v = if ctx.cfg.cover_image_size_v.trim().is_empty() {
+        "1080x1920".to_string()
+    } else {
+        ctx.cfg.cover_image_size_v.trim().to_string()
+    };
+    let size_h = if ctx.cfg.cover_image_size_h.trim().is_empty() {
+        "1920x1080".to_string()
+    } else {
+        ctx.cfg.cover_image_size_h.trim().to_string()
+    };
+    let size_of = |ratio: &str| -> String {
+        match ratio {
+            "9:16" => size_v.clone(),
+            "16:9" => size_h.clone(),
+            "1:1" => "1080x1080".to_string(),
+            "4:3" => "1440x1080".to_string(),
+            "3:4" => "1080x1440".to_string(),
+            _ => size_h.clone(),
+        }
+    };
+
+    // 3) 逐比例出图（竖版在前：任务队列首行先放封面）
+    let mut order: Vec<String> = ratios.to_vec();
+    order.sort_by_key(|r| if r == "9:16" { 0 } else if r == "16:9" { 1 } else { 2 });
+    let total = order.len().max(1) as f32;
+    let mut ok_cnt = 0usize;
+    for (idx, ratio) in order.iter().enumerate() {
+        ctx.check()?;
+        let size = size_of(ratio);
+        let prompt = crate::cover::build_prompt(&copy, ratio, ref_url.is_some());
+        let io = sj_ai::ImageOpts {
+            base: ctx.cfg.llm_base.clone(),
+            key: ctx.cfg.llm_key.clone(),
+            model: model.clone(),
+            prompt,
+            size: size.clone(),
+            ref_data_url: ref_url.clone(),
+        };
+        match sj_ai::gen_image(&io).await {
+            Ok(out) => {
+                let p = out_dir.join(format!("{}_封面_{}.jpg", stem, ratio.replace(':', "x")));
+                if let Err(e) = tokio::fs::write(&p, &out.bytes).await {
+                    ctx.log("WARN", &format!("封面 {ratio} 写盘失败：{e}"));
+                    continue;
+                }
+                ok_cnt += 1;
+                ctx.log(
+                    "INFO",
+                    &format!("封面 {ratio} 完成 {} · {}B · {}ms", size, out.bytes.len(), out.ms),
+                );
+                covers.push(p.to_string_lossy().to_string());
+            }
+            Err(e) => ctx.log("WARN", &format!("封面 {ratio} 生图失败：{e}")),
+        }
+        ctx.stage("P7 标题封面", 0.05 + 0.85 * (idx as f32 + 1.0) / total);
+    }
+
+    if ok_cnt == 0 {
+        bail!("所有比例的 AI 封面都生成失败");
+    }
+    Ok(copy.title)
+}
+
 
 #[cfg(test)]
 mod tests {
