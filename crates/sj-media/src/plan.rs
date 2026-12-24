@@ -85,6 +85,9 @@ pub struct ComposePlan {
     pub duration: f64,
     /// 成片按音频长度裁剪（配音比画面短时用 -shortest 会截画面，这里用显式参数控制）
     pub trim_to_audio: bool,
+    /// 显式裁剪时长（秒）。`-shortest` 对 filter_complex 的输出流并不可靠，
+    /// 配音短于画面时末尾会留下大段没人声的干画面，因此这里直接给 `-t`。
+    pub cut_at: Option<f64>,
 }
 
 fn even(v: u32, dft: u32) -> u32 {
@@ -116,6 +119,15 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
             "-hwaccel_output_format".into(),
             "cuda".into(),
         ]);
+    }
+    // 配音比画面短时，在输入级就把画面截到配音长度：
+    // 输出级的 -t / -shortest 对 filter_complex 生成的两条流都不可靠，实测都会被忽略，
+    // 结果留下几十秒没人声的干画面。输入级 -t 只作用于紧随其后的这一个 -i，稳定生效。
+    if let Some(t) = p.cut_at {
+        if t > 0.1 {
+            a.push("-t".into());
+            a.push(format!("{t:.3}"));
+        }
     }
     a.push("-i".into());
     a.push(p.input.to_string_lossy().to_string());
@@ -302,6 +314,13 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
     ]);
     if p.trim_to_audio {
         a.push("-shortest".into());
+    }
+    // 配音比画面短时按配音长度封口：让画面和声音同时结束，不留无人声的尾巴。
+    if let Some(t) = p.cut_at {
+        if t > 0.1 {
+            a.push("-t".into());
+            a.push(format!("{t:.3}"));
+        }
     }
     a.push(p.output.to_string_lossy().to_string());
     a
@@ -585,6 +604,7 @@ mod tests {
             bgm_volume: 0.6,
             duration: 30.0,
             trim_to_audio: true,
+            cut_at: None,
         }
     }
 

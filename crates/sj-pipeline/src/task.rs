@@ -721,6 +721,17 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     } else {
         None
     };
+    // 配音比画面短时，成片按配音长度封口：-shortest 对 filter_complex 输出不可靠，
+    // 实测会留下几十秒没人声的干画面，所以这里算出配音时长显式给 -t。
+    let voice_dur = voice_wav.as_ref().and_then(|v| {
+        std::fs::metadata(v).ok().map(|m| (m.len().saturating_sub(44)) as f64 / 48000.0)
+    });
+    // 配音比画面短时按配音长度封口；keep_original 是「保留原片对话」的开关，
+    // 与是否裁剪画面无关（默认值 true 曾导致裁剪永远不生效）。
+    let cut_at = match voice_dur {
+        Some(d) if d > 0.5 && d < info.duration - 0.05 => Some(d),
+        _ => None,
+    };
     let plan = ComposePlan {
         input: input.to_path_buf(),
         voice: voice_wav.clone(),
@@ -754,12 +765,13 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         bgm_volume: task.bgm_volume,
         duration: info.duration,
         trim_to_audio: voice_wav.is_some() && !task.keep_original,
+        cut_at,
     };
     let args = sj_media::build_plan_args(&plan);
     let rp = ctx.reporter;
     let jid = ctx.job_id;
     let mut last = 0.0f32;
-    let r = sj_media::run_ffmpeg(&ctx.tools.ffmpeg, &args, info.duration, |p| {
+    let r = sj_media::run_ffmpeg(&ctx.tools.ffmpeg, &args, cut_at.unwrap_or(info.duration), |p| {
         if p - last > 0.01 {
             last = p;
             rp.stage(jid, "P6 合成", p);
@@ -791,10 +803,11 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 bgm_volume: task.bgm_volume,
                 duration: info.duration,
                 trim_to_audio: voice_wav.is_some() && !task.keep_original,
+                cut_at,
             };
             p2.decode_gpu = false;
             let a2 = sj_media::build_plan_args(&p2);
-            sj_media::run_ffmpeg(&ctx.tools.ffmpeg, &a2, info.duration, |_| {}).await?;
+            sj_media::run_ffmpeg(&ctx.tools.ffmpeg, &a2, cut_at.unwrap_or(info.duration), |_| {}).await?;
             Encoder::X264
         }
     };
