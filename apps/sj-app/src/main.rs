@@ -463,6 +463,7 @@ async fn api_state(State(app): State<Arc<App>>) -> impl IntoResponse {
         "settings": to_ui(&serde_json::to_value(&s).unwrap_or(json!({}))),
         "jobs": jobs,
         "voices": sj_ai::voice_catalog(),
+        "edge_voices": sj_ai::edge_voice_catalog(),
         "machine": machine_id(),
         "base_data": cfg.base_data_dir().map(|p| p.to_string_lossy().to_string()),
         "paths": {
@@ -859,6 +860,9 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
         task.clone(),
         s.jianying.clone(),
     );
+    job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
+    job.volcano_tts_token = s.volcano_tts_token.clone();
+    job.volcano_cluster = s.volcano_cluster.clone();
     if let Some(d) = req.dedup_only {
         job.dedup_only = d;
         task.use_modify_wenan = !d;
@@ -1126,11 +1130,57 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
         .unwrap_or_else(|| s.task.voice_code.clone());
 
     let t = std::time::Instant::now();
-    let need_volcano = s.task.voice_platform.contains("火山")
+    let is_edge = s.task.voice_platform.contains("微软") || s.task.voice_platform.to_ascii_lowercase().contains("edge");
+    let need_volcano = !is_edge
+        && s.task.voice_platform.contains("火山")
         && !s.volcano_tts_app_id.trim().is_empty()
         && !s.volcano_tts_token.trim().is_empty();
 
-    let bytes = if need_volcano {
+    let bytes = if is_edge {
+        // 微软在线配音：返回 mp3，需转码成 wav 以保持 /api/tts 既有契约
+        let catalog = sj_ai::edge_voice_catalog();
+        let vcode = catalog
+            .iter()
+            .find(|v| v.name == voice)
+            .map(|v| v.code.clone())
+            .or_else(|| {
+                if s.task.voice_code.to_ascii_lowercase().contains("neural") {
+                    Some(s.task.voice_code.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "zh-CN-YunxiNeural".to_string());
+        let p = sj_ai::EdgeTts {
+            voice: vcode,
+            rate: s.task.speed.max(0.1),
+            pitch: s.task.pitch,
+            volume: s.task.volume,
+        };
+        let mp3 = match sj_ai::edge_tts(&p, &text).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        };
+        let dir = sj_core::work_dir().join("tts");
+        let _ = std::fs::create_dir_all(&dir);
+        let mp3p = dir.join(format!("{}.mp3", sj_core::timestamp()));
+        if let Err(e) = std::fs::write(&mp3p, &mp3) {
+            return Json(json!({"ok": false, "error": format!("写入 mp3 失败: {e}")}));
+        }
+        let wavp = dir.join(format!("{}.wav", sj_core::timestamp()));
+        let ff = match sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir) {
+            Some(p) => p,
+            None => return Json(json!({"ok": false, "error": "找不到 ffmpeg，无法把微软配音的 mp3 转成 wav"})),
+        };
+        if let Err(e) = sj_media::transcode_audio(&ff, &mp3p, &wavp, 24000).await {
+            return Json(json!({"ok": false, "error": format!("{e:#}")}));
+        }
+        let _ = std::fs::remove_file(&mp3p);
+        match std::fs::read(&wavp) {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("读取 wav 失败: {e}")})),
+        }
+    } else if need_volcano {
         let p = sj_ai::VolcanoTts {
             app_id: s.volcano_tts_app_id.clone(),
             token: s.volcano_tts_token.clone(),
@@ -1624,6 +1674,9 @@ async fn main() -> Result<()> {
                 s.task.clone(),
                 s.jianying.clone(),
             );
+            job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
+            job.volcano_tts_token = s.volcano_tts_token.clone();
+            job.volcano_cluster = s.volcano_cluster.clone();
             job.export_jianying = args.iter().any(|a| a == "--jianying");
             if args.iter().any(|a| a == "--dedup-only") {
                 job.dedup_only = true;

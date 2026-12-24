@@ -479,6 +479,509 @@ mod b64_tests {
     }
 }
 
+// ---------------------------------------------------------------- 微软在线配音（Edge Read Aloud）
+//
+// 走 Edge 浏览器的「大声朗读」在线接口：无需 Key、无需订阅，输出 mp3。
+// 协议要点：
+//   * 连接参数带 Sec-MS-GEC（按 5 分钟取整的 Windows 文件时间 + 固定 token 做 SHA256）
+//   * 先发 speech.config（声明 mp3 输出格式），再发 ssml
+//   * 二进制帧 = 2 字节大端头长度 + 头文本 + 音频数据；头含 Path:audio 才是音频
+//   * 收到文本帧含 Path:turn.end 表示合成结束
+
+/// 微软 Edge 朗读接口的固定 TrustedClientToken（公开常量）
+const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+/// Edge 版本号（Sec-MS-GEC 签名版本需与之对应；微软升级时同步改这里）
+const EDGE_FULL_VER: &str = "143.0.3650.75";
+const EDGE_GEC_VERSION: &str = "2-143.0.3650.75";
+
+#[derive(Debug, Clone)]
+pub struct EdgeTts {
+    /// 音色短名，如 zh-CN-YunxiNeural
+    pub voice: String,
+    /// 1.0 = 原速
+    pub rate: f32,
+    /// 1.0 = 原调
+    pub pitch: f32,
+    /// 1.0 = 原音量
+    pub volume: f32,
+}
+
+impl Default for EdgeTts {
+    fn default() -> Self {
+        Self { voice: "zh-CN-YunxiNeural".into(), rate: 1.0, pitch: 1.0, volume: 1.0 }
+    }
+}
+
+fn rol16(v: u32) -> u32 {
+    v.rotate_left(16)
+}
+
+fn hex_upper(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02X}", x)).collect()
+}
+
+/// 按小端 32 位字切分，不足补零；字数为奇数时再补一个 0（对齐 CS64 的双字配对）
+fn words_le4_even(data: &[u8]) -> Vec<u32> {
+    let mut d = data.to_vec();
+    while d.len() % 4 != 0 {
+        d.push(0);
+    }
+    let mut w: Vec<u32> = d.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if w.len() % 2 == 1 {
+        w.push(0);
+    }
+    w
+}
+
+// ---- 微软私有改造版 SHA256（v2 签名专用，非标准 SHA256，逐行移植自官方实现）----
+const SHA_INITIAL: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const SHA_STATE: [u32; 8] = [
+    0xFD9FBEA2, 0x91243CE7, 0xBE499094, 0xCD2E1E0A, 0x6C006F49, 0x04BD35AB, 0xFEB0A7E4, 0x03EFFBD2,
+];
+const SHA_SCHEDULE: [u32; 14] = [
+    0xEB24BF9E, 0x1558691F, 0xA0C09EE2, 0x0CFA32BA, 0xA622EE8C, 0xD1DD9491, 0xC0DD25A0, 0xF9E70AB6,
+    0xF0C31573, 0x7058CE4E, 0x7188E606, 0x00E5AB33, 0xD258B060, 0x72766564,
+];
+const SHA_ROUND: [u32; 64] = [
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+];
+const SHA_ADJUSTMENT: u32 = 0xC9DC_06A7;
+const SHA_SIGMA0_ADJ: u32 = 0x059C_0B80;
+const SHA_SIGMA1_ADJ: u32 = 0x000B_92C0;
+
+fn sigma0(v: u32) -> u32 {
+    (v >> 7) ^ (v << 25) ^ (v >> 18) ^ (v << 14) ^ (v >> 3)
+}
+fn sigma1(v: u32) -> u32 {
+    (v >> 17) ^ (v << 15) ^ (v >> 19) ^ (v << 13) ^ (v >> 10)
+}
+fn big_sigma0(v: u32) -> u32 {
+    v.rotate_right(2) ^ v.rotate_right(13) ^ v.rotate_right(22)
+}
+fn big_sigma1(v: u32) -> u32 {
+    v.rotate_right(6) ^ v.rotate_right(11) ^ v.rotate_right(25)
+}
+
+fn sha_rounds(mut s: [u32; 8], words: &[u32], first_round: usize) -> [u32; 8] {
+    // 只有「从第 14 轮起跑」的分支才使用被改写过的常量表（与官方实现一致）
+    let mut k = SHA_ROUND;
+    if first_round == 14 {
+        k[14] = SHA_ADJUSTMENT;
+    }
+    for i in first_round..64 {
+        let (a, b, c, d, e, f, g, h) =
+            (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(big_sigma1(e))
+            .wrapping_add(ch)
+            .wrapping_add(k[i])
+            .wrapping_add(words[i]);
+        let maj = (a & b) | (c & (a | b));
+        let t2 = big_sigma0(a).wrapping_add(maj);
+        s = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+    }
+    s
+}
+
+fn sha_expand(words: &mut Vec<u32>, from: usize) {
+    for i in from..64 {
+        let v = sigma1(words[i - 2])
+            .wrapping_add(words[i - 7])
+            .wrapping_add(sigma0(words[i - 15]))
+            .wrapping_add(words[i - 16]);
+        words.push(v);
+    }
+}
+
+fn sha_init(salt: &[u8]) -> [u32; 8] {
+    let mut words = vec![0u32; 16];
+    words[14] = ((salt[0] as u32) << 16) | ((salt[1] as u32) << 8) | salt[2] as u32;
+    words[15] = u32::from_be_bytes([salt[3], salt[4], salt[5], salt[6]]);
+    for i in 16..30 {
+        let mut v = SHA_SCHEDULE[i - 16];
+        v = v.wrapping_add(if i == 16 {
+            sigma1(words[i - 2]) ^ SHA_SIGMA1_ADJ
+        } else {
+            sigma1(words[i - 2])
+        });
+        if i >= 21 {
+            v = v.wrapping_add(words[i - 7]);
+        }
+        if i >= 29 {
+            v = v.wrapping_add(if i == 29 {
+                sigma0(words[i - 15]) ^ SHA_SIGMA0_ADJ
+            } else {
+                sigma0(words[i - 15])
+            });
+        }
+        words.push(v);
+    }
+    words.push(
+        sigma1(words[28])
+            .wrapping_add(words[23])
+            .wrapping_add(sigma0(words[15]))
+            .wrapping_add(words[14])
+            .wrapping_add(SHA_ADJUSTMENT)
+            .wrapping_sub(SHA_ROUND[14]),
+    );
+    sha_expand(&mut words, 31);
+    let working = sha_rounds(SHA_STATE, &words, 14);
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        out[i] = SHA_INITIAL[i].wrapping_add(working[i]);
+    }
+    out
+}
+
+/// 微软私有 SHA256：返回 32 字节摘要
+fn sha_digest(data: &[u8]) -> Vec<u8> {
+    let length = 57 + data.len();
+    let mut padded = data[7..].to_vec();
+    padded.push(0x80);
+    let zeros = (55i64 - length as i64).rem_euclid(64) as usize;
+    padded.extend(std::iter::repeat(0u8).take(zeros));
+    padded.extend_from_slice(&((length as u64) * 8).to_be_bytes());
+
+    let mut state = sha_init(&data[..7]);
+    for block in padded.chunks(64) {
+        let mut words: Vec<u32> = (0..16)
+            .map(|i| u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]))
+            .collect();
+        sha_expand(&mut words, 16);
+        let working = sha_rounds(state, &words, 0);
+        for i in 0..8 {
+            state[i] = state[i].wrapping_add(working[i]);
+        }
+    }
+    state.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+const CS64_FACTOR: u32 = 0x8289_3933;const CS64_ADJ0: u32 = 0xF2F9_0B1A;
+const CS64_ADJ1: u32 = 0x0B1A_0000;
+/// (系数, 偏移) 对，微软 Edge 签名私有常量
+const CS64_COEF: [(u32, u32); 14] = [
+    (0xE82E91B1, 0xB32700D0),
+    (0x44DE24C6, 0x88DFF51D),
+    (0x3BEB65BC, 0x29514038),
+    (0xC89C5933, 0xB328CBDF),
+    (0x8D1EC211, 0xD405B4D5),
+    (0x314EF5D5, 0x26E55F3C),
+    (0xE92491B1, 0x607801C6),
+    (0xF0A5B9D5, 0x82B2C1FB),
+    (0x06064CF3, 0xFA51A3DA),
+    (0xDA79FA60, 0x207CC464),
+    (0xBED20560, 0x3C3C74F3),
+    (0x89F9C9F8, 0xD2D14B61),
+    (0x35FA38C6, 0xBB04A2C1),
+    (0xCB49E3C6, 0xC5626167),
+];
+
+/// CS64 摘要：微软 v2 签名的第一段（16 个十六进制字符）
+fn cs64_digest(data: &[u8], digest: &[u8]) -> (u32, u32) {
+    let key_a = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 1;
+    let key_b = u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]) | 1;
+    let factors = [key_a.wrapping_mul(CS64_FACTOR), key_b.wrapping_mul(CS64_FACTOR)];
+
+    let mut terms: Vec<u32> =
+        CS64_COEF.iter().enumerate().map(|(i, c)| c.0.wrapping_mul(factors[i % 2])).collect();
+    let mut offsets: Vec<u32> = CS64_COEF.iter().map(|c| c.1).collect();
+
+    let mut buf = vec![0u8];
+    buf.extend_from_slice(data);
+    for (index, w) in words_le4_even(&buf).into_iter().enumerate() {
+        let even = index % 2 == 0;
+        let mut term = w.wrapping_mul(if even { key_a } else { key_b });
+        let mut off = rol16(w).wrapping_mul(if even { 0xEF05_69FB } else { 0xC317_13DB });
+        if index == 0 {
+            term = term.wrapping_add(CS64_ADJ0.wrapping_mul(factors[0]));
+            off = off.wrapping_add(CS64_ADJ1);
+        }
+        terms.push(term);
+        offsets.push(off);
+    }
+
+    let (mut swap_acc, mut swap_last, mut state, mut acc) = (0u32, 0u32, 0u32, 0u32);
+    let mut i = 0;
+    while i + 1 < terms.len() {
+        let (x, y) = (terms[i], terms[i + 1]);
+        let t = rol16(offsets[i].wrapping_add(x));
+        let q = t.wrapping_mul(0x76F5_0F34);
+        swap_acc = swap_acc.wrapping_add(rol16(q).wrapping_mul(0xC3EF_EA97).wrapping_add(q));
+        let t = rol16(offsets[i + 1].wrapping_add(y));
+        let q = t.wrapping_mul(0x1881_CE3C);
+        swap_last = rol16(q).wrapping_mul(0x35BD_1EC9).wrapping_add(q);
+        swap_acc = swap_acc.wrapping_add(swap_last);
+
+        state = state.wrapping_mul(key_a).wrapping_add(x);
+        state = rol16(state).wrapping_mul(0xCF98_B111);
+        state = rol16(state).wrapping_mul(0x8708_5B9F);
+        state = rol16(state).wrapping_mul(0x12CE_B96D);
+        state = rol16(state).wrapping_mul(0x257E_1D83);
+        acc = acc.wrapping_add(state);
+        let mut t = state.wrapping_mul(key_b).wrapping_add(y);
+        t = rol16(t).wrapping_mul(0xA274_16F5);
+        t = rol16(t).wrapping_mul(0xD383_96FF);
+        state = rol16(rol16(t).wrapping_mul(0x7C93_2B89)).wrapping_mul(0xBFA4_9F69);
+        acc = acc.wrapping_add(state);
+        i += 2;
+    }
+    (swap_last ^ state, swap_acc ^ acc)
+}
+
+/// Sec-MS-GEC v2 签名：`<CS64 8字节小端 16位hex>-<SHA256 64位hex>`，全部大写
+pub fn sec_ms_gec() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    sec_ms_gec_at(now)
+}
+
+/// 指定 unix 时间戳（秒）的签名，用于与官方实现逐位比对
+pub fn sec_ms_gec_at(unix_ts: f64) -> String {
+    // Windows 文件时间：1970 → 1601 相差 11644473600 秒；单位 100ns（×1e7）；按 300 秒对齐
+    let mut ticks = unix_ts + 11_644_473_600.0;
+    ticks -= ticks % 300.0;
+    ticks *= 1e7;
+    let s = format!("{:.0}{}", ticks, EDGE_TOKEN);
+
+    let digest = sha_digest(s.as_bytes());
+    let (w0, w1) = cs64_digest(s.as_bytes(), &digest);
+    let mut cs = [0u8; 8];
+    cs[0..4].copy_from_slice(&w0.to_le_bytes());
+    cs[4..8].copy_from_slice(&w1.to_le_bytes());
+    format!("{}-{}", hex_upper(&cs), hex_upper(&digest))
+}
+
+/// 32 位小写十六进制随机串（用于 ConnectionId / RequestId，不引入 rand 依赖）
+fn rand_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mix = t ^ (n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ ((std::process::id() as u128) << 64);
+    format!("{:032x}", mix)
+}
+
+fn edge_pct(v: f32) -> String {
+    let d = (v - 1.0) * 100.0;
+    if d >= 0.0 { format!("+{}%", d.round() as i32) } else { format!("-{}%", (-d).round() as i32) }
+}
+
+fn edge_hz(v: f32) -> String {
+    let d = (v - 1.0) * 50.0;
+    if d >= 0.0 { format!("+{}Hz", d.round() as i32) } else { format!("-{}Hz", (-d).round() as i32) }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// 合成一段文本，返回 mp3 字节
+pub async fn edge_tts(p: &EdgeTts, text: &str) -> Result<Vec<u8>> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("配音文本为空");
+    }
+    let voice = if p.voice.trim().is_empty() { "zh-CN-YunxiNeural" } else { p.voice.trim() };
+    if !voice.to_ascii_lowercase().contains("neural") {
+        bail!("微软配音音色名不合法（应形如 zh-CN-YunxiNeural）：{voice}");
+    }
+
+    let gec = sec_ms_gec();
+    let url = format!(
+        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={EDGE_TOKEN}&ConnectionId={}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={EDGE_GEC_VERSION}",
+        rand_hex()
+    );
+    let mut req = url.into_client_request().context("构造微软配音连接失败")?;
+    {
+        let h = req.headers_mut();
+        let hv = |s: &str| tokio_tungstenite::tungstenite::http::HeaderValue::from_str(s).unwrap();
+        let major = EDGE_FULL_VER.split('.').next().unwrap_or("143");
+        h.insert("Origin", hv("chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"));
+        h.insert(
+            "User-Agent",
+            hv(&format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36 Edg/{major}.0.0.0"
+            )),
+        );
+        h.insert("Accept-Encoding", hv("gzip, deflate, br, zstd"));
+        h.insert("Accept-Language", hv("en-US,en;q=0.9"));
+        h.insert("Pragma", hv("no-cache"));
+        h.insert("Cache-Control", hv("no-cache"));
+        h.insert("Cookie", hv(&format!("muid={};", rand_hex().to_uppercase())));
+    }
+
+    let (mut ws, _resp) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(req))
+        .await
+        .context("连接微软配音服务超时（检查网络/代理）")?
+        .context("连接微软配音服务失败（可能需要代理）")?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let config = format!(
+        "X-Timestamp:{ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\
+{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
+    );
+    ws.send(Message::Text(config.into())).await.context("发送微软配音配置失败")?;
+
+    let ssml = format!(
+        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n\
+<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>\
+<voice name='{voice}'><prosody pitch='{}' rate='{}' volume='{}'>{}</prosody></voice></speak>",
+        rand_hex(),
+        edge_hz(p.pitch),
+        edge_pct(p.rate),
+        edge_pct(p.volume),
+        xml_escape(text)
+    );
+    ws.send(Message::Text(ssml.into())).await.context("发送微软配音请求失败")?;
+
+    let mut audio: Vec<u8> = Vec::new();
+    let started = std::time::Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(180) {
+            bail!("微软配音超时（180 秒未返回完整音频），已收到 {} 字节", audio.len());
+        }
+        let next = tokio::time::timeout(Duration::from_secs(60), ws.next()).await;
+        let msg = match next {
+            Ok(Some(m)) => m.context("读取微软配音数据失败")?,
+            Ok(None) => break,
+            Err(_) => {
+                if audio.is_empty() {
+                    bail!("微软配音无响应（60 秒内没有数据）");
+                }
+                break;
+            }
+        };
+        match msg {
+            Message::Binary(b) => {
+                if b.len() < 2 {
+                    continue;
+                }
+                let hlen = u16::from_be_bytes([b[0], b[1]]) as usize;
+                if b.len() < 2 + hlen {
+                    continue;
+                }
+                let header = String::from_utf8_lossy(&b[2..2 + hlen]);
+                if header.contains("Path:audio") {
+                    audio.extend_from_slice(&b[2 + hlen..]);
+                }
+            }
+            Message::Text(t) => {
+                if t.as_str().contains("Path:turn.end") {
+                    break;
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+
+    if audio.is_empty() {
+        bail!("微软配音没有返回音频（音色名是否有效？试 zh-CN-YunxiNeural）");
+    }
+    if audio.len() < 1024 {
+        bail!("微软配音返回音频过短（{} 字节）", audio.len());
+    }
+    Ok(audio)
+}
+
+/// 微软在线配音的常用中文音色（与原版「配音员」列表同构）
+pub fn edge_voice_catalog() -> Vec<VoiceItem> {
+    let mk = |n: &str, c: &str, d: &str| VoiceItem { name: n.into(), code: c.into(), desc: d.into() };
+    vec![
+        mk("云希（男·年轻自然）", "zh-CN-YunxiNeural", "微软 · 普通话 · 适合口播/日常"),
+        mk("云健（男·激情解说）", "zh-CN-YunjianNeural", "微软 · 普通话 · 适合影视解说/体育"),
+        mk("云扬（男·新闻播报）", "zh-CN-YunyangNeural", "微软 · 普通话 · 沉稳专业"),
+        mk("云夏（男·少年）", "zh-CN-YunxiaNeural", "微软 · 普通话 · 少年感"),
+        mk("晓晓（女·温柔）", "zh-CN-XiaoxiaoNeural", "微软 · 普通话 · 通用女声"),
+        mk("晓伊（女·活泼）", "zh-CN-XiaoyiNeural", "微软 · 普通话 · 年轻活泼"),
+        mk("晓北（女·东北）", "zh-CN-liaoning-XiaobeiNeural", "微软 · 东北话 · 接地气"),
+        mk("晓妮（女·陕西）", "zh-CN-shaanxi-XiaoniNeural", "微软 · 陕西话 · 方言味道"),
+        mk("晓曼（女·粤语）", "zh-HK-HiuMaanNeural", "微软 · 粤语"),
+        mk("晓臻（女·台湾）", "zh-TW-HsiaoChenNeural", "微软 · 台湾国语"),
+    ]
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn gec_is_v2_shape() {
+        let g = sec_ms_gec();
+        // v2 形如 "<16 hex>-<64 hex>"，全部大写
+        let parts: Vec<&str> = g.split('-').collect();
+        assert_eq!(parts.len(), 2, "格式不对：{g}");
+        assert_eq!(parts[0].len(), 16);
+        assert_eq!(parts[1].len(), 64);
+        assert!(g.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+        assert!(g.chars().all(|c| !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn gec_aligned_to_5min() {
+        // 同一 5 分钟窗口内必须稳定，否则微软会 403
+        assert_eq!(sec_ms_gec(), sec_ms_gec());
+    }
+
+    #[test]
+    fn rate_pitch_strings() {
+        assert_eq!(edge_pct(1.0), "+0%");
+        assert_eq!(edge_pct(1.2), "+20%");
+        assert_eq!(edge_pct(0.9), "-10%");
+        assert_eq!(edge_hz(1.0), "+0Hz");
+        assert_eq!(edge_hz(0.8), "-10Hz");
+    }
+
+    #[test]
+    fn id_is_32_hex_and_unique() {
+        let a = rand_hex();
+        let b = rand_hex();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn gec_matches_official_reference() {
+        // 期望值由官方 edge-tts 的 generate_sec_ms_gec_v2(1790000000.0) 生成
+        assert_eq!(
+            sec_ms_gec_at(1_790_000_000.0),
+            "D4216A7D3DE0C94F-91D741832FD084A110FDAD52BE2FFA569C6EA5F7D06A9429380A398738F4559A"
+        );
+    }
+
+    #[test]
+    fn catalog_has_edge_voices() {
+        let c = edge_voice_catalog();
+        assert!(c.len() >= 8);
+        assert!(c.iter().any(|v| v.code == "zh-CN-YunxiNeural"));
+    }
+}
+
+
 // ---------------------------------------------------------------- 配音员目录（与原版一致）
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

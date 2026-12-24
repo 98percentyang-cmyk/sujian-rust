@@ -37,6 +37,15 @@ pub struct TaskJob {
     /// 成片文件名（批量「批量处理文件名」用），空则用源文件名
     #[serde(default)]
     pub out_name: String,
+    /// 火山配音 appid（TaskSettings 里没有，来自 SettingsFile 顶层）
+    #[serde(default)]
+    pub volcano_tts_app_id: String,
+    /// 火山配音 token
+    #[serde(default)]
+    pub volcano_tts_token: String,
+    /// 火山配音 cluster
+    #[serde(default)]
+    pub volcano_cluster: String,
 }
 
 impl TaskJob {
@@ -52,6 +61,21 @@ impl TaskJob {
             dedup_only,
             tag: String::new(),
             out_name: String::new(),
+            volcano_tts_app_id: String::new(),
+            volcano_tts_token: String::new(),
+            volcano_cluster: String::new(),
+        }
+    }
+
+    /// 配音平台规范化为三个内部分支
+    pub fn voice_kind(&self) -> &'static str {
+        let p = self.task.voice_platform.as_str();
+        if p.contains("微软") || p.to_ascii_lowercase().contains("edge") {
+            "edge"
+        } else if p.contains("火山") {
+            "volcano"
+        } else {
+            "cosyvoice"
         }
     }
 
@@ -480,24 +504,93 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         let max_chars = job.jianying.max_chars();
         let lines = split_lines(&script, max_chars);
         let mut note4 = "跳过（无文案或未配置配音）".to_string();
-        let tts_ready = !lines.is_empty() && !ctx.cfg.voice_ref_wav.trim().is_empty()
-            && Path::new(&ctx.cfg.voice_ref_wav).is_file();
+        let kind = job.voice_kind();
+        let tts_ready = if lines.is_empty() {
+            false
+        } else {
+            match kind {
+                "edge" => true,
+                "volcano" => {
+                    !job.volcano_tts_app_id.trim().is_empty() && !job.volcano_tts_token.trim().is_empty()
+                }
+                _ => {
+                    !ctx.cfg.voice_ref_wav.trim().is_empty() && Path::new(&ctx.cfg.voice_ref_wav).is_file()
+                }
+            }
+        };
         if tts_ready {
+            ctx.log("INFO", &format!("配音方式：{}（{}）", task.voice_platform, task.voice_name));
             let mut parts: Vec<(PathBuf, f64)> = Vec::new();
+            let edge = sj_ai::EdgeTts {
+                voice: task.voice_code.clone(),
+                rate: task.speed.max(0.1),
+                pitch: task.pitch,
+                volume: task.volume,
+            };
             for (i, line) in lines.iter().enumerate() {
                 if ctx.cancelled() {
                     bail!("任务已取消");
                 }
-                match sj_ai::tts(&ctx.cfg.cosyvoice_url, line, &ctx.cfg.voice_ref_wav, &ctx.cfg.voice_prompt_text, task.speed).await {
-                    Ok(bytes) => {
-                        let p = work.join(format!("v{:04}.wav", i));
-                        if tokio::fs::write(&p, &bytes).await.is_ok() {
-                            // 真实时长：逐句探测，用于精确时间轴
-                            let d = sj_media::probe(&ctx.tools.ffprobe, &p).map(|m| m.duration).unwrap_or_else(|_| sj_core::estimate_seconds(line));
-                            parts.push((p, d));
+                let p = work.join(format!("v{:04}.wav", i));
+                let mut ok = false;
+                let mut err_msg = String::new();
+                match kind {
+                    "edge" => {
+                        match sj_ai::edge_tts(&edge, line).await {
+                            Ok(mp3) => {
+                                let mp3p = work.join(format!("v{:04}.mp3", i));
+                                if tokio::fs::write(&mp3p, &mp3).await.is_ok() {
+                                    match sj_media::transcode_audio(&ctx.tools.ffmpeg, &mp3p, &p, 24000).await {
+                                        Ok(()) => ok = true,
+                                        Err(e) => err_msg = format!("{e}"),
+                                    }
+                                }
+                                let _ = tokio::fs::remove_file(&mp3p).await;
+                            }
+                            Err(e) => err_msg = format!("{e}"),
                         }
                     }
-                    Err(e) => ctx.log("WARN", &format!("第 {} 句配音失败：{e}", i + 1)),
+                    "volcano" => {
+                        let vt = sj_ai::VolcanoTts {
+                            app_id: job.volcano_tts_app_id.clone(),
+                            token: job.volcano_tts_token.clone(),
+                            cluster: if job.volcano_cluster.trim().is_empty() {
+                                "volcano_tts".into()
+                            } else {
+                                job.volcano_cluster.clone()
+                            },
+                            voice_type: task.voice_code.clone(),
+                            speed: task.speed,
+                            pitch: task.pitch,
+                            volume: task.volume,
+                            encoding: "wav".into(),
+                        };
+                        match sj_ai::volcano_tts(&vt, line).await {
+                            Ok(bytes) => {
+                                if tokio::fs::write(&p, &bytes).await.is_ok() {
+                                    ok = true;
+                                }
+                            }
+                            Err(e) => err_msg = format!("{e}"),
+                        }
+                    }
+                    _ => {
+                        match sj_ai::tts(&ctx.cfg.cosyvoice_url, line, &ctx.cfg.voice_ref_wav, &ctx.cfg.voice_prompt_text, task.speed).await {
+                            Ok(bytes) => {
+                                if tokio::fs::write(&p, &bytes).await.is_ok() {
+                                    ok = true;
+                                }
+                            }
+                            Err(e) => err_msg = format!("{e}"),
+                        }
+                    }
+                }
+                if ok {
+                    // 真实时长：逐句探测，用于精确时间轴
+                    let d = sj_media::probe(&ctx.tools.ffprobe, &p).map(|m| m.duration).unwrap_or_else(|_| sj_core::estimate_seconds(line));
+                    parts.push((p, d));
+                } else if !err_msg.is_empty() {
+                    ctx.log("WARN", &format!("第 {} 句配音失败：{err_msg}", i + 1));
                 }
                 ctx.stage("P4 配音", (i as f32 + 1.0) / lines.len() as f32);
             }

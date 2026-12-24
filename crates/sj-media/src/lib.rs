@@ -489,6 +489,25 @@ pub async fn concat_videos(ffmpeg: &Path, list_file: &Path, out: &Path) -> Resul
     Ok(())
 }
 
+/// 单文件音频转码（微软配音返回 mp3，需转成 24k 单声道 wav 供后续拼接/探测）
+pub async fn transcode_audio(ffmpeg: &Path, input: &Path, out: &Path, sample_rate: u32) -> Result<()> {
+    let ar = sample_rate.to_string();
+    let o = tokio::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .args(["-vn", "-ar", &ar, "-ac", "1"])
+        .arg(out)
+        .output()
+        .await?;
+    if !o.status.success() {
+        bail!("音频转码失败: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    if !out.exists() || std::fs::metadata(out).map(|m| m.len()).unwrap_or(0) == 0 {
+        bail!("音频转码后文件为空: {}", out.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

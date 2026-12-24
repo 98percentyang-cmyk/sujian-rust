@@ -44,6 +44,7 @@ const PAGES = [
 const S = {
   settings: null,
   voices: [],
+  edgeVoices: [],
   jobs: [],
   files: [],
   current: 'home',
@@ -816,7 +817,8 @@ async function saveModels() {
 // ------------------------------------------------------------------ 配音管理
 function renderVoice() {
   const s = S.settings, t = s.task;
-  const list = S.voices.length ? S.voices : [];
+  const isEdge = isEdgePlatform(t.voice_platform);
+  const list = isEdge ? (S.edgeVoices || []) : (S.voices.length ? S.voices : []);
   $('#view').innerHTML = `
   <div class="setting-sub" style="margin:0 0 12px">选择配音方式与配音员，输入文案一键生成配音。</div>
   <div class="voice-wrap">
@@ -824,14 +826,16 @@ function renderVoice() {
       <div class="panel">
         <div class="row" style="margin:0">
           <span style="color:#b8b8b8;font-size:13px">配音方式</span>
-          <select class="input" style="flex:1" onchange="onTask('voice_platform', this.value)">
-            ${['火山配音', '本机 CosyVoice'].map(p => `<option ${t.voice_platform === p ? 'selected' : ''}>${p}</option>`).join('')}
+          <select class="input" style="flex:1" onchange="switchVoicePlatform(this.value)">
+            ${['微软在线配音', '火山配音', '本机 CosyVoice'].map(p => `<option ${t.voice_platform === p ? 'selected' : ''}>${p}</option>`).join('')}
           </select>
         </div>
         <div class="hint" style="margin:10px 0 0;line-height:1.7">
-          ${t.voice_platform === '火山配音'
-      ? '豆包语音合成，效果自然，仅需配置火山 APIKey。'
-      : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音。'}
+          ${isEdge
+      ? '微软 Edge「大声朗读」在线配音：免 Key、免登录，10 个中文音色（含方言），每句 2 秒内合成。'
+      : t.voice_platform === '火山配音'
+        ? '豆包语音合成，效果自然，仅需配置火山 APIKey。'
+        : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音。'}
         </div>
         <div style="margin-top:10px"><span class="link" onclick="voiceParams()">参数配置 ⌄</span></div>
       </div>
@@ -870,6 +874,26 @@ function renderVoice() {
   </div>`;
 }
 
+function isEdgePlatform(p) {
+  return !!p && (p.includes('微软') || p.toLowerCase().includes('edge'));
+}
+
+// 切换配音方式：除了存平台，还要把音色切到该平台的第一项，否则 code 会串平台
+async function switchVoicePlatform(p) {
+  const edge = isEdgePlatform(p);
+  const list = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const cur = (S.settings.task.voice_code || '').trim();
+  const stillValid = list.some(v => v.code === cur);
+  const patch = { voice_platform: p };
+  if (list.length && !stillValid) {
+    patch.voice_name = list[0].name;
+    patch.voice_code = list[0].code;
+  }
+  const r = await api('/api/settings', { task: patch });
+  if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
+  go('voice');
+}
+
 function voiceItem(v, sel) {
   return `<div class="voice-item ${v.name === sel ? 'sel' : ''}" onclick="chooseVoice('${esc(v.name)}')">
     <div style="flex:1;min-width:0">
@@ -884,11 +908,15 @@ function voiceItem(v, sel) {
 }
 
 function filterVoice(q) {
-  const list = S.voices.filter(v => !q || v.name.includes(q) || v.code.includes(q));
+  const edge = isEdgePlatform(S.settings.task.voice_platform);
+  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const list = src.filter(v => !q || v.name.includes(q) || v.code.includes(q));
   $('#voiceList').innerHTML = list.map(v => voiceItem(v, S.settings.task.voice_name)).join('');
 }
 function chooseVoice(name) {
-  const v = S.voices.find(x => x.name === name);
+  const edge = isEdgePlatform(S.settings.task.voice_platform);
+  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const v = src.find(x => x.name === name);
   onTask('voice_name', name);
   if (v) onTask('voice_code', v.code);
   $$('.voice-item').forEach(e => e.classList.toggle('sel', e.querySelector('.vn').textContent === name));
@@ -982,7 +1010,7 @@ function voiceParams() {
       <button class="btn ghost" onclick="testService('tts')">测试</button>
       <button class="btn blue" onclick="startSvc('cosyvoice','本机配音服务')">启动</button></div>
     <div class="row"><label class="k">参考音 wav</label><input class="input grow" id="vRef" value="${esc(s.voice_ref_wav || '')}" placeholder="3~10 秒干净人声"><button class="btn ghost" onclick="pickFileInto('vRef',false,[])">选择</button></div>
-    <div class="hint">参考音只在「本机 CosyVoice」配音方式下生效；火山配音只需 AppID/Token。</div>
+    <div class="hint">参考音只在「本机 CosyVoice」配音方式下生效；火山配音只需 AppID/Token；微软在线配音无需任何 Key。</div>
   `, [
     { t: '保存', cls: 'primary', fn: async () => {
         const patch = {
@@ -1628,6 +1656,7 @@ async function boot() {
   if (!r.ok) { toast('后端未就绪', 'err'); return; }
   S.settings = r.settings;
   S.voices = r.voices || [];
+  S.edgeVoices = r.edge_voices || [];
   S.jobs = r.jobs || [];
   S.machine = r.machine || '';
   S.baseData = r.base_data || '';
