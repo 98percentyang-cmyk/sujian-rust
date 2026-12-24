@@ -555,6 +555,9 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     }
                 };
                 if let Some(o) = got.take() {
+                    for d in &o.detail {
+                        ctx.log("INFO", d);
+                    }
                     segments = o.segments;
                     voice_wav = Some(o.voice_wav);
                     note4 = o.note;
@@ -732,6 +735,22 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         Some(d) if d > 0.5 && d < info.duration - 0.05 => Some(d),
         _ => None,
     };
+    match (cut_at, voice_dur) {
+        (Some(t), _) => ctx.log(
+            "INFO",
+            &format!(
+                "画面封口：原片 {:.2}s → 按配音 {:.2}s 裁剪（差 {:.2}s），末帧随配音结束，不留无人声画面",
+                info.duration,
+                t,
+                info.duration - t
+            ),
+        ),
+        (None, Some(d)) => ctx.log(
+            "INFO",
+            &format!("画面不裁剪：原片 {:.2}s，配音 {:.2}s（配音不短于画面）", info.duration, d),
+        ),
+        (None, None) => ctx.log("INFO", &format!("画面不裁剪：原片 {:.2}s，无配音轨", info.duration)),
+    }
     let plan = ComposePlan {
         input: input.to_path_buf(),
         voice: voice_wav.clone(),

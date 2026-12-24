@@ -1045,6 +1045,9 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
 
     let mut audio: Vec<u8> = Vec::new();
     let mut wbs: Vec<WordBoundary> = Vec::new();
+    // 服务端拒绝 SSML（如含 <break>）时会直接结束连接、不返回任何音频，
+    // 把那一帧原文留下来，报错时才看得出到底是 SSML 不合法还是音色名不对。
+    let mut srv_msg = String::new();
     let started = std::time::Instant::now();
     loop {
         // 整段合成时音频本身就是分钟级，超时必须远大于音频时长，
@@ -1080,6 +1083,9 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
             Message::Text(t) => {
                 let s = t.as_str();
                 if s.contains("Path:turn.end") {
+                    if audio.is_empty() {
+                        srv_msg = s.chars().take(400).collect();
+                    }
                     break;
                 }
                 if s.contains("Path:audio.metadata") {
@@ -1110,6 +1116,10 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
     let _ = ws.close(None).await;
 
     if audio.is_empty() {
+        if !srv_msg.trim().is_empty() {
+            let one = srv_msg.replace('\r', " ").replace('\n', " ");
+            bail!("微软配音没有返回音频。服务端返回：{}", one.trim());
+        }
         bail!("微软配音没有返回音频（音色名是否有效？试 zh-CN-YunxiNeural）");
     }
     if audio.len() < 1024 {

@@ -1,12 +1,23 @@
-//! P4 整段配音：按句分块 → 并行请求 → 词边界对齐 → 逐句切分 + 句间补静音 → 单文件 voice.wav
+//! P4 配音的三条实现，按优先级：
 //!
-//! 为什么这样做：
-//!   * 逐句请求的开销几乎全是固定成本（TLS + WS 握手 + speech.config + 服务端排队约 1.28s/句），
-//!     与文本长度基本无关；把 211 次请求压成 4 次，等于直接消掉 200 多次握手。
-//!   * 微软在 `wordBoundaryEnabled` 下会返回每个词的 offset/duration（100ns），
-//!     因此整段合成后仍能精确还原每句的时间轴，不需要靠字数猜。
-//!   * 逐句独立请求时每句自带约 0.15s 头静音 + 0.7s 尾静音，整段合成会把句间停顿压到 0.2s 左右；
-//!     为了让成片时长与原版逐句一致，句末按 `pad_ms` 补静音（默认 650，实测 211 句累计差 179s）。
+//! 1. `synth_segmented`（**当前首选**）：按句子边界把文案聚成约 300 字一段，
+//!    段内一句不少地连续合成，8 路并行请求，各段音频按段序直接拼 PCM。
+//!    接点数 = 段数 - 1（实测 7 个），远少于逐句合成的 200 多个。
+//!    句间停顿交给微软按标点自身的韵律断句，不额外塞 `<break>`：
+//!    readaloud 端点会直接拒绝含 `<break>` 的 SSML（返回空音频）。
+//!
+//! 2. `synth_parallel`（回退）：逐句并发 12 路。时长与原版最接近（每句自带约 0.7s 尾音），
+//!    但接点等于句数，且每句都要一次 TLS + WS 握手（固定成本约 1.28s/句）。
+//!
+//! 3. `synth_blocks` / `synth_oneshot`（**均已证伪，不要接线**）：
+//!    * `synth_blocks` 在句子内部按词边界硬切 PCM，切点落在波形非零点会咔哒，拖音被截断，
+//!      听感一卡一卡。
+//!    * `synth_oneshot` 整段一次请求，但微软单次合成有 10 分钟音频硬上限，
+//!      文案稍长就被截断在 600.000s，后半段根本没念。
+//!
+//! 关键坑：拼 `<break>` 进去之后**不能**再走 `edge_tts_meta`（它内部会 xml_escape，
+//! 会把标签转义成普通文字念出来，每处白烧约 0.75s，时长凭空膨胀 25%）。
+//! 要插原生 SSML 标签必须走 `edge_tts_meta_ssml`。
 
 use anyhow::{bail, Context, Result};
 use sj_ai::{edge_tts, edge_tts_meta, edge_tts_meta_ssml, EdgeTts, WordBoundary};
@@ -14,7 +25,7 @@ use sj_media::Segment;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// 单块的目标字数（实测 660 字约 115s 音频，合成约 30s；4 块并行服务端无明显限流）
+/// 单块的目标字数（仅 `synth_blocks` 在用；`synth_segmented` 的段长由调用方传入）
 const BLOCK_CHARS: usize = 660;
 /// 最后一块小于这个字数就并入前一块，避免出现很短的碎块
 const MIN_TAIL_CHARS: usize = 180;
@@ -25,6 +36,8 @@ pub struct BlockOutcome {
     pub voice_wav: PathBuf,
     pub segments: Vec<Segment>,
     pub note: String,
+    /// 逐段明细，供上层写进任务日志（段号、句数、字数、音频时长、合成耗时）
+    pub detail: Vec<String>,
 }
 
 fn is_punct(c: char) -> bool {
@@ -257,13 +270,17 @@ pub async fn synth_segmented(
         let sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore");
-            (bi, edge_tts_meta_ssml(&edge, &text).await)
+            let t0 = std::time::Instant::now();
+            let r = edge_tts_meta_ssml(&edge, &text).await;
+            (bi, r, t0.elapsed().as_secs_f64())
         }));
     }
     let mut raws: Vec<Option<(Vec<u8>, Vec<WordBoundary>)>> = (0..n).map(|_| None).collect();
+    let mut costs: Vec<f64> = vec![0.0; n];
     for h in handles {
-        let (bi, r) = h.await.context("配音任务异常退出")?;
+        let (bi, r, cost) = h.await.context("配音任务异常退出")?;
         raws[bi] = Some(r.with_context(|| format!("第 {} 段配音失败", bi + 1))?);
+        costs[bi] = cost;
     }
 
     let mut pcms: Vec<Vec<u8>> = Vec::with_capacity(n);
@@ -282,6 +299,7 @@ pub async fn synth_segmented(
     let mut out: Vec<u8> = Vec::new();
     let mut segments: Vec<Segment> = Vec::with_capacity(lines.len());
     let mut cur = 0.0f64;
+    let mut detail: Vec<String> = Vec::with_capacity(n);
     for bi in 0..n {
         let pcm = &pcms[bi];
         let total = pcm.len() as f64 / 2.0 / 24000.0;
@@ -295,6 +313,19 @@ pub async fn synth_segmented(
                 text: lines[i].clone(),
             });
         }
+        let chars: usize = blocks[bi].iter().map(|&i| lines[i].chars().count()).sum();
+        let spoken: usize = blocks[bi].iter().map(|&i| spoken_chars(&lines[i])).sum();
+        detail.push(format!(
+            "分段 {}/{} · {} 句 · {} 字 · 音频 {:.1}s · 合成 {:.1}s · 起音 {:.1}s · 语速 {:.2} 字/秒",
+            bi + 1,
+            n,
+            blocks[bi].len(),
+            chars,
+            total,
+            costs[bi],
+            cur,
+            if total > 0.1 { spoken as f64 / total } else { 0.0 }
+        ));
         out.extend_from_slice(pcm);
         cur += total;
     }
@@ -303,6 +334,15 @@ pub async fn synth_segmented(
     }
     let voice = work.join("voice.wav");
     write_wav_24k(&voice, &out)?;
+    detail.push(format!(
+        "配音汇总 · {} 句 · {} 段 · 接点 {} · 音频 {:.1}s · 合计合成 {:.1}s · 并发 {} 路",
+        lines.len(),
+        n,
+        n.saturating_sub(1),
+        cur,
+        costs.iter().sum::<f64>(),
+        CONCURRENCY
+    ));
     Ok(BlockOutcome {
         voice_wav: voice,
         segments,
@@ -313,6 +353,7 @@ pub async fn synth_segmented(
             cur,
             n.saturating_sub(1)
         ),
+        detail,
     })
 }
 
@@ -368,6 +409,12 @@ pub async fn synth_oneshot(
         voice_wav: voice,
         segments,
         note: format!("{} 句 · 一体合成 · 配音 {:.1}s · 词边界 {}", lines.len(), total_sec, wbs.len()),
+        detail: vec![format!(
+            "一体合成 · {} 句 · 音频 {:.1}s · 词边界 {} · 注意：微软单次合成上限 600s，超出会被截断",
+            lines.len(),
+            total_sec,
+            wbs.len()
+        )],
     })
 }
 
@@ -458,6 +505,13 @@ pub async fn synth_parallel(edge: &EdgeTts, lines: &[String], work: &Path, ffmpe
         voice_wav: voice,
         segments,
         note: format!("{} 句 · 并发 {} 路 · 逐句合成 · 配音 {:.1}s", lines.len(), CONCURRENCY, cur_sec),
+        detail: vec![format!(
+            "逐句并发 · {} 句 · 接点 {} · 音频 {:.1}s · 并发 {} 路 · 每句含约 0.7s 尾音",
+            lines.len(),
+            lines.len().saturating_sub(1),
+            cur_sec,
+            CONCURRENCY
+        )],
     })
 }
 
@@ -566,5 +620,6 @@ pub async fn synth_blocks(
         voice_wav: voice,
         segments,
         note,
+        detail: vec!["整段硬切 · 已停用（切点落在波形非零点会咔哒、拖音被截断，听感一卡一卡）".to_string()],
     })
 }
