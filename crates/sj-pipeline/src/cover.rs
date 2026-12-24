@@ -120,8 +120,9 @@ pub fn build_prompt(c: &CoverCopy, ratio: &str, with_ref: bool) -> String {
     } else {
         "按描述重建一个可信的真实场景，人物要具体（年龄、衣着、神态），不要塑料感的通脸"
     };
+    let orient = if vertical { "竖版" } else { "横版" };
     format!(
-        "短视频平台封面海报，{ratio}。\
+        "电影级海报质感的人像摄影封面，{ratio}（{orient}）。\
 内容类型：{genre}。\
 画面主体：{visual}。\
 色调氛围：{palette}。\
@@ -129,10 +130,12 @@ pub fn build_prompt(c: &CoverCopy, ratio: &str, with_ref: bool) -> String {
 {ref_line}。\
 {layout}。\
 文字内容：主标题「{title}」，副标题「{sub}」。\
-字体气质：{typo}。标题必须清晰、笔画完整、不糊字、不写错字、不出现其他任何文字。\
-画面要求：主体明确、有故事感与冲突感、第一眼能抓住人；整体像专业设计的封面，不像截图。\
-禁止：二维码、平台水印与 logo、真实品牌标识、血腥暴力、暴露、烟酒特写、密集花纹、文字压在人物脸上或贴边。",
+字体气质：{typo}。标题必须清晰、笔画完整、不糊字、不写错字、不出现其他任何文字；文字四周至少留出画面宽度 5% 的安全边距，不贴边。\
+画面要求：主体明确、有故事感与冲突感、第一眼能抓住人；整体像专业设计师排版的成品封面，不像截图。\
+禁止：二维码、平台水印与 logo、真实品牌标识、血腥暴力、暴露、烟酒特写、密集花纹、文字压在人物脸上；\
+画面必须完整连续铺满，不得出现拼接缝、竖条或横条的色带、模糊遮挡条、播放器控件、进度条、留白胶带等任何排版残留。",
         ratio = ratio,
+        orient = orient,
         genre = if c.genre.is_empty() { "影视" } else { &c.genre },
         visual = c.visual,
         palette = if c.palette.is_empty() { "冷色调为主，暖光点缀" } else { &c.palette },
@@ -192,10 +195,13 @@ mod tests {
         let c = sanitize(sample());
         let p = build_prompt(&c, "9:16", false);
         assert!(p.contains(&c.title));
-        assert!(p.contains("竖版 9:16"));
+        assert!(p.contains("9:16"));
+        assert!(p.contains("竖版"));
         assert!(p.contains("禁止"));
+        assert!(p.contains("不得出现拼接缝"));
         let h = build_prompt(&c, "16:9", true);
-        assert!(h.contains("横版 16:9"));
+        assert!(h.contains("16:9"));
+        assert!(h.contains("横版"));
         assert!(h.contains("参考图"));
     }
 
