@@ -1134,7 +1134,7 @@ function renderZimu() {
         <button class="btn ghost" onclick="testService('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}')">测试</button>
         <button class="btn blue" onclick="startSvc('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}','本机字幕识别')">启动</button>
       </div>
-      <div class="hint" style="margin-left:74px">两个引擎可同时装有、随时切换；同一时间只跑选中的那个，避免抢 CPU。</div>
+      <div class="hint" style="margin-left:74px">两个引擎可同时装有、随时切换；同一时间只跑选中的那个，避免抢 CPU。${s.subtitle_source === 'volcano' ? ' 注意：当前「提取方式」选的火山 ASR 还没接通，识别实际走上面的本机引擎。' : ''}</div>
       <div class="row"><label class="k">火山 AppID</label>
         <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTask('volcano_app_id', this.value)">
       </div>
