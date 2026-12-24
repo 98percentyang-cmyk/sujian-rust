@@ -790,8 +790,24 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// 合成一段文本，返回 mp3 字节
+/// 合成一段文本，返回 mp3 字节（幂等重试：微软侧偶发断连/签名窗口切换，失败自动重连，最多 3 次）
 pub async fn edge_tts(p: &EdgeTts, text: &str) -> Result<Vec<u8>> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match edge_tts_once(p, text).await {
+            Ok(b) => return Ok(b),
+            Err(e) => {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(400 + attempt as u64 * 700)).await;
+                }
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("微软配音失败"))).context("微软配音连续 3 次失败")
+}
+
+async fn edge_tts_once(p: &EdgeTts, text: &str) -> Result<Vec<u8>> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message;
