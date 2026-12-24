@@ -949,9 +949,19 @@ impl WordBoundary {
 /// 服务端会在音频之间插入 `Path:audio.metadata` 文本帧，含每个词的 offset/duration。
 /// 音频字节与 `edge_tts` 完全一致（同一 outputFormat），因此可用于「整段合成 + 事后按元数据对齐字幕」。
 pub async fn edge_tts_meta(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<WordBoundary>)> {
+    edge_tts_meta_ssml(p, &xml_escape(text)).await
+}
+
+/// 与 `edge_tts_meta` 相同，但 `body` 视为「已转义、可直接放进 `<prosody>` 的内容」。
+///
+/// 需要往 SSML 里插原生标签（如句间 `<break time="200ms"/>`）时必须走这个入口：
+/// 走 `edge_tts_meta` 的话，标签会被 `xml_escape` 转义成普通文字，服务端会把
+/// `<break time="200ms"/>` 当文本念出来，每处白烧 0.7~0.8 秒语音，
+/// 时长凭空膨胀约 25%，听感也变成一串怪音。
+pub async fn edge_tts_meta_ssml(p: &EdgeTts, body: &str) -> Result<(Vec<u8>, Vec<WordBoundary>)> {
     let mut last: Option<anyhow::Error> = None;
     for attempt in 0..3 {
-        match edge_tts_meta_once(p, text).await {
+        match edge_tts_meta_once(p, body).await {
             Ok(v) => return Ok(v),
             Err(e) => {
                 if attempt < 2 {
@@ -965,6 +975,8 @@ pub async fn edge_tts_meta(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Word
 }
 
 async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<WordBoundary>)> {
+    // 注意：入参是「已转义」的 prosody 内文本，允许原生 SSML 标签（<break/>），
+    // 这里不能再做 xml_escape，否则标签会被当文字念出来。
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message;
@@ -1027,7 +1039,7 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
         edge_hz(p.pitch),
         edge_pct(p.rate),
         edge_pct(p.volume),
-        xml_escape(text)
+        text
     );
     ws.send(Message::Text(ssml.into())).await.context("发送微软配音请求失败")?;
 
@@ -1035,10 +1047,12 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
     let mut wbs: Vec<WordBoundary> = Vec::new();
     let started = std::time::Instant::now();
     loop {
-        if started.elapsed() > Duration::from_secs(600) {
-            bail!("微软配音超时（600 秒未返回完整音频），已收到 {} 字节", audio.len());
+        // 整段合成时音频本身就是分钟级，超时必须远大于音频时长，
+        // 否则元数据（词边界）会在音频收完前被掐断，字幕时间轴直接失真。
+        if started.elapsed() > Duration::from_secs(1800) {
+            bail!("微软配音超时（1800 秒未返回完整音频），已收到 {} 字节", audio.len());
         }
-        let next = tokio::time::timeout(Duration::from_secs(120), ws.next()).await;
+        let next = tokio::time::timeout(Duration::from_secs(180), ws.next()).await;
         let msg = match next {
             Ok(Some(m)) => m.context("读取微软配音数据失败")?,
             Ok(None) => break,

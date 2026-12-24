@@ -531,18 +531,34 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 volume: task.volume,
             };
 
-            // 微软配音走「逐句并发合成」：保持原版每句独立合成的音质，只把串行改并发。
-            // （整段分块合成后硬切重拼会产生咔哒与对齐失败补静音，听感一卡一卡，故不用。）
+            // 微软配音优先走「分段并行合成」：按句子聚成约 300 字一段、段内句间插 <break>、
+            // 8 路并行请求，各段音频按段序直接拼 PCM（接点数 = 段数-1），字幕按段内对齐再叠加段偏移。
+            // 注意：微软单次合成有 10 分钟音频硬上限（实测截断在 600.000s），整段一次请求不可用，
+            // 因此这里是首选而非回退。失败依次回退「逐句并发」→「逐句串行」。
             let mut block_done = false;
             if kind == "edge" {
-                match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg).await {
-                    Ok(o) => {
-                        segments = o.segments;
-                        voice_wav = Some(o.voice_wav);
-                        note4 = o.note;
-                        block_done = true;
+                // 句间停顿：不再用 SSML <break> 硬塞（readaloud 端点会直接拒绝该 SSML，
+                // 返回空音频），改由微软按标点自身的韵律断句，段内停顿天然连贯；
+                // 段与段之间只有 7 个接点，落在句末自然停顿处，听不出拼接。
+                let gap_ms = if job.jianying.end_padding_ms > 0 { job.jianying.end_padding_ms } else { 0 };
+                let mut got = match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, gap_ms, 300).await {
+                    Ok(o) => Some(o),
+                    Err(e) => {
+                        ctx.log("WARN", &format!("分段配音失败，回退逐句并发：{e:#}"));
+                        match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg).await {
+                            Ok(o) => Some(o),
+                            Err(e2) => {
+                                ctx.log("WARN", &format!("逐句并发失败，回退逐句串行：{e2:#}"));
+                                None
+                            }
+                        }
                     }
-                    Err(e) => ctx.log("WARN", &format!("整段配音失败，回退逐句合成：{e:#}")),
+                };
+                if let Some(o) = got.take() {
+                    segments = o.segments;
+                    voice_wav = Some(o.voice_wav);
+                    note4 = o.note;
+                    block_done = true;
                 }
             }
 

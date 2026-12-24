@@ -9,7 +9,7 @@
 //!     为了让成片时长与原版逐句一致，句末按 `pad_ms` 补静音（默认 650，实测 211 句累计差 179s）。
 
 use anyhow::{bail, Context, Result};
-use sj_ai::{edge_tts, edge_tts_meta, EdgeTts, WordBoundary};
+use sj_ai::{edge_tts, edge_tts_meta, edge_tts_meta_ssml, EdgeTts, WordBoundary};
 use sj_media::Segment;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,242 @@ fn split_blocks(lines: &[String]) -> Vec<Vec<usize>> {
         blocks.push((0..lines.len()).collect());
     }
     blocks
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&apos;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// 重建每句时间轴：用词边界的「每句语音时长」累加，再整体校准到音频实际总长。
+///
+/// 不能用绝对 offset：SSML `<break>` 会拉长音频，而 offset 不一定包含停顿时长，
+/// 直接用会出现「后面的句子挤在一起、最后一句覆盖几分钟」。改成按语音时长排，
+/// 句间补 gap，最后按总长等比缩放，字幕与音频必然首尾对齐。
+fn align_times(lines: &[String], wbs: &[WordBoundary], total_sec: f64, gap_sec: f64) -> Vec<(f64, f64)> {
+    let mut durs: Vec<f64> = Vec::with_capacity(lines.len());
+    let mut wi = 0usize;
+    for line in lines {
+        let need = spoken_chars(line).max(1);
+        let mut acc = 0usize;
+        let mut sum = 0.0f64;
+        let mut got = false;
+        while wi < wbs.len() && acc < need {
+            let w = &wbs[wi];
+            sum += (w.end_sec() - w.start_sec()).max(0.0);
+            acc += spoken_chars(&w.text).max(1);
+            wi += 1;
+            got = true;
+        }
+        if !got || sum < 0.05 {
+            sum = sj_core::estimate_seconds(line);
+        }
+        durs.push(sum);
+    }
+
+    let mut rel: Vec<(f64, f64)> = Vec::with_capacity(lines.len());
+    let mut cur = 0.0f64;
+    for (k, d) in durs.iter().enumerate() {
+        rel.push((cur, cur + d));
+        cur += d;
+        if k + 1 < lines.len() {
+            cur += gap_sec;
+        }
+    }
+    let scale = if cur > 1.0 && total_sec > 1.0 { total_sec / cur } else { 1.0 };
+    rel.iter().map(|(a, b)| (a * scale, b * scale)).collect()
+}
+
+/// 按句聚块（不切断句子）
+fn split_blocks_with(lines: &[String], block_chars: usize) -> Vec<Vec<usize>> {
+    let limit = block_chars.max(60);
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut acc = 0usize;
+    for (i, l) in lines.iter().enumerate() {
+        let n = spoken_chars(l);
+        if !cur.is_empty() && acc + n > limit {
+            blocks.push(std::mem::take(&mut cur));
+            acc = 0;
+        }
+        cur.push(i);
+        acc += n;
+    }
+    if !cur.is_empty() {
+        let tail_small = acc < (limit / 3).max(40) && !blocks.is_empty();
+        if tail_small {
+            if let Some(last) = blocks.last_mut() {
+                last.extend(cur);
+            }
+        } else {
+            blocks.push(cur);
+        }
+    }
+    if blocks.is_empty() && !lines.is_empty() {
+        blocks.push((0..lines.len()).collect());
+    }
+    blocks
+}
+
+/// 分段并行整段合成：按句子边界把文案聚成若干段，每段一次请求、段内用 SSML `<break>`
+/// 控制句间停顿，段与段之间直接把 PCM 拼起来。
+///
+/// 与 `synth_blocks` 的本质区别：这里的切点在**句子之间**，每段都是一份完整音频，
+/// 段末是服务的自然收尾，拼接不会切断波形；而 `synth_blocks` 是在句子内部按词边界
+/// 硬切 PCM，切点落在波形上会咔哒。接点数量等于段数减一，远少于逐句合成的句数。
+pub async fn synth_segmented(
+    edge: &EdgeTts,
+    lines: &[String],
+    work: &Path,
+    ffmpeg: &Path,
+    gap_ms: u32,
+    block_chars: usize,
+) -> Result<BlockOutcome> {
+    /// 段级并发：段数本来就不多，8 路足够且不易触发服务端限流
+    const CONCURRENCY: usize = 8;
+
+    if lines.is_empty() {
+        bail!("没有可配音的句子");
+    }
+    let blocks = split_blocks_with(lines, block_chars);
+    let n = blocks.len();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+    let mut handles = Vec::with_capacity(n);
+    for (bi, idxs) in blocks.iter().enumerate() {
+        let mut text = String::new();
+        for (k, &i) in idxs.iter().enumerate() {
+            // 段内句间插 break；段末不插，否则接点处会多出一段静音
+            if k > 0 && gap_ms > 0 {
+                text.push_str(&format!("<break time=\"{}ms\"/>", gap_ms));
+            }
+            text.push_str(&xml_escape(&lines[i]));
+        }
+        let edge = edge.clone();
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore");
+            (bi, edge_tts_meta_ssml(&edge, &text).await)
+        }));
+    }
+    let mut raws: Vec<Option<(Vec<u8>, Vec<WordBoundary>)>> = (0..n).map(|_| None).collect();
+    for h in handles {
+        let (bi, r) = h.await.context("配音任务异常退出")?;
+        raws[bi] = Some(r.with_context(|| format!("第 {} 段配音失败", bi + 1))?);
+    }
+
+    let mut pcms: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for bi in 0..n {
+        let (mp3, _) = raws[bi].as_ref().expect("已检查");
+        let mp3p = work.join(format!("seg{:02}.mp3", bi));
+        tokio::fs::write(&mp3p, mp3).await.with_context(|| format!("写 {}", mp3p.display()))?;
+        let wavp = work.join(format!("seg{:02}.wav", bi));
+        let r = sj_media::transcode_audio(ffmpeg, &mp3p, &wavp, 24000).await;
+        let _ = tokio::fs::remove_file(&mp3p).await;
+        r?;
+        let buf = std::fs::read(&wavp).with_context(|| format!("读 {}", wavp.display()))?;
+        pcms.push(wav_pcm(&buf)?);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut segments: Vec<Segment> = Vec::with_capacity(lines.len());
+    let mut cur = 0.0f64;
+    for bi in 0..n {
+        let pcm = &pcms[bi];
+        let total = pcm.len() as f64 / 2.0 / 24000.0;
+        let sub: Vec<String> = blocks[bi].iter().map(|&i| lines[i].clone()).collect();
+        let wbs = &raws[bi].as_ref().expect("已检查").1;
+        let times = align_times(&sub, wbs, total, gap_ms as f64 / 1000.0);
+        for (k, &i) in blocks[bi].iter().enumerate() {
+            segments.push(Segment {
+                start: cur + times[k].0,
+                end: cur + times[k].1,
+                text: lines[i].clone(),
+            });
+        }
+        out.extend_from_slice(pcm);
+        cur += total;
+    }
+    if out.is_empty() {
+        bail!("分段配音没有产出任何音频");
+    }
+    let voice = work.join("voice.wav");
+    write_wav_24k(&voice, &out)?;
+    Ok(BlockOutcome {
+        voice_wav: voice,
+        segments,
+        note: format!(
+            "{} 句 · {} 段 · 分段并行合成 · 配音 {:.1}s · 接点 {}",
+            lines.len(),
+            n,
+            cur,
+            n.saturating_sub(1)
+        ),
+    })
+}
+
+/// 一体配音：整段文本一次合成，音频**不切开**，字幕靠词边界定位。
+///
+/// 与 `synth_blocks` 的区别：那条路要把整段音频按词边界切成一句一段再拼回去，
+/// 切点落在波形非零点会咔哒、拖音被截断，听起来一卡一卡。这条路音频从头到尾
+/// 就是服务端一次合成的连续波形，一个接点都没有，只从元数据里读时间戳做字幕。
+/// 句间停顿用 SSML `<break>` 显式指定，因此节奏和时长与原版逐句拼接一致。
+pub async fn synth_oneshot(
+    edge: &EdgeTts,
+    lines: &[String],
+    work: &Path,
+    ffmpeg: &Path,
+    gap_ms: u32,
+) -> Result<BlockOutcome> {
+    if lines.is_empty() {
+        bail!("没有可配音的句子");
+    }
+    let mut text = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 && gap_ms > 0 {
+            text.push_str(&format!("<break time=\"{}ms\"/>", gap_ms));
+        }
+        text.push_str(&xml_escape(l));
+    }
+    let (mp3, wbs) = edge_tts_meta_ssml(edge, &text).await.context("整段配音失败")?;
+    let mp3p = work.join("oneshot.mp3");
+    tokio::fs::write(&mp3p, &mp3).await.with_context(|| format!("写 {}", mp3p.display()))?;
+    let wavp = work.join("oneshot.wav");
+    let r = sj_media::transcode_audio(ffmpeg, &mp3p, &wavp, 24000).await;
+    let _ = tokio::fs::remove_file(&mp3p).await;
+    r?;
+    let buf = std::fs::read(&wavp).with_context(|| format!("读 {}", wavp.display()))?;
+    let pcm = wav_pcm(&buf)?;
+    if pcm.is_empty() {
+        bail!("整段配音音频为空");
+    }
+    let total_sec = pcm.len() as f64 / 2.0 / 24000.0;
+
+    let segments: Vec<Segment> = {
+        let times = align_times(lines, &wbs, total_sec, gap_ms as f64 / 1000.0);
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Segment { start: times[i].0, end: times[i].1, text: t.clone() })
+            .collect()
+    };
+
+    let voice = work.join("voice.wav");
+    write_wav_24k(&voice, &pcm)?;
+    Ok(BlockOutcome {
+        voice_wav: voice,
+        segments,
+        note: format!("{} 句 · 一体合成 · 配音 {:.1}s · 词边界 {}", lines.len(), total_sec, wbs.len()),
+    })
 }
 
 /// 逐句并发配音：保持原版「每句独立合成」的音质，只把串行请求改成并发。
