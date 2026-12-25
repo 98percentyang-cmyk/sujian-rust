@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 原版 `DuanjuSceneGroupResult`：AI 返回的场景分组。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1291,4 +1291,115 @@ pub async fn analyze_video(
     };
     let juqing = analyze_juqing_llm(cfg, video_model, &scenes).await?;
     Ok((groups, scenes, juqing))
+}
+
+// ──────────────────────────── 导出：PipeiItem → 逐段裁切归一 → 拼接基础画面（无音轨，供配音/字幕叠加）────────────────────────────
+
+/// 单个时间段裁切的 ffmpeg 参数（对应源视频任意路径；统一 分辨/帧率/像素格式/无音轨）。
+pub fn build_segment_args(
+    ffmpeg_input: &str,
+    sta: f64,
+    end: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    out: &str,
+) -> Vec<String> {
+    let w = width.max(2) / 2 * 2;
+    let h = height.max(2) / 2 * 2;
+    let dur = (end - sta).max(0.01);
+    vec![
+        "-y".into(),
+        "-ss".into(),
+        format!("{:.3}", sta.max(0.0)),
+        "-t".into(),
+        format!("{:.3}", dur),
+        "-i".into(),
+        ffmpeg_input.to_string(),
+        "-vf".into(),
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
+        ),
+        "-an".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "veryfast".into(),
+        "-crf".into(),
+        "20".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        out.to_string(),
+    ]
+}
+
+/// 把 PipeiItem 列表渲染成"无声基础成片"：逐段裁切（每段可来自不同 video_path：正片/狗血开头素材/结尾成片）→ concat。
+/// 返回 (基础成片路径, 各段计划时长列表)。空列表或全部时长为 0 时报错。
+pub async fn render_base_video(
+    ffmpeg: &Path,
+    items: &[PipeiItem],
+    default_video: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    work: &Path,
+) -> Result<PathBuf, String> {
+    if items.is_empty() {
+        return Err("没有可导出的片段。".into());
+    }
+    tokio::fs::create_dir_all(work).await.map_err(|e| format!("创建工作目录失败: {e}"))?;
+    let mut list_txt = String::new();
+    let mut n = 0;
+    for it in items {
+        let dur = it.end - it.sta;
+        if dur <= 0.01 {
+            continue;
+        }
+        let src = if it.video_path.trim().is_empty() { default_video } else { it.video_path.as_str() };
+        if !Path::new(src).is_file() {
+            return Err(format!("片段源视频不存在: {src}"));
+        }
+        n += 1;
+        let seg = work.join(format!("seg_{:04}.mp4", n));
+        let args = build_segment_args(src, it.sta, it.end, width, height, fps, &seg.to_string_lossy());
+        let out = tokio::process::Command::new(ffmpeg)
+            .args(&args)
+            .output()
+            .await
+            .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let tail: Vec<&str> = err.lines().rev().take(5).collect();
+            return Err(format!("裁切片段 #{} 失败: {}", it.id, tail.join(" | ")));
+        }
+        list_txt.push_str(&format!("file '{}'\n", seg.to_string_lossy().replace('\'', "'\\''")));
+    }
+    if n == 0 {
+        return Err("没有有效时长的片段。".into());
+    }
+    let list_file = work.join("concat.txt");
+    tokio::fs::write(&list_file, list_txt).await.map_err(|e| format!("写 concat 列表失败: {e}"))?;
+    let out_mp4 = work.join("base_video.mp4");
+    let args = vec![
+        "-y".to_string(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        list_file.to_string_lossy().to_string(),
+        "-c".into(),
+        "copy".into(),
+        out_mp4.to_string_lossy().to_string(),
+    ];
+    let out = tokio::process::Command::new(ffmpeg)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| format!("启动 ffmpeg 拼接失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("拼接基础画面失败: {}", err.lines().rev().take(5).collect::<Vec<_>>().join(" | ")));
+    }
+    Ok(out_mp4)
 }
