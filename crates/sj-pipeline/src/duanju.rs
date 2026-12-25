@@ -538,3 +538,597 @@ pub async fn analyze_juqing_llm(cfg: &sj_core::Config, model: &str, scenes: &[Du
     let raw = llm_text(cfg, model, "你是一名资深短剧内容分析师，只输出 JSON。", user, 0.3).await?;
     parse_juqing(&raw)
 }
+
+// ──────────────────────────── 选镜头 / 解说文案 / 开头生成（对照 DuanJuJieshuo.cs L1877-2355）────────────────────────────
+
+/// 原版 `Config.PipeiListModel`（短剧合成脚本条目）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PipeiItem {
+    pub id: i32,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub video_path: String,
+    #[serde(default)]
+    pub cover_path: String,
+    pub sta: f64,
+    pub end: f64,
+    pub duration: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeptScenesResult {
+    pub kept_scenes: Vec<DuanjuScene>,
+    pub jiewei_id: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct XuanzeResult {
+    #[serde(default)]
+    keep_ids: Vec<i32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    jieshuo_ids: Vec<i32>,
+    #[serde(default)]
+    jiewei_id: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SendWenResult {
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// 原版 `SelectNarrationIds`：剔除结尾定格段后按比例从首尾均匀挑解说段。
+pub fn select_narration_ids(kept: &[DuanjuScene], ratio_value: f64, jiewei_id: i32) -> Vec<i32> {
+    let list: Vec<&DuanjuScene> = kept.iter().filter(|s| s.id != jiewei_id).collect();
+    let count = list.len() as i32;
+    if count <= 0 {
+        return vec![];
+    }
+    let num = (count as f64 * ratio_value).round() as i32;
+    if num <= 0 {
+        return vec![];
+    }
+    if num >= count {
+        return list.iter().map(|s| s.id).collect();
+    }
+    let num2 = (num + 1) / 2;
+    let num3 = num - num2;
+    let num4 = count - num;
+    let num5 = num4 / 3;
+    let num6 = num4 / 3;
+    let mut out = Vec::new();
+    let mut idx = num5;
+    for _ in 0..num2 {
+        if (idx as usize) < list.len() {
+            out.push(list[idx as usize].id);
+        }
+        idx += 1;
+    }
+    idx += num6;
+    for _ in 0..num3 {
+        if (idx as usize) < list.len() {
+            out.push(list[idx as usize].id);
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn scenes_prompt_json(scenes: &[DuanjuScene]) -> String {
+    let arr: Vec<serde_json::Value> = scenes
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "title": s.title,
+                "type": s.kind,
+                "sta": s.sta,
+                "end": s.end,
+                "text": s.text,
+                "hua": s.hua,
+            })
+        })
+        .collect();
+    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
+}
+
+/// "不精简" / "none" 归为 None 档
+fn yasuo_is_none(mode: &str) -> bool {
+    matches!(mode.trim(), "" | "none" | "不精简")
+}
+
+/// 原版 `SelectKeptScenesAsync`：`DuanjuXuanzeJingtou` → (保留片段列表, 结尾定格 id)。
+pub async fn select_kept_scenes_llm(
+    cfg: &sj_core::Config,
+    model: &str,
+    scenes: &[DuanjuScene],
+    juqing: &JuqingData,
+    kaitou_wenan: &str,
+    yasuo_mode: &str,
+) -> Result<KeptScenesResult, String> {
+    let full = format!(
+        "{}\n\n【子片段列表（JSON）】\n{}\n\n【开头文案】\n{}\n\n【衔接方式】\n跟着开头片段往后继续走\n\n【压缩程度】\n{}\n\n【挑片约束】\n挑选原则（压缩剧情，不是压缩画面）：\n1. 以完整台词为单位挑选：子片段里 type 为 srt 的是台词片段，其 text 就是说话/台词内容，绝不能从一句话中间切断；半句台词要么整体保留、要么整体删除。\n2. 剧情连贯：相邻保留片段之间要保持时间顺序或因果衔接，避免东跳西跳、让观众看不懂。\n\n【高光时刻】\n{}\n\n【剪辑大纲】\n{}",
+        crate::prompts::DUANJU_XUANZE_JINGTOU,
+        scenes_prompt_json(scenes),
+        kaitou_wenan,
+        build_compress_desc(yasuo_mode),
+        juqing.kandian_data,
+        juqing.jianjia_json
+    );
+    let raw = llm_text(cfg, model, "你是一名短剧剪辑策划，只输出 JSON。", full, 0.3).await?;
+    let parsed: Option<XuanzeResult> = serde_json::from_str(&clean_json_object(&raw)).ok();
+    if yasuo_is_none(yasuo_mode) {
+        return Ok(KeptScenesResult {
+            kept_scenes: scenes.to_vec(),
+            jiewei_id: parsed.map(|x| x.jiewei_id).unwrap_or(0),
+        });
+    }
+    let xz = match parsed {
+        Some(x) if !x.keep_ids.is_empty() => x,
+        _ => return Err("选镜头结果解析失败。".into()),
+    };
+    let mut kept = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in &xz.keep_ids {
+        if seen.insert(*id) {
+            if let Some(s) = scenes.iter().find(|s| s.id == *id) {
+                kept.push(s.clone());
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err("正片保留片段为空，请检查子片段列表。".into());
+    }
+    Ok(KeptScenesResult { kept_scenes: kept, jiewei_id: xz.jiewei_id })
+}
+
+fn default_jieshuo_requirement() -> &'static str {
+    "用大白话讲，别端着。根据当前画面正在发生的事，快速把剧情往下拉片介绍：谁在干什么、接下来要出什么事、有什么看点。不要一句句复述画面里观众自己能看懂的内容；重点是补信息、带情绪、勾着观众往下看。语气像给朋友讲短剧，短平快，有钩子。"
+}
+
+/// 原版 `GenerateZhengpianAsync`：选镜头 → 挑解说 → 写解说 → 字数审稿重写 → 组装 `PipeiItem`（结尾定格段替换为结束语解说）。
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_zhengpian_llm(
+    cfg: &sj_core::Config,
+    model: &str,
+    video_path: &str,
+    scenes: &[DuanjuScene],
+    juqing: &JuqingData,
+    kaitou_wenan: &str,
+    ratio_percent: i32,
+    yasuo_mode: &str,
+    lang_name: &str,
+    jieshuo_req: Option<&str>,
+) -> Result<Vec<PipeiItem>, String> {
+    if scenes.is_empty() {
+        return Err("当前没有可用的子片段。".into());
+    }
+    let ratio_value = ratio_percent as f64 / 100.0;
+    let sel = select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode).await?;
+    let kept = sel.kept_scenes;
+    let jiewei_text = juqing.jiewei_text.trim().to_string();
+    let jiewei_id = if jiewei_text.is_empty() { 0 } else { sel.jiewei_id };
+    let jieshuo_ids = select_narration_ids(&kept, ratio_value, jiewei_id);
+    let mut ai_dict: std::collections::HashMap<i32, String> = std::collections::HashMap::new();
+    if !jieshuo_ids.is_empty() {
+        let selected: Vec<&DuanjuScene> = kept.iter().filter(|s| jieshuo_ids.contains(&s.id)).collect();
+        if selected.is_empty() {
+            return Err("挑选的解说子片段不存在于正片保留片段数据。".into());
+        }
+        let arr: Vec<serde_json::Value> = selected
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "type": s.kind,
+                    "text_quantity": ((s.end - s.sta) * 4.0).round().max(10.0) as i64,
+                    "duration": round2(s.end - s.sta),
+                    "text": s.text,
+                    "hua": s.hua,
+                })
+            })
+            .collect();
+        let selected_json = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
+        let req = jieshuo_req.map(|x| x.trim()).filter(|x| !x.is_empty()).unwrap_or_else(|| default_jieshuo_requirement());
+        let send_wen_full = format!(
+            "{}\n\n【待处理子片段列表（JSON）】\n{}\n\n【完整剧情】\n{}\n\n【高光时刻】\n{}\n\n【剪辑大纲】\n{}\n\n【开头文案】\n{}\n\n【衔接方式】\n跟着开头片段往后继续走\n\n【解说比例】\n{}%\n\n【解说要求】\n{}\n\n【输出语言】\n{}",
+            crate::prompts::DUANJU_SEND_WEN,
+            selected_json,
+            juqing.fenxi_juqing,
+            juqing.kandian_data,
+            juqing.jianjia_json,
+            kaitou_wenan,
+            ratio_percent,
+            req,
+            lang_name
+        );
+        let raw = llm_text(cfg, model, "你是一名短剧解说脚本编剧，只输出 JSON 数组。", send_wen_full, 0.3).await?;
+        let results: Vec<SendWenResult> = serde_json::from_str(&clean_json(&raw)).map_err(|e| format!("解说文案生成结果解析失败: {e}"))?;
+        if results.is_empty() {
+            return Err("解说文案生成结果解析失败。".into());
+        }
+        for r in results {
+            let t = r.text.trim();
+            if !t.is_empty() {
+                ai_dict.entry(r.id).or_insert_with(|| t.to_string());
+            }
+        }
+    }
+    if !ai_dict.is_empty() {
+        let mut problematic: Vec<serde_json::Value> = Vec::new();
+        for (id, text) in &ai_dict {
+            let scene = match kept.iter().find(|s| s.id == *id) {
+                Some(s) => s,
+                None => continue,
+            };
+            let duration = scene.end - scene.sta;
+            if duration <= 0.0 {
+                continue;
+            }
+            let dub_duration = text.chars().count() as f64 / 4.0;
+            let speed_ratio = dub_duration / duration;
+            if !(0.8..=1.2).contains(&speed_ratio) {
+                let min_q = (duration * 4.0 * 0.8).round() as i64;
+                let mut max_q = (duration * 4.0 * 1.2).round() as i64;
+                if max_q < min_q {
+                    max_q = min_q;
+                }
+                problematic.push(serde_json::json!({
+                    "id": scene.id,
+                    "title": scene.title,
+                    "type": scene.kind,
+                    "text": scene.text,
+                    "hua": scene.hua,
+                    "current_text": text,
+                    "current_quantity": text.chars().count() as i64,
+                    "min_quantity": min_q,
+                    "max_quantity": max_q,
+                    "duration": round2(duration),
+                }));
+            }
+        }
+        if !problematic.is_empty() {
+            let pjson = serde_json::to_string(&problematic).unwrap_or_else(|_| "[]".into());
+            let shenhe_full = format!(
+                "{}\n\n【待重写解说片段列表（JSON）】\n{}\n\n【完整剧情】\n{}\n\n【高光时刻】\n{}\n\n【剪辑大纲】\n{}\n\n【开头文案】\n{}\n\n【输出语言】\n{}",
+                crate::prompts::DUANJU_SHENHE_WENAN,
+                pjson,
+                juqing.fenxi_juqing,
+                juqing.kandian_data,
+                juqing.jianjia_json,
+                kaitou_wenan,
+                lang_name
+            );
+            let raw = llm_text(cfg, model, "你是一名短剧解说文案审核员，只输出 JSON 数组。", shenhe_full, 0.3).await?;
+            if let Ok(results) = serde_json::from_str::<Vec<SendWenResult>>(&clean_json(&raw)) {
+                for r in results {
+                    let t = r.text.trim();
+                    if !t.is_empty() && ai_dict.contains_key(&r.id) {
+                        ai_dict.insert(r.id, t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut result: Vec<PipeiItem> = Vec::new();
+    let mut sort = 1;
+    for s in &kept {
+        if jiewei_id <= 0 || s.id != jiewei_id || jiewei_text.is_empty() {
+            let (kind, text) = if let Some(ai_text) = ai_dict.get(&s.id) {
+                ("narration".to_string(), ai_text.clone())
+            } else if s.kind == "srt" {
+                ("srt".to_string(), s.text.trim().to_string())
+            } else {
+                ("hua".to_string(), String::new())
+            };
+            if kind != "hua" || !text.trim().is_empty() {
+                result.push(PipeiItem {
+                    id: sort,
+                    kind,
+                    text,
+                    org: String::new(),
+                    video_path: video_path.to_string(),
+                    cover_path: String::new(),
+                    sta: round2(s.sta),
+                    end: round2(s.end),
+                    duration: round2(s.end - s.sta),
+                });
+                sort += 1;
+            }
+        }
+    }
+    if !jiewei_text.is_empty() && jiewei_id > 0 {
+        if let Some(jw) = kept.iter().find(|s| s.id == jiewei_id).or_else(|| kept.last()) {
+            result.push(PipeiItem {
+                id: sort,
+                kind: "narration".into(),
+                text: jiewei_text,
+                org: String::new(),
+                video_path: video_path.to_string(),
+                cover_path: String::new(),
+                sta: round2(jw.sta),
+                end: round2(jw.end),
+                duration: round2(jw.end - jw.sta),
+            });
+        }
+    }
+    if result.is_empty() {
+        return Err("AI生成失败：所有文案内容均为空，请重试。".into());
+    }
+    Ok(result)
+}
+
+/// 原版 `BuildPlainZhengpianAsync`：不做解说（只选片或全保留），原片对话/画面直接组装。
+pub async fn build_plain_zhengpian_llm(
+    cfg: &sj_core::Config,
+    model: &str,
+    video_path: &str,
+    scenes: &[DuanjuScene],
+    juqing: &JuqingData,
+    kaitou_wenan: &str,
+    yasuo_mode: &str,
+) -> Result<Vec<PipeiItem>, String> {
+    if scenes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kept = if yasuo_is_none(yasuo_mode) {
+        scenes.to_vec()
+    } else {
+        select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode).await?.kept_scenes
+    };
+    let mut out = Vec::new();
+    let mut sort = 1;
+    for s in &kept {
+        let (kind, text) = if s.kind == "srt" { ("srt".to_string(), s.text.trim().to_string()) } else { ("hua".to_string(), String::new()) };
+        if kind == "srt" && text.is_empty() {
+            continue;
+        }
+        out.push(PipeiItem {
+            id: sort,
+            kind,
+            text,
+            org: String::new(),
+            video_path: video_path.to_string(),
+            cover_path: String::new(),
+            sta: round2(s.sta),
+            end: round2(s.end),
+            duration: round2(s.end - s.sta),
+        });
+        sort += 1;
+    }
+    Ok(out)
+}
+
+/// 原版 `DogbloodMaterial`（本地狗血开头素材：目录名=category，文件名 `时长_画面描述.mp4`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DogbloodMaterial {
+    pub video_id: i32,
+    pub video_path: String,
+    pub duration: f64,
+    pub content: String,
+    pub category: String,
+}
+
+/// 原版 `LoadDogbloodMaterials`：`<data>/DuanjuGouxue/<category>/<dur>_<content>.mp4`。
+pub fn load_dogblood_materials(dir: &Path) -> Vec<DogbloodMaterial> {
+    let mut list = Vec::new();
+    if !dir.is_dir() {
+        return list;
+    }
+    let mut dirs: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    let mut num = 1;
+    for d in dirs {
+        let category = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let mut files: Vec<_> = std::fs::read_dir(&d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("mp4")).unwrap_or(false))
+            .collect();
+        files.sort();
+        for f in files {
+            let stem = f.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let (dur, content) = match stem.find('_') {
+                Some(pos) if pos > 0 => (stem[..pos].parse::<f64>().unwrap_or(0.0), stem[pos + 1..].to_string()),
+                _ => (stem.parse::<f64>().unwrap_or(0.0), stem.clone()),
+            };
+            list.push(DogbloodMaterial {
+                video_id: num,
+                video_path: f.to_string_lossy().to_string(),
+                duration: dur,
+                content,
+                category: category.clone(),
+            });
+            num += 1;
+        }
+    }
+    list
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GouxueAiItem {
+    #[serde(default)]
+    video_id: i32,
+    #[serde(default)]
+    text: String,
+}
+
+/// 原版 `GenerateGouxueKaitouAsync`：从本地狗血素材库随机挑 4~8 条画面 → `DuanjuGouXueKaitou` → 组装开头段。
+/// `pick_index` 替代原版 `new Random().Next(4, 9)`（0..5 映射到 4..=8），`gaoguang_idx` 替代原版随机选前 3 条高光之一。
+pub async fn generate_gouxue_kaitou_llm(
+    cfg: &sj_core::Config,
+    model: &str,
+    juqing: &JuqingData,
+    materials: &[DogbloodMaterial],
+    pick_index: usize,
+    gaoguang_idx: usize,
+) -> Result<Vec<PipeiItem>, String> {
+    if materials.is_empty() {
+        return Err("未找到本地狗血开头素材库，请先根据教程下载素材到本地。".into());
+    }
+    let top = juqing.kandian_list.len().min(3);
+    let target = if top == 0 { String::new() } else { juqing.kandian_list[gaoguang_idx % top].clone() };
+    if target.trim().is_empty() {
+        return Err("当前片段没有高光时刻，无法生成狗血开头。".into());
+    }
+    let segment_count = 4 + (pick_index % 5);
+    let arr: Vec<serde_json::Value> = materials
+        .iter()
+        .map(|m| serde_json::json!({"video_id": m.video_id, "category": m.category, "content": m.content}))
+        .collect();
+    let materials_json = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
+    let full = format!(
+        "{}\n<输入数据1>目标高光时刻：\n{}\n\n<输入数据2>画面素材库：\n{}\n\n<输入数据3>画面数量：\n{}",
+        crate::prompts::DUANJU_GOUXUE_KAITOU,
+        target,
+        materials_json,
+        segment_count
+    );
+    let raw = llm_text(cfg, model, "你是一名爆款短剧开头编剧，只输出 JSON 数组。", full, 0.9).await?;
+    let items: Vec<GouxueAiItem> = serde_json::from_str(&clean_json(&raw)).map_err(|e| format!("狗血开头生成结果解析失败: {e}"))?;
+    if items.is_empty() {
+        return Err("狗血开头生成结果解析失败。".into());
+    }
+    let mut result = Vec::new();
+    for (i, ai) in items.iter().enumerate() {
+        let mat = materials.iter().find(|m| m.video_id == ai.video_id);
+        let mat_path = mat.map(|m| m.video_path.clone()).unwrap_or_default();
+        let video_dur = mat.map(|m| m.duration).unwrap_or(0.0);
+        let text = ai.text.clone();
+        let mut text_dur = text.chars().count() as f64 / 4.0;
+        if text_dur < 1.0 {
+            text_dur = 1.0;
+        }
+        let mut sta = if video_dur > text_dur { (video_dur - text_dur) / 2.0 } else { 0.0 };
+        if sta < 0.0 {
+            sta = 0.0;
+        }
+        let mut end = sta + text_dur;
+        if video_dur > 0.0 && end > video_dur {
+            end = video_dur;
+        }
+        result.push(PipeiItem {
+            id: i as i32 + 1,
+            kind: "narration".into(),
+            text,
+            org: mat.map(|m| m.content.clone()).unwrap_or_default(),
+            video_path: mat_path,
+            cover_path: String::new(),
+            sta: round2(sta),
+            end: round2(end),
+            duration: round2(text_dur),
+        });
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct KaitouGaoguangAi {
+    #[serde(default)]
+    sort: i32,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    sta: f64,
+    #[serde(default)]
+    end: f64,
+    #[serde(default)]
+    text: String,
+}
+
+/// 原版 `GenerateYuanpianKaitouAsync`：镜头信息 + 高光信息 → `DuanjuKaitouGaoguang`（默认「高光纯播放 / 15s」）。
+pub async fn generate_yuanpian_kaitou_llm(
+    cfg: &sj_core::Config,
+    model: &str,
+    video_path: &str,
+    scenes: &[DuanjuScene],
+    juqing: &JuqingData,
+    lang_name: &str,
+) -> Result<Vec<PipeiItem>, String> {
+    let jingtou: Vec<serde_json::Value> = scenes
+        .iter()
+        .map(|s| serde_json::json!({"id": s.id, "sta": s.sta, "end": s.end, "text": s.text}))
+        .collect();
+    let jingtou_json = serde_json::to_string(&jingtou).unwrap_or_else(|_| "[]".into());
+    let gaoguang_json = serde_json::json!({
+        "fenxi_juqing": juqing.fenxi_juqing,
+        "kandian_data": juqing.kandian_data,
+        "jianjia_json": juqing.jianjia_json,
+    })
+    .to_string();
+    let full = format!(
+        "{}\n\n【镜头信息（JSON）】\n{}\n\n【高光信息（JSON）】\n{}\n\n【开头方式】\n高光纯播放\n\n【开头时长】\n15\n\n【用户要求】\n（空）\n\n【解说语言】\n{}",
+        crate::prompts::DUANJU_KAITOU_GAOGUANG,
+        jingtou_json,
+        gaoguang_json,
+        lang_name
+    );
+    let raw = llm_text(cfg, model, "你是一名短剧原片高光开头剪辑策划，只输出 JSON 数组。", full, 0.3).await?;
+    let mut items: Vec<KaitouGaoguangAi> = serde_json::from_str(&clean_json(&raw)).map_err(|e| format!("原片高光开头生成结果解析失败: {e}"))?;
+    if items.is_empty() {
+        return Err("原片高光开头生成结果解析失败。".into());
+    }
+    items.sort_by_key(|x| x.sort);
+    let mut result = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        let kind = match it.kind.as_str() {
+            "narration" | "srt" | "hua" => it.kind.clone(),
+            _ => "hua".to_string(),
+        };
+        result.push(PipeiItem {
+            id: i as i32 + 1,
+            kind,
+            text: it.text.clone(),
+            org: String::new(),
+            video_path: video_path.to_string(),
+            cover_path: String::new(),
+            sta: round2(it.sta),
+            end: round2(it.end),
+            duration: round2(it.end - it.sta),
+        });
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    fn sc(id: i32) -> DuanjuScene {
+        DuanjuScene { id, kind: "srt".into(), sta: id as f64, end: id as f64 + 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn narration_ids_match_original_spread() {
+        let kept: Vec<DuanjuScene> = (1..=5).map(sc).collect();
+        // count=5, ratio=0.4 -> num=2, num2=1, num3=1, num4=3, num5=1 -> 取 list[1], list[3]
+        assert_eq!(select_narration_ids(&kept, 0.4, 0), vec![2, 4]);
+        // 结束定格段不参与：剔除 id=5 后 count=4, ratio=0.5 -> num=2, num4=2, num5=0, num6=0 -> list[0], list[1]
+        assert_eq!(select_narration_ids(&kept, 0.5, 5), vec![1, 2]);
+        assert!(select_narration_ids(&kept, 0.0, 0).is_empty());
+        assert_eq!(select_narration_ids(&kept, 1.0, 0), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn compress_desc_modes() {
+        assert!(build_compress_desc("none").contains("不精简"));
+        assert!(build_compress_desc("30").contains("约30%"));
+        assert!(build_compress_desc("retell").contains("重述剧情"));
+    }
+}
