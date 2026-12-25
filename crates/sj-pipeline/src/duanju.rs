@@ -1268,3 +1268,27 @@ pub async fn run_generate_all(
     }
     Ok(combined)
 }
+
+/// 解析视频（供 /api/duanju/analyze）：识别字幕缓存 → 多模态识别场景 → 构建子片段 → 剧情分析。
+/// 返回 `(场景分组, 子片段, 剧情数据)`。
+pub async fn analyze_video(
+    cfg: &sj_core::Config,
+    api_key: &str,
+    video_path: &str,
+    video_model: &str,
+) -> Result<(Vec<SceneGroup>, Vec<DuanjuScene>, JuqingData), String> {
+    let srt_items: Vec<(f64, f64, String)> = crate::asr_rec::read_cache(Path::new(video_path))
+        .map(|v| v.into_iter().map(|s| (s.start, s.end, s.text)).collect())
+        .unwrap_or_default();
+    let srt_text = if srt_items.is_empty() { None } else { Some(srt_text_of(&srt_items)) };
+    let groups = recognize_scene_groups(video_model, api_key, Path::new(video_path), srt_text.as_deref())
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let scenes = if srt_items.is_empty() {
+        build_scenes_from_groups(&groups)
+    } else {
+        build_scenes_from_srt(&srt_items, &groups)
+    };
+    let juqing = analyze_juqing_llm(cfg, video_model, &scenes).await?;
+    Ok((groups, scenes, juqing))
+}

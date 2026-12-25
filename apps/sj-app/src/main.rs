@@ -1424,6 +1424,68 @@ fn urlenc(s: &str) -> String {
     o
 }
 
+/// POST /api/duanju/analyze {path, video_model?} —— 原版短剧「解析视频」：多模态识别场景 + 剧情分析
+async fn api_duanju_analyze(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match sj_pipeline::duanju::analyze_video(&cfg, &s.api_key, &path, &model).await {
+        Ok((groups, scenes, juqing)) => Json(json!({
+            "ok": true, "groups": groups, "scenes": scenes, "juqing": juqing,
+            "group_count": groups.len(), "scene_count": scenes.len(),
+        })),
+        Err(e) => Json(json!({"ok": false, "error": e})),
+    }
+}
+
+/// POST /api/duanju/generate {path, kaitou_mode?, need_jieshuo?, ratio_percent?, yasuo_mode?, lang_name?, llm_model?, video_model?, jiewei?}
+/// 原版短剧「开始生成」：解析 → 开头 → 正片（解说/纯片）→ 结尾成片 → 输出 PipeiItem 列表（落盘 pipei.json）
+async fn api_duanju_generate(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
+    opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
+    opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
+    opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+    opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
+    opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
+    opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
+    let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    opt.rand_pick = (used as usize) % 5;
+    opt.rand_gaoguang = (used as usize / 5) % 3;
+    if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
+        let d = match ensure_tools(&app).await {
+            Ok(t) => sj_media::probe(&t.ffmpeg, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0),
+            Err(_) => 0.0,
+        };
+        opt.jiewei_video = Some((jw.to_string(), d));
+    }
+    match sj_pipeline::duanju::run_generate_all(&cfg, &path, &s.api_key, &opt).await {
+        Ok(items) => {
+            let work = sj_core::work_dir();
+            let _ = std::fs::create_dir_all(&work);
+            let p = work.join(format!("duanju_pipei_{}.json", sj_core::timestamp()));
+            let _ = std::fs::write(&p, serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()));
+            Json(json!({
+                "ok": true, "count": items.len(), "items": items,
+                "pipei_path": p.to_string_lossy(),
+                "pipei_url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
+            }))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e})),
+    }
+}
+
 async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
     let cfg = app.cfg();
     let s = app.settings();
@@ -1836,6 +1898,8 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/jobs/clear", post(api_jobs_clear))
         .route("/api/tts", post(api_tts))
         .route("/api/asr", post(api_asr))
+        .route("/api/duanju/analyze", post(api_duanju_analyze))
+        .route("/api/duanju/generate", post(api_duanju_generate))
         .route("/api/recognize", post(api_recognize))
         .route("/api/test_fx", post(api_test_fx))
         .route("/api/ai/test", post(api_ai_test))
