@@ -1425,6 +1425,72 @@ fn urlenc(s: &str) -> String {
 }
 
 /// POST /api/duanju/analyze {path, video_model?} —— 原版短剧「解析视频」：多模态识别场景 + 剧情分析
+/// POST /api/duanju/export {path, ...同 generate, width?, height?, fps?, out_name?}
+/// 原版短剧一步出片：生成 PipeiItem → 基础画面（多源裁切拼接）→ 微软 TTS 配音 + 原声抽取 → 合流成片
+async fn api_duanju_export(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let info = match sj_media::probe(&tools.ffmpeg, Path::new(&path)) {
+        Ok(i) => i,
+        Err(e) => return Json(json!({"ok": false, "error": format!("探测视频失败: {e:#}")})),
+    };
+    let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
+    opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
+    opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
+    opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+    opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
+    opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
+    opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
+    let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    opt.rand_pick = (used as usize) % 5;
+    opt.rand_gaoguang = (used as usize / 5) % 3;
+    if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
+        let d = sj_media::probe(&tools.ffmpeg, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0);
+        opt.jiewei_video = Some((jw.to_string(), d));
+    }
+    let items = match sj_pipeline::duanju::run_generate_all(&cfg, &path, &s.api_key, &opt).await {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let width = body.get("width").and_then(|v| v.as_u64()).unwrap_or(info.width as u64) as u32;
+    let height = body.get("height").and_then(|v| v.as_u64()).unwrap_or(info.height as u64) as u32;
+    let fps = body.get("fps").and_then(|v| v.as_f64()).unwrap_or(if info.fps > 1.0 { info.fps } else { 30.0 });
+    let stem = sj_core::safe_name(&Path::new(&path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "duanju".into()));
+    let work = sj_core::work_dir().join(format!("duanju-{}-{}", sj_core::timestamp(), stem));
+    let base = match sj_pipeline::duanju::render_base_video(&tools.ffmpeg, &items, &path, width, height, fps, &work).await {
+        Ok(p) => p,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let out_name = body.get("out_name").and_then(|v| v.as_str()).map(|x| sj_core::safe_name(x.trim())).filter(|x| !x.is_empty()).unwrap_or_else(|| format!("{}_短剧解说", stem));
+    let out_dir = PathBuf::from(&cfg.out_dir).join("处理成功");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let out_mp4 = out_dir.join(format!("{}.mp4", out_name));
+    let edge = sj_ai::EdgeTts {
+        voice: if s.task.voice_code.trim().is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { s.task.voice_code.clone() },
+        rate: s.task.speed.max(0.1),
+        pitch: s.task.pitch,
+        volume: s.task.volume,
+    };
+    match sj_pipeline::duanju::dub_and_mux(&tools.ffmpeg, &items, &path, &edge, &base, &work, &out_mp4).await {
+        Ok(p) => Json(json!({
+            "ok": true, "out": p.to_string_lossy(), "count": items.len(), "items": items,
+            "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
+            "work": work.to_string_lossy(),
+        })),
+        Err(e) => Json(json!({"ok": false, "error": e})),
+    }
+}
+
 async fn api_duanju_analyze(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
     let cfg = app.cfg();
     let s = app.settings();
@@ -1900,6 +1966,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/asr", post(api_asr))
         .route("/api/duanju/analyze", post(api_duanju_analyze))
         .route("/api/duanju/generate", post(api_duanju_generate))
+        .route("/api/duanju/export", post(api_duanju_export))
         .route("/api/recognize", post(api_recognize))
         .route("/api/test_fx", post(api_test_fx))
         .route("/api/ai/test", post(api_ai_test))
