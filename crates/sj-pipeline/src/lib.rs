@@ -19,6 +19,7 @@ pub mod asr_rec;
 pub mod clips;
 pub mod cover;
 pub mod direct;
+pub mod duanju;
 pub mod huazi;
 pub mod jianying_draft;
 pub mod prompts;
