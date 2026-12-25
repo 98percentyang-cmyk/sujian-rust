@@ -2163,6 +2163,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 cfg: &jy_cfg,
                 items: &draft_items,
                 video: &dv,
+                item_videos: None,
                 bgm: bgm_arg,
                 bgm_dur,
                 cover_jpg: None,
@@ -2326,7 +2327,7 @@ async fn extract_keywords_llm(cfg: &sj_core::Config, model: &str, items: &[crate
     extract_keywords_llm_lines(cfg, model, &lines).await
 }
 
-async fn extract_keywords_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)]) -> Result<Vec<String>> {
+pub(crate) async fn extract_keywords_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)]) -> Result<Vec<String>> {
     let narr: Vec<&(usize, String, f64)> = lines.iter().filter(|(_, t, _)| !t.trim().is_empty()).take(30).collect();
     if narr.is_empty() {
         return Ok(Vec::new());
@@ -2357,7 +2358,7 @@ pub struct BgmEntry {
 }
 
 /// 枚举 BGM 曲库（目录名当类型/名称，与 pick_bgm_dir 同源）
-fn list_bgm_dir(dir: &str) -> Vec<BgmEntry> {
+pub(crate) fn list_bgm_dir(dir: &str) -> Vec<BgmEntry> {
     let d = if dir.trim().is_empty() {
         sj_core::data_dir().join("bgm")
     } else {
@@ -2387,7 +2388,7 @@ async fn match_bgm_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direc
     match_bgm_llm_lines(cfg, model, &lines, bgms).await
 }
 
-async fn match_bgm_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)], bgms: &[BgmEntry]) -> Result<Option<PathBuf>> {
+pub(crate) async fn match_bgm_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)], bgms: &[BgmEntry]) -> Result<Option<PathBuf>> {
     let mut accumulated = 0.0f64;
     let mut selected: Vec<serde_json::Value> = Vec::new();
     for (i, text, dur) in lines {

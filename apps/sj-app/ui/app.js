@@ -111,6 +111,8 @@ function go(id) {
   v.scrollTop = 0;
   if (id === 'home') renderHome();
   else if (id === 'queue') renderQueue();
+  else if (id === 'duanju') renderDuanju();
+  else if (id === 'yingshi') renderYingshi();
   else if (p.profile) renderCreate(p);
   else if (id === 'tools') renderTools();
   else if (id === 'aimodel') renderAiModel();
@@ -1807,6 +1809,7 @@ function fmtSize(n) {
   return v.toFixed(i ? 1 : 0) + u[i];
 }
 function choosePath(p, multi) {
+  if (pickerMode.cb) { const fn = pickerMode.cb; pickerMode.cb = null; closePicker(); fn(p); return; }
   if (folderMode && !pickerMode.target) {
     folderMode = false;
     addFolderFiles(p);
@@ -2198,6 +2201,443 @@ function showApiHelp() {
     只要兼容 <code>/chat/completions</code> 即可，本地 Ollama / vLLM 也支持（base 填 http://127.0.0.1:11434/v1 之类）。<br><br>
     配音与字幕识别是独立通道：火山（云端）或本机服务，见「系统设置」。
   </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+}
+
+// ------------------------------------------------------------------ 短剧解说（原版 DuanJuJieshuo）
+const DJ = {
+  file: '', brief: '', ana: null, items: [], busy: '', msg: '', res: null,
+  kaitou: '', need_jieshuo: true, ratio: 80, yasuo: 'auto', lang: '中文',
+  jieshuo_req: '', jiewei: '', burn: true, draft: true, out_name: '', draft_name: ''
+};
+const DJ_KAITOU = [['', '不加开头'], ['gouxue', '狗血开头（素材库）'], ['yuanpian', '原片素材开头']];
+const DJ_YASUO = [['auto', '自动精简（约 50%~60%）'], ['to30', '精简到约 30%'], ['to50', '精简到约 50%'],
+  ['to80', '精简到约 80%'], ['retell', '重述剧情（可重排画面）'], ['none', '不精简']];
+const DJ_LANGS = ['中文', '英语', '日语', '韩语', '西班牙语', '葡萄牙语'];
+const DJ_TYPE = { narration: '解说', hua: '画面', srt: '字幕' };
+
+function djSet(k, v) { DJ[k] = v; }
+function djSec(x) { return (x || 0).toFixed(2) + 's'; }
+
+function djPick() {
+  pickerMode = { multi: false, kind: 'video', cb: (p) => djSetFile(p) };
+  showBrowser(prevDir || '', false);
+}
+
+async function djSetFile(p) {
+  DJ.file = p; DJ.brief = ''; DJ.ana = null; DJ.items = []; DJ.res = null;
+  DJ.msg = ''; DJ.out_name = ''; DJ.draft_name = '';
+  renderDuanju();
+  const r = await api('/api/probe', { path: p });
+  if (r.ok) { DJ.brief = r.brief || ''; }
+  else toast(r.error, 'err');
+  renderDuanju();
+}
+
+async function djParse() {
+  if (!DJ.file) return toast('请先导入视频', 'err');
+  DJ.busy = '解析中…'; DJ.msg = '正在识别字幕 + 多模态识别场景 + 剧情分析，请稍候'; renderDuanju();
+  const r = await api('/api/duanju/analyze', { path: DJ.file });
+  DJ.busy = '';
+  if (!r.ok) { DJ.msg = ''; renderDuanju(); return toast(r.error, 'err'); }
+  DJ.ana = r;
+  DJ.msg = `解析完成：${r.group_count} 个场景 / ${r.scene_count} 个子片段`;
+  renderDuanju();
+}
+
+async function djGenerate() {
+  if (!DJ.file) return toast('请先导入视频', 'err');
+  DJ.busy = '生成中…'; DJ.msg = '正在生成开头 + 正片解说文案（较慢，请耐心等待）'; renderDuanju();
+  const r = await api('/api/duanju/generate', { path: DJ.file, kaitou_mode: DJ.kaitou, need_jieshuo: DJ.need_jieshuo,
+    ratio_percent: DJ.ratio, yasuo_mode: DJ.yasuo, lang_name: DJ.lang, jieshuo_req: DJ.jieshuo_req,
+    jiewei_path: DJ.jiewei });
+  DJ.busy = '';
+  if (!r.ok) { DJ.msg = '生成失败'; renderDuanju(); return toast(r.error, 'err'); }
+  DJ.items = r.items || [];
+  DJ.msg = `生成完成：${r.count} 段（可修改文案后导出）`;
+  if (!DJ.draft_name) DJ.draft_name = '短剧_' + (DJ.file.split('\\').pop() || '').replace(/\.[^.]+$/, '');
+  renderDuanju();
+}
+
+function djEditText(i, v) { if (DJ.items[i]) DJ.items[i].text = v; }
+
+function djPayload() {
+  return DJ.items.map(it => ({
+    id: it.id, type: it.type || it.kind || 'hua', text: it.text || '', org: it.org || '',
+    video_path: it.video_path || '', cover_path: it.cover_path || '',
+    sta: +it.sta || 0, end: +it.end || 0, duration: +it.duration || 0
+  }));
+}
+
+async function djExport(draftOnly) {
+  if (!DJ.file) return toast('请先导入视频', 'err');
+  if (!DJ.items.length) return toast('请先「开始生成」得到文案（或解析后重试）', 'err');
+  DJ.busy = draftOnly ? '导出剪映草稿…' : '导出成片中…';
+  DJ.msg = draftOnly ? '正在配音 + 生成剪映草稿' : '正在配音 → 基础画面 → 合流 → 烧字幕 → 草稿';
+  renderDuanju();
+  const r = await api('/api/duanju/export', {
+    path: DJ.file, pipei: djPayload(), burn_sub: DJ.burn, draft: true,
+    draft_name: DJ.draft_name, out_name: DJ.out_name
+  });
+  DJ.busy = '';
+  if (!r.ok) { DJ.msg = '导出失败'; renderDuanju(); return toast(r.error, 'err'); }
+  DJ.res = r;
+  DJ.msg = draftOnly ? '剪映草稿已导出' : '成片已导出';
+  renderDuanju();
+  if (draftOnly) toast('草稿：' + (r.draft || r.draft_error || '未生成'), r.draft ? 'ok' : 'err');
+  else toast('成片：' + r.out, 'ok');
+}
+
+function djAnaHtml() {
+  const a = DJ.ana;
+  if (!a) return '<div class="hint">未解析。点「解析视频」可先看场景与剧情分析（可选，直接生成也会自动解析）。</div>';
+  const jq = a.juqing || {};
+  const kd = (jq.kandian_list || []).map(x => `<span class="tag">${esc(x)}</span>`).join(' ');
+  return `<div class="hint">场景 ${a.group_count} 个 / 子片段 ${a.scene_count} 个</div>
+    ${jq.fenxi_juqing ? `<div class="row"><label class="k">剧情分析</label><div class="grow" style="line-height:1.8">${esc(jq.fenxi_juqing)}</div></div>` : ''}
+    ${kd ? `<div class="row"><label class="k">看点</label><div class="grow">${kd}</div></div>` : ''}`;
+}
+
+function djItemsHtml() {
+  if (!DJ.items.length) return '<div class="hint">还没有文案。点「3 · 开始生成」。</div>';
+  const rows = DJ.items.map((it, i) => {
+    const t = it.type || it.kind || 'hua';
+    return `<tr>
+      <td>${i + 1}</td>
+      <td>${esc(DJ_TYPE[t] || t)}</td>
+      <td>${t === 'narration'
+        ? `<textarea class="input" style="height:52px" onchange="djEditText(${i}, this.value)">${esc(it.text || '')}</textarea>`
+        : `<span class="hint">${esc((it.text || '').slice(0, 60))}</span>`}</td>
+      <td>${djSec(it.sta)} - ${djSec(it.end)}</td>
+      <td>${djSec(it.duration)}</td>
+    </tr>`;
+  }).join('');
+  return `<table class="tbl"><thead><tr><th style="width:44px">#</th><th style="width:70px">类型</th>
+    <th>文案（解说段可改）</th><th style="width:130px">原片区间</th><th style="width:80px">原片时长</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function renderDuanju() {
+  $('#view').innerHTML = `
+  <!-- 1 导入视频 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 导入视频</h3>
+      <span class="hint" style="margin-left:auto">多模态识别场景 → 生成狗血开头 + 正片解说 → 匹配画面</span></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="djPick()">导入视频</button>
+        <button class="btn ghost" onclick="djParse()" ${DJ.busy ? 'disabled' : ''}>解析视频</button>
+        <span class="hint" style="margin-left:8px">${DJ.file ? esc(DJ.file.split('\\').pop()) : '未选择'}</span>
+      </div>
+      ${DJ.brief ? `<div class="hint">${esc(DJ.brief)}</div>` : ''}
+      ${DJ.msg ? `<div class="hint" style="color:#9fd0ff">${esc(DJ.busy || DJ.msg)}</div>` : ''}
+      ${djAnaHtml()}
+    </div>
+  </section>
+
+  <!-- 2 生成设置 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 生成设置</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <label class="k">开头方式：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${DJ_KAITOU.map(([v, n]) => rad('djk', v, n, DJ.kaitou, `onDjKaitou('${v}')`)).join('')}
+        </div>
+      </div>
+      <div class="row" style="margin-left:88px">
+        ${chk('djJieshuo', '生成解说（不勾选＝只按剧情精简/重排画面，纯片）', DJ.need_jieshuo, "djSet('need_jieshuo', this.checked); renderDuanju()")}
+      </div>
+      <div class="row">
+        <label class="k">解说比例：</label>
+        <div class="grow">${slider('djRatio', 20, 150, 5, DJ.ratio, "djSet('ratio', this.valueAsNumber)", 'v => Math.round(v) + "%"')}</div>
+        <span class="hint">越低解说越少、越依赖原片对话</span>
+      </div>
+      <div class="row">
+        <label class="k">压缩程度：</label>
+        <select class="input" style="width:240px" onchange="djSet('yasuo', this.value)">
+          ${DJ_YASUO.map(([v, n]) => `<option value="${v}" ${DJ.yasuo === v ? 'selected' : ''}>${n}</option>`).join('')}
+        </select>
+      </div>
+      <div class="row">
+        <label class="k">输出语言：</label>
+        <select class="input" style="width:150px" onchange="djSet('lang', this.value)">
+          ${DJ_LANGS.map(n => `<option ${DJ.lang === n ? 'selected' : ''}>${n}</option>`).join('')}
+        </select>
+      </div>
+      <div class="row">
+        <label class="k">解说要求：</label>
+        <textarea class="input grow" style="height:64px" placeholder="可留空。例如：多讲人物心理，少念台词" onchange="djSet('jieshuo_req', this.value)">${esc(DJ.jieshuo_req)}</textarea>
+      </div>
+      <div class="row">
+        <label class="k">结尾成片：</label>
+        <input class="input grow" id="djJiewei" value="${esc(DJ.jiewei)}" placeholder="可选：片尾成片视频（会自动接在最后一段）" onchange="djSet('jiewei', this.value)">
+        <button class="btn ghost sm" onclick="djPickJiewei()">选择</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 生成与导出 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 生成与导出</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="djGenerate()" ${DJ.busy ? 'disabled' : ''}>开始生成</button>
+        <button class="btn primary" onclick="djExport(false)" ${DJ.busy || !DJ.items.length ? 'disabled' : ''}>导出成片</button>
+        <button class="btn ghost" onclick="djExport(true)" ${DJ.busy || !DJ.items.length ? 'disabled' : ''}>只导剪映草稿</button>
+        ${DJ.msg ? `<span class="hint" style="margin-left:10px;color:#9fd0ff">${esc(DJ.busy || DJ.msg)}</span>` : ''}
+      </div>
+      ${djItemsHtml()}
+      <div class="hr"></div>
+      <div class="row">
+        ${chk('djBurn', '成片烧入解说字幕（预览用；草稿里字幕是文本轨，可在剪映改）', DJ.burn, "djSet('burn', this.checked)")}
+      </div>
+      <div class="row">
+        <label class="k">成片名：</label>
+        <input class="input" style="width:260px" value="${esc(DJ.out_name)}" placeholder="留空＝片名_短剧解说" onchange="djSet('out_name', this.value)">
+        <label class="k" style="margin-left:18px">草稿名：</label>
+        <input class="input" style="width:260px" value="${esc(DJ.draft_name)}" onchange="djSet('draft_name', this.value)">
+      </div>
+      ${DJ.res ? djResHtml() : ''}
+    </div>
+  </section>`;
+}
+
+function djResHtml() {
+  const r = DJ.res;
+  const dr = r.draft
+    ? `<div class="row"><label class="k">剪映草稿</label><div class="grow">${esc(r.draft)}</div>
+        <button class="btn ghost sm" onclick="openPath('${esc(r.draft).replace(/\\/g, '\\\\')}')">打开</button></div>`
+    : (r.draft_error ? `<div class="row"><label class="k">剪映草稿</label><div class="grow" style="color:#ff9b9b">${esc(r.draft_error)}</div></div>` : '');
+  return `<div class="hr"></div>
+    <div class="row"><label class="k">成片</label><div class="grow">${esc(r.out)}</div>
+      <button class="btn ghost sm" onclick="playFile('${esc(r.out).replace(/\\/g, '\\\\')}')">播放</button>
+      <button class="btn ghost sm" onclick="openPath('${esc(r.out).replace(/\\/g, '\\\\')}')">打开目录</button></div>
+    ${dr}
+    <div class="hint">共 ${r.count} 段 · ${r.burned ? `已烧字幕 ${r.sub_lines} 行` : '未烧字幕'} · 工作目录 ${esc(r.work || '')}</div>`;
+}
+
+function onDjKaitou(v) { DJ.kaitou = v; renderDuanju(); }
+function djPickJiewei() {
+  pickerMode = { multi: false, kind: 'video', cb: (p) => { DJ.jiewei = p; renderDuanju(); } };
+  showBrowser(prevDir || '', false);
+}
+
+// ------------------------------------------------------------------ 影视解说（原版 YingShiJieShuo）
+const YS = {
+  file: '', brief: '', ana: null, busy: '', msg: '', msgs: [], script: null,
+  mode: 'ai', yuanpian: '自动穿插', shijiao: '第三人称', shichang: 0,
+  mytext: '', burn: true, draft: true, res: null
+};
+const YS_MODE = [['ai', 'AI生成'], ['myscript', '我来指定']];
+
+function ysSec(x) { return (x || 0).toFixed(1) + 's'; }
+function ysRatio() { return YS.yuanpian === '不穿插' ? 1.0 : 0.7; }
+function ysChars() { return Math.round((YS.shichang || 0) * ysRatio() * 4.0); }
+
+function ysPick() {
+  pickerMode = { multi: false, kind: 'video', cb: (p) => ysSetFile(p) };
+  showBrowser(prevDir || '', false);
+}
+
+async function ysSetFile(p) {
+  YS.file = p; YS.brief = ''; YS.ana = null; YS.msgs = []; YS.script = null; YS.res = null;
+  YS.msg = ''; YS.shichang = 0; YS.mytext = '';
+  renderYingshi();
+  const r = await api('/api/probe', { path: p });
+  if (r.ok) { YS.brief = r.brief || ''; }
+  else toast(r.error, 'err');
+  renderYingshi();
+}
+
+async function ysParse() {
+  if (!YS.file) return toast('请先导入视频', 'err');
+  YS.busy = '解析中…'; YS.msg = '识别字幕 → 抽帧识别镜头 → 剧情摘要（长片较慢）'; renderYingshi();
+  const r = await api('/api/yingshi/parse', { path: YS.file });
+  YS.busy = '';
+  if (!r.ok) { YS.msg = ''; renderYingshi(); return toast(r.error, 'err'); }
+  YS.ana = r;
+  YS.shichang = Math.round(r.shichang_sec || 0);
+  YS.msg = `解析完成：字幕 ${r.srt_count} 行 / 镜头 ${r.scene_count} 个`;
+  renderYingshi();
+}
+
+async function ysSend() {
+  const el = $('#ysInput');
+  const text = (el && el.value || '').trim();
+  if (!text) return toast('请输入要发送的内容', 'err');
+  if (!YS.ana) return toast('请先「解析视频」', 'err');
+  YS.busy = '写稿中…';
+  YS.msgs.push({ role: 'user', content: text });
+  renderYingshi();
+  const r = await api('/api/yingshi/chat', { analysis: YS.ana.analysis_path, mode: YS.mode,
+    messages: YS.msgs.slice(0, -1), user: text, yuanpian_mode: YS.yuanpian, shijiao: YS.shijiao,
+    shichang_sec: YS.shichang, film: YS.ana.film, juqing: YS.ana.juqing, duration: YS.ana.duration });
+  YS.busy = '';
+  if (!r.ok) { YS.msgs.pop(); renderYingshi(); return toast(r.error, 'err'); }
+  YS.msgs.push({ role: 'assistant', content: r.reply });
+  if (r.has_script) { YS.script = r.script; YS.msg = '已取到解说文案：' + (r.script_count || ''); }
+  renderYingshi();
+}
+
+function ysSet(k, v) { YS[k] = v; }
+function ysChatClear() { YS.msgs = []; YS.msg = ''; renderYingshi(); }
+function ysEditScript(i, v) { if (YS.script && YS.script[i]) YS.script[i].text = v; }
+
+async function ysExport(draftOnly) {
+  if (!YS.ana) return toast('请先「解析视频」', 'err');
+  const hasItems = YS.script && YS.script.length;
+  const hasText = (YS.mytext || '').trim().length > 0 || YS.msgs.some(m => m.role === 'assistant');
+  if (!hasItems && !hasText) return toast('还没有解说文案：先对话写稿，或切到「我来指定」粘贴文案', 'err');
+  const script = hasItems ? { items: YS.script } : { text: (YS.mytext || '').trim() || YS.msgs.filter(m => m.role === 'assistant').pop().content };
+  YS.busy = draftOnly ? '导出剪映草稿…' : '匹配画面并导出…';
+  YS.msg = '逐句匹配画面 → 配音 → 成片/草稿';
+  renderYingshi();
+  const r = await api('/api/yingshi/export', { analysis: YS.ana.analysis_path, script: script,
+    mode: YS.mode, yuanpian_mode: YS.yuanpian, shijiao: YS.shijiao, shichang_sec: YS.shichang,
+    film: YS.ana.film, juqing: YS.ana.juqing, burn_sub: YS.burn, draft: true });
+  YS.busy = '';
+  if (!r.ok) { YS.msg = '导出失败'; renderYingshi(); return toast(r.error, 'err'); }
+  YS.res = r;
+  YS.msg = draftOnly ? '剪映草稿已导出' : '成片已导出';
+  if (r.script) YS.script = r.script;
+  renderYingshi();
+  toast(draftOnly ? ('草稿：' + (r.draft || r.draft_error || '未生成')) : ('成片：' + r.out), draftOnly && !r.draft ? 'err' : 'ok');
+}
+
+function ysScriptHtml() {
+  const s = YS.script;
+  if (!s || !s.length) {
+    return `<div class="hint">暂无文案。${YS.mode === 'ai'
+      ? '用下方对话框写稿，AI 给出【解说文案】后会自动带到这里，可逐句修改。'
+      : '切到「我来指定」后粘贴自己的文案，或直接在对话框里发给我改。'}</div>`;
+  }
+  const T = { narration: '解说', srt: '原声', hua: '画面' };
+  const rows = s.map((it, i) => `<tr><td>${i + 1}</td>
+    <td>${esc(T[it.type] || it.type || '')}</td>
+    <td><textarea class="input" style="height:44px" onchange="ysEditScript(${i}, this.value)">${esc(it.text || '')}</textarea></td>
+    <td>${it.duration ? (+it.duration).toFixed(2) + 's' : ''}</td>
+    <td>${it.locked ? '已定位原声' : ''}</td></tr>`).join('');
+  return `<table class="tbl"><thead><tr><th style="width:44px">#</th><th style="width:70px">类型</th>
+    <th>文案（逐句，可改）</th><th style="width:90px">时长</th><th style="width:110px">原声</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function ysChatHtml() {
+  if (!YS.msgs.length) return '<div class="hint">还没有对话。先「解析视频」，再点「开始对话」或直接发消息。</div>';
+  return YS.msgs.map(m => `<div class="row" style="align-items:flex-start">
+    <label class="k" style="width:52px">${m.role === 'user' ? '我' : 'AI'}</label>
+    <div class="grow" style="white-space:pre-wrap;line-height:1.75;${m.role === 'user' ? 'color:#9fd0ff' : ''}">${esc(m.content)}</div>
+  </div>`).join('');
+}
+
+function renderYingshi() {
+  const a = YS.ana;
+  $('#view').innerHTML = `
+  <!-- 1 导入视频 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 导入视频</h3>
+      <span class="hint" style="margin-left:auto">字幕 + 镜头识别 → 对话写稿 → 逐句匹配画面</span></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="ysPick()">导入视频</button>
+        <button class="btn ghost" onclick="ysParse()" ${YS.busy ? 'disabled' : ''}>解析视频</button>
+        <span class="hint" style="margin-left:8px">${YS.file ? esc(YS.file.split('\\').pop()) : '未选择'}</span>
+      </div>
+      ${YS.brief ? `<div class="hint">${esc(YS.brief)}</div>` : ''}
+      ${YS.msg ? `<div class="hint" style="color:#9fd0ff">${esc(YS.busy || YS.msg)}</div>` : ''}
+      ${a ? `<div class="hint">片名 ${esc(a.film || '')} · 字幕 ${a.srt_count} 行 · 镜头 ${a.scene_count} 个</div>
+        ${a.juqing ? `<div class="row"><label class="k">剧情摘要</label><div class="grow" style="line-height:1.8">${esc(a.juqing)}</div></div>` : ''}` : ''}
+    </div>
+  </section>
+
+  <!-- 2 任务设置 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 任务设置</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <label class="k">成片时长：</label>
+        <input class="input" type="number" style="width:110px" value="${YS.shichang || 0}"
+          onchange="ysSet('shichang', +this.value||0); renderYingshi()"> 秒
+        <span class="hint" style="margin-left:14px">预计约 ${ysChars()} 个文字</span>
+      </div>
+      <div class="row">
+        <label class="k">原片穿插：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${['不穿插', '自动穿插'].map(v => rad('ysyp', v, v, YS.yuanpian, `ysSet('yuanpian','${v}'); renderYingshi()`)).join('')}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">解说视角：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${['第一人称', '第三人称'].map(v => rad('yssj', v, v, YS.shijiao, `ysSet('shijiao','${v}')`)).join('')}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">文案来源：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${YS_MODE.map(([v, n]) => rad('ysmode', v, n, YS.mode, `ysSet('mode','${v}'); renderYingshi()`)).join('')}
+        </div>
+      </div>
+      ${YS.mode === 'myscript' ? `<div class="row">
+        <label class="k">我的文案：</label>
+        <textarea class="input grow" style="height:120px" placeholder="粘贴自己的解说文案；也可以发到下面的对话框让 AI 按句拆开/润色"
+          onchange="ysSet('mytext', this.value)">${esc(YS.mytext)}</textarea>
+      </div>` : ''}
+    </div>
+  </section>
+
+  <!-- 3 对话写稿 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 对话写稿</h3>
+      <span class="hint" style="margin-left:auto">${YS.mode === 'ai' ? 'AI 按剧情写解说' : '按你的文案改写/拆句'}</span></div>
+    <div class="card-body">
+      ${ysChatHtml()}
+      <div class="row" style="margin-top:8px">
+        <textarea class="input grow" id="ysInput" style="height:64px"
+          placeholder="例如：写一版 3 分钟的解说，开头用悬念，中间讲清人物关系"></textarea>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="ysSend()" ${YS.busy ? 'disabled' : ''}>发送</button>
+        <button class="btn ghost" onclick="ysChatClear()">清空对话</button>
+        <button class="btn ghost" onclick="ysQuick('开始')">开始写稿</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 确认并匹配导出 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>4 · 确认文案并匹配导出</h3></div>
+    <div class="card-body">
+      ${ysScriptHtml()}
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" onclick="ysExport(false)" ${YS.busy || !a ? 'disabled' : ''}>匹配画面并导出成片</button>
+        <button class="btn ghost" onclick="ysExport(true)" ${YS.busy || !a ? 'disabled' : ''}>只导剪映草稿</button>
+        ${chk('ysBurn', '成片烧入解说字幕（预览用）', YS.burn, "ysSet('burn', this.checked)")}
+      </div>
+      ${YS.res ? ysResHtml() : ''}
+    </div>
+  </section>`;
+}
+
+function ysQuick(t) {
+  const el = $('#ysInput');
+  if (el) el.value = t;
+  ysSend();
+}
+
+function ysResHtml() {
+  const r = YS.res;
+  const dr = r.draft
+    ? `<div class="row"><label class="k">剪映草稿</label><div class="grow">${esc(r.draft)}</div>
+        <button class="btn ghost sm" onclick="openPath('${esc(r.draft).replace(/\\/g, '\\\\')}')">打开</button></div>`
+    : (r.draft_error ? `<div class="row"><label class="k">剪映草稿</label><div class="grow" style="color:#ff9b9b">${esc(r.draft_error)}</div></div>` : '');
+  return `<div class="hr"></div>
+    <div class="row"><label class="k">成片</label><div class="grow">${esc(r.out)}</div>
+      <button class="btn ghost sm" onclick="playFile('${esc(r.out).replace(/\\/g, '\\\\')}')">播放</button>
+      <button class="btn ghost sm" onclick="openPath('${esc(r.out).replace(/\\/g, '\\\\')}')">打开目录</button></div>
+    ${dr}
+    <div class="hint">共 ${r.count} 段 · 成片时长 ${ysSec(r.targets ? r.targets.reduce((x, y) => x + y, 0) : 0)}
+      · 原声未定位 ${(r.not_located || []).length} 句${r.burned ? ` · 已烧字幕 ${r.sub_lines} 行` : ''}</div>`;
 }
 
 // ------------------------------------------------------------------ 启动

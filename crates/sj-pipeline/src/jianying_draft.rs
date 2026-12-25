@@ -64,7 +64,10 @@ pub struct DraftReq<'a> {
     pub name: &'a str,
     pub cfg: &'a JianyingCfg,
     pub items: &'a [DraftItem],
+    /// 主源视频（画布比例、缺省路径、封面尺寸都按它）
     pub video: &'a DraftVideo,
+    /// 逐段源视频（短剧：正片 / 狗血开头素材 / 结尾成片混排）；为空时全部用 `video`
+    pub item_videos: Option<&'a [String]>,
     /// BGM 文件（已按原版曲库选好）
     pub bgm: Option<&'a Path>,
     /// BGM 时长（秒）
@@ -1241,20 +1244,38 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
         }
     }
 
-    // 视频素材分组：video_path|mute / video_path|keep
-    let vkey = |narr: bool| format!("{}|{}", path_fwd(&req.video.path), if narr { "mute" } else { "keep" });
-    let mut video_mats: Vec<(String, String, bool)> = Vec::new(); // (key, mat_id, narr)
-    for it in req.items.iter() {
+    // 视频素材分组：path|mute / path|keep（短剧多源：每段可以来自不同源视频）
+    let item_path = |i: usize| -> String {
+        req.item_videos
+            .and_then(|v| v.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| req.video.path.clone())
+    };
+    let mut video_mats: Vec<(String, bool, String)> = Vec::new(); // (源路径, 解说段?, 素材 id)
+    for (i, it) in req.items.iter().enumerate() {
         let narr = it.kind == "narration";
-        let k = vkey(narr);
-        if !video_mats.iter().any(|(kk, _, _)| kk == &k) {
-            video_mats.push((k, new_id(), narr));
+        let p = item_path(i);
+        if !video_mats.iter().any(|(pp, nn, _)| pp == &p && *nn == narr) {
+            let id = new_id();
+            video_mats.push((p, narr, id));
         }
     }
 
+    // 多源时逐源探测宽高/时长（原版 ExportJianYing 的素材信息同样取自各自源文件）
+    let src_video = |p: &str| -> DraftVideo {
+        if p == req.video.path {
+            return req.video.clone();
+        }
+        if let Ok(i) = sj_media::probe(req.ffprobe, Path::new(p)) {
+            DraftVideo { path: p.to_string(), width: i.width, height: i.height, duration: i.duration }
+        } else {
+            DraftVideo { path: p.to_string(), ..req.video.clone() }
+        }
+    };
     let mut materials_videos: Vec<Value> = Vec::new();
-    for (_, mid, _) in &video_mats {
-        materials_videos.push(build_video_material(mid, req.video));
+    for (p, _, mid) in &video_mats {
+        materials_videos.push(build_video_material(mid, &src_video(p)));
     }
     // 封面视频轨（原版 coverVideoPath：videos 最前面插一条视频素材 + 主视频轨开头一段静音段）
     struct CoverIds {
@@ -1395,12 +1416,15 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
         let next_sta = req.items.get(i + 1).map(|x| x.sta);
         let (s_start, s_dur, t_dur, speed) = calc_sub_segment(it.sta, it.end, it.audio_dur, target_sec, raw_speed, next_sta);
         let _ = t_dur;
-        let mat_id = video_mats
-            .iter()
-            .find(|(k, _, _)| k == &vkey(narr))
-            .map(|(_, id, _)| id.clone())
-            .or_else(|| video_mats.first().map(|(_, id, _)| id.clone()))
-            .unwrap_or_default();
+        let mat_id = {
+            let p = item_path(i);
+            video_mats
+                .iter()
+                .find(|(pp, nn, _)| pp == &p && *nn == narr)
+                .map(|(_, _, id)| id.clone())
+                .or_else(|| video_mats.first().map(|(_, _, id)| id.clone()))
+                .unwrap_or_default()
+        };
         let refs = json!([
             ids[i].canvas.clone(),
             ids[i].speed.clone(),
@@ -1896,6 +1920,7 @@ mod tests {
             cfg: &cfg,
             items: &items,
             video: &video,
+            item_videos: None,
             bgm: None,
             bgm_dur: 0.0,
             cover_jpg: None,

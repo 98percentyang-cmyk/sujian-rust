@@ -93,9 +93,9 @@ fn make_even(v: i64) -> i64 {
     }
 }
 
-struct Rng(u64);
+pub struct Rng(u64);
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Rng(seed | 1)
     }
     fn next_f64(&mut self) -> f64 {
@@ -997,11 +997,15 @@ pub fn build_seg_ass(
     let kw_font_size = task.kw_font_size.max(1) as i32;
     let use_keyword = task.use_keyword && !keywords.is_empty();
 
-    // 字幕位置：若开启了遮挡区域，字幕居中放到遮挡区域内（原版 HasRegion 分支）
+    // 字幕位置：若开启了遮挡区域，字幕居中放到遮挡区域内（原版 HasRegion 分支）。
+    // 设定里的遮挡区域是在 1920x1080 设计画布上填的，输出可能是竖版/其他尺寸，必须按实际宽高等比映射，
+    // 否则竖版成片的 \pos 会落到画面右侧外面（字幕只剩半截）。
     let mut pos_prefix = String::new();
     if task.mask_original && task.mask_region_w > 0 && task.mask_region_h > 0 {
-        let cx = task.mask_region_x + task.mask_region_w as i32 / 2;
-        let cy = task.mask_region_y + task.mask_region_h as i32 / 2;
+        let sx = width as f64 / 1920.0;
+        let sy = height as f64 / 1080.0;
+        let cx = ((task.mask_region_x as f64 + task.mask_region_w as f64 / 2.0) * sx).round() as i32;
+        let cy = ((task.mask_region_y as f64 + task.mask_region_h as f64 / 2.0) * sy).round() as i32;
         pos_prefix = format!("{{\\an5\\pos({cx},{cy})}}");
     }
 

@@ -1296,10 +1296,12 @@ pub async fn analyze_video(
 // ──────────────────────────── 导出：PipeiItem → 逐段裁切归一 → 拼接基础画面（无音轨，供配音/字幕叠加）────────────────────────────
 
 /// 单个时间段裁切的 ffmpeg 参数（对应源视频任意路径；统一 分辨/帧率/像素格式/无音轨）。
+/// `target` = 该段在成片时间轴上的目标时长（原版三档变速后的长度）；与源长度相同则原速。
 pub fn build_segment_args(
     ffmpeg_input: &str,
-    sta: f64,
-    end: f64,
+    src_start: f64,
+    src_end: f64,
+    target: f64,
     width: u32,
     height: u32,
     fps: f64,
@@ -1307,19 +1309,27 @@ pub fn build_segment_args(
 ) -> Vec<String> {
     let w = width.max(2) / 2 * 2;
     let h = height.max(2) / 2 * 2;
-    let dur = (end - sta).max(0.01);
+    let src_len = (src_end - src_start).max(0.01);
+    let ratio = if target > 0.05 { target / src_len } else { 1.0 };
+    let mut vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    );
+    if (ratio - 1.0).abs() > 0.005 {
+        vf.push_str(&format!(",setpts=PTS*{ratio:.6}"));
+    }
+    vf.push_str(&format!(",fps={fps},format=yuv420p"));
     vec![
         "-y".into(),
         "-ss".into(),
-        format!("{:.3}", sta.max(0.0)),
+        format!("{:.3}", src_start.max(0.0)),
         "-t".into(),
-        format!("{:.3}", dur),
+        format!("{:.3}", src_len),
         "-i".into(),
         ffmpeg_input.to_string(),
         "-vf".into(),
-        format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
-        ),
+        vf,
+        "-t".into(),
+        format!("{:.3}", target.max(0.05)),
         "-an".into(),
         "-c:v".into(),
         "libx264".into(),
@@ -1334,10 +1344,12 @@ pub fn build_segment_args(
 }
 
 /// 把 PipeiItem 列表渲染成"无声基础成片"：逐段裁切（每段可来自不同 video_path：正片/狗血开头素材/结尾成片）→ concat。
-/// 返回 (基础成片路径, 各段计划时长列表)。空列表或全部时长为 0 时报错。
+/// `targets` = 每段目标时长（配音时长 + 留白）；给了就按原版三档变速（`CalculateSubSegments`）把画面拉到目标长度。
+/// 空列表或全部时长为 0 时报错。
 pub async fn render_base_video(
     ffmpeg: &Path,
     items: &[PipeiItem],
+    targets: Option<&[f64]>,
     default_video: &str,
     width: u32,
     height: u32,
@@ -1350,7 +1362,7 @@ pub async fn render_base_video(
     tokio::fs::create_dir_all(work).await.map_err(|e| format!("创建工作目录失败: {e}"))?;
     let mut list_txt = String::new();
     let mut n = 0;
-    for it in items {
+    for (idx, it) in items.iter().enumerate() {
         let dur = it.end - it.sta;
         if dur <= 0.01 {
             continue;
@@ -1359,9 +1371,17 @@ pub async fn render_base_video(
         if !Path::new(src).is_file() {
             return Err(format!("片段源视频不存在: {src}"));
         }
+        // 只有解说段（有配音）才参与变速；目标时长缺省 = 原区间
+        let target = match (targets, it.kind.as_str()) {
+            (Some(t), "narration") => t.get(idx).copied().filter(|v| *v > 0.05),
+            _ => None,
+        };
+        let next_sta = items.get(idx + 1).map(|x| x.sta);
+        let piece = crate::timeline::Piece { sta: it.sta, end: it.end, target };
+        let (s_start, s_end, tgt) = crate::timeline::plan_piece(&piece, next_sta).unwrap_or((it.sta, it.end, dur));
         n += 1;
         let seg = work.join(format!("seg_{:04}.mp4", n));
-        let args = build_segment_args(src, it.sta, it.end, width, height, fps, &seg.to_string_lossy());
+        let args = build_segment_args(src, s_start, s_end, tgt, width, height, fps, &seg.to_string_lossy());
         let out = tokio::process::Command::new(ffmpeg)
             .args(&args)
             .output()
@@ -1439,56 +1459,99 @@ async fn fit_audio_to_dur(ffmpeg: &Path, input: &Path, dur: f64, out: &Path) -> 
     ff_run(ffmpeg, &args, "对齐段落音频时长").await
 }
 
-/// 为短剧 PipeiItem 列表生成整条成片：
-///   * `narration`：微软 TTS（EdgeTts）逐段合成 → 裁首尾静音（tts_block::finalize_clip_wav）→ 对齐段时长
-///   * `srt`/`hua`：取对应源视频片段原声（无音轨则补静音）→ 对齐段时长
-///   * 逐段音频 concat → 与 `base_video.mp4` 合流（视频流直接拷贝，音频 AAC）
-pub async fn dub_and_mux(
+/// 一段配音产物（`wav` 已裁首尾静音；`dur` = 实际口播时长）
+#[derive(Debug, Clone)]
+pub struct DubClip {
+    pub wav: PathBuf,
+    pub dur: f64,
+}
+
+/// 原版 `DubAllAsync`：只给解说段配音（微软 TTS → 裁首尾静音）。
+/// 对白 / 画面段不配音（合流时抽源视频原声）。返回与 `items` 等长的列表。
+pub async fn dub_items(
     ffmpeg: &Path,
     items: &[PipeiItem],
-    default_video: &str,
     edge: &sj_ai::EdgeTts,
+    work: &Path,
+) -> Result<Vec<Option<DubClip>>, String> {
+    tokio::fs::create_dir_all(work).await.map_err(|e| format!("创建工作目录失败: {e}"))?;
+    let mut out: Vec<Option<DubClip>> = vec![None; items.len()];
+    for (i, it) in items.iter().enumerate() {
+        if it.kind != "narration" || it.text.trim().is_empty() || it.end - it.sta <= 0.01 {
+            continue;
+        }
+        let n = i + 1;
+        let bytes = sj_ai::edge_tts(edge, it.text.trim()).await.map_err(|e| format!("微软配音失败（#{}）: {e:#}", it.id))?;
+        let src = work.join(format!("tts_{:04}.src", n));
+        tokio::fs::write(&src, &bytes).await.map_err(|e| format!("写配音缓存失败: {e}"))?;
+        let clip_wav = work.join(format!("tts_{:04}.wav", n));
+        let d = crate::tts_block::finalize_clip_wav(ffmpeg, &src, &clip_wav)
+            .await
+            .map_err(|e| format!("配音后处理失败（#{}）: {e:#}", it.id))?;
+        let _ = tokio::fs::remove_file(&src).await;
+        if d > 0.0 {
+            out[i] = Some(DubClip { wav: clip_wav, dur: d });
+        }
+    }
+    Ok(out)
+}
+
+/// 每段在成片时间轴上的目标时长：解说段 = 配音时长 + 留白（原版 `item.duration + EndPaddingMs/1000`），
+/// 无配音的段 = 原片区间长度。
+pub fn plan_targets(items: &[PipeiItem], dubs: &[Option<DubClip>], pad_sec: f64) -> Vec<f64> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let src = (it.end - it.sta).max(0.01);
+            match dubs.get(i).and_then(|d| d.as_ref()) {
+                Some(d) if d.dur > 0.0 => (d.dur + pad_sec.max(0.0)).max(0.2),
+                _ => src,
+            }
+        })
+        .collect()
+}
+
+/// 逐段音轨（配音 / 原声 / 静音）对齐到 `targets` 后拼成整条音轨，再与 `base_video.mp4` 合流
+/// （视频流直接拷贝，音频 AAC 192k）。
+pub async fn mux_av(
+    ffmpeg: &Path,
+    items: &[PipeiItem],
+    dubs: &[Option<DubClip>],
+    targets: &[f64],
+    default_video: &str,
     base_video: &Path,
     work: &Path,
     out_mp4: &Path,
 ) -> Result<PathBuf, String> {
     let mut list_txt = String::new();
     let mut n = 0usize;
-    for it in items {
+    for (i, it) in items.iter().enumerate() {
         let dur = it.end - it.sta;
         if dur <= 0.01 {
             continue;
         }
+        let target = targets.get(i).copied().unwrap_or(dur).max(0.05);
         n += 1;
         let out_wav = work.join(format!("aud_{:04}.wav", n));
-        if it.kind == "narration" && !it.text.trim().is_empty() {
-            let bytes = sj_ai::edge_tts(edge, it.text.trim()).await.map_err(|e| format!("微软配音失败（#{}）: {e:#}", it.id))?;
-            let src = work.join(format!("tts_{:04}.src", n));
-            tokio::fs::write(&src, &bytes).await.map_err(|e| format!("写配音缓存失败: {e}"))?;
-            let clip_wav = work.join(format!("tts_{:04}.wav", n));
-            let d = crate::tts_block::finalize_clip_wav(ffmpeg, &src, &clip_wav)
-                .await
-                .map_err(|e| format!("配音后处理失败（#{}）: {e:#}", it.id))?;
-            let _ = tokio::fs::remove_file(&src).await;
-            if d <= 0.0 {
-                make_silence_wav(ffmpeg, dur, &out_wav).await?;
-            } else {
-                fit_audio_to_dur(ffmpeg, &clip_wav, dur, &out_wav).await?;
+        if it.kind == "narration" {
+            match dubs.get(i).and_then(|d| d.clone()) {
+                Some(dub) => fit_audio_to_dur(ffmpeg, &dub.wav, target, &out_wav).await?,
+                None => make_silence_wav(ffmpeg, target, &out_wav).await?,
             }
         } else {
             let src = if it.video_path.trim().is_empty() { default_video } else { it.video_path.as_str() };
-            // 先尝试抽原声，失败（源无音轨）则补静音
             let extract = vec![
                 "-y".into(),
                 "-ss".into(), format!("{:.3}", it.sta.max(0.0)),
                 "-t".into(), format!("{:.3}", dur),
                 "-i".into(), src.to_string(),
-                "-vn".into(), "-af".into(), format!("aresample=44100,apad,atrim=0:{:.3}", dur.max(0.01)),
+                "-vn".into(), "-af".into(), format!("aresample=44100,apad,atrim=0:{:.3}", target),
                 "-ac".into(), "2".into(), "-ar".into(), "44100".into(), "-c:a".into(), "pcm_s16le".into(),
                 out_wav.to_string_lossy().to_string(),
             ];
             if ff_run(ffmpeg, &extract, "抽取原声").await.is_err() {
-                make_silence_wav(ffmpeg, dur, &out_wav).await?;
+                make_silence_wav(ffmpeg, target, &out_wav).await?;
             }
         }
         list_txt.push_str(&format!("file '{}'\n", out_wav.to_string_lossy().replace('\'', "'\\''")));
@@ -1517,4 +1580,243 @@ pub async fn dub_and_mux(
     ];
     ff_run(ffmpeg, &mux_args, "视频音频合流").await?;
     Ok(out_mp4.to_path_buf())
+}
+
+/// 兼容入口：配音 → 目标时长 → 与已渲染的 `base_video.mp4` 合流（不做二次变速）。
+pub async fn dub_and_mux(
+    ffmpeg: &Path,
+    items: &[PipeiItem],
+    default_video: &str,
+    edge: &sj_ai::EdgeTts,
+    base_video: &Path,
+    work: &Path,
+    out_mp4: &Path,
+) -> Result<PathBuf, String> {
+    let dubs = dub_items(ffmpeg, items, edge, work).await?;
+    let targets = plan_targets(items, &dubs, 0.0);
+    mux_av(ffmpeg, items, &dubs, &targets, default_video, base_video, work, out_mp4).await
+}
+
+// ──────────────────────────── 导出：字幕行 / 烧录 / 剪映草稿 ────────────────────────────
+
+/// 成片字幕行（绝对时间轴）：解说段文案按原版 `SplitTextByPunctuation` 切块后，按字占比铺满该段。
+pub fn narration_lines(items: &[PipeiItem], targets: &[f64], max_chars: usize) -> Vec<crate::direct::SubLine> {
+    let mut out: Vec<crate::direct::SubLine> = Vec::new();
+    let mut cursor = 0.0f64;
+    for (i, it) in items.iter().enumerate() {
+        let t = targets.get(i).copied().unwrap_or((it.end - it.sta).max(0.01)).max(0.01);
+        if it.kind == "narration" && !it.text.trim().is_empty() {
+            for s in crate::clips::subtitle_segments(it.text.trim(), cursor, t, max_chars) {
+                if !s.text.trim().is_empty() {
+                    out.push(crate::direct::SubLine { text: s.text, start: s.start, end: s.end });
+                }
+            }
+        }
+        cursor += t;
+    }
+    out
+}
+
+/// 把解说字幕烧进成片（成片音轨已就绪，`-c:a copy`）。返回 `work/final_subtitled.mp4`。
+#[allow(clippy::too_many_arguments)]
+pub async fn burn_subtitles(
+    ffmpeg: &Path,
+    task: &sj_core::settings::TaskSettings,
+    video: &Path,
+    lines: &[crate::direct::SubLine],
+    keywords: &[String],
+    width: u32,
+    height: u32,
+    fonts_dir: Option<&Path>,
+    work: &Path,
+) -> Result<PathBuf, String> {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(7);
+    let mut rng = crate::direct::Rng::new(seed);
+    let no_huazi: Vec<crate::direct::HuaziItem> = Vec::new();
+    crate::direct::build_seg_ass(work, lines, task, keywords, &no_huazi, width, height, &mut rng)
+        .map_err(|e| format!("生成字幕 ASS 失败: {e:#}"))?;
+    let fonts = match fonts_dir {
+        Some(d) if d.is_dir() => {
+            let s = d.to_string_lossy().replace('\\', "/").replace(':', "\\:");
+            format!(":fontsdir='{s}'")
+        }
+        _ => String::new(),
+    };
+    let out = work.join("final_subtitled.mp4");
+    let args = vec![
+        "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+        "-i".into(), video.to_string_lossy().to_string(),
+        "-vf".into(), format!("ass=filename='full.ass'{fonts}"),
+        "-c:v".into(), "libx264".into(), "-crf".into(), "18".into(), "-preset".into(), "veryfast".into(),
+        "-pix_fmt".into(), "yuv420p".into(),
+        "-c:a".into(), "copy".into(),
+        "-movflags".into(), "+faststart".into(),
+        out.to_string_lossy().to_string(),
+    ];
+    let o = tokio::process::Command::new(ffmpeg)
+        .current_dir(work)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| format!("启动 ffmpeg 烧录失败: {e}"))?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        return Err(format!("字幕烧录失败: {}", err.lines().rev().take(6).collect::<Vec<_>>().join(" | ")));
+    }
+    Ok(out)
+}
+
+/// 短剧导出剪映草稿的上下文（对应原版 `ExportJianyingNewAsync(draftName, jianyingDir, pipeiPath, cfg, bgms)`）
+pub struct DuanjuDraft<'a> {
+    pub root: &'a Path,
+    pub name: &'a str,
+    pub jy: &'a sj_core::settings::JianyingCfg,
+    pub task: &'a sj_core::settings::TaskSettings,
+    pub main_video: &'a str,
+    pub main_w: u32,
+    pub main_h: u32,
+    pub main_dur: f64,
+    pub bag: Option<&'a Path>,
+    pub bgm_dir: &'a str,
+    pub ffmpeg: &'a Path,
+    pub ffprobe: &'a Path,
+}
+
+/// 短剧导出剪映草稿（原版 `ExportJianyingNewAsync` → `ExportJianYing.Export`）：
+/// 逐段源视频（正片 / 开头素材 / 结尾成片）+ 配音 wav + 三档变速子段 + 字幕文本 + 关键词 + 花字 + BGM。
+pub async fn export_draft(
+    cfg: &sj_core::Config,
+    model: &str,
+    o: &DuanjuDraft<'_>,
+    items: &[PipeiItem],
+    dubs: &[Option<DubClip>],
+    targets: &[f64],
+) -> Result<PathBuf, String> {
+    if items.is_empty() {
+        return Err("剪映草稿：没有可导出的片段。".into());
+    }
+    let mut draft_items: Vec<crate::jianying_draft::DraftItem> = Vec::new();
+    let mut item_videos: Vec<String> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        let dub = dubs.get(i).and_then(|d| d.clone());
+        draft_items.push(crate::jianying_draft::DraftItem {
+            kind: it.kind.clone(),
+            text: it.text.clone(),
+            sta: it.sta,
+            end: it.end,
+            audio: dub.as_ref().map(|d| d.wav.clone()),
+            audio_dur: match &dub {
+                Some(d) => d.dur,
+                None => targets.get(i).copied().unwrap_or(it.end - it.sta),
+            },
+        });
+        item_videos.push(if it.video_path.trim().is_empty() { o.main_video.to_string() } else { it.video_path.clone() });
+    }
+
+    // 关键词：`UseKeyword && UsePackaging` → AI 提取（原版 ExtractKeywordsAsync，失败即清空）
+    let mut jy_cfg = o.jy.clone();
+    if jy_cfg.use_keyword && jy_cfg.use_packaging {
+        let lines: Vec<(usize, String, f64)> = draft_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
+            .take(30)
+            .map(|(i, it)| (i, it.text.trim().to_string(), 0.0))
+            .collect();
+        match crate::task::extract_keywords_llm_lines(cfg, model, &lines).await {
+            Ok(k) => jy_cfg.keywords = k,
+            Err(_) => jy_cfg.keywords = Vec::new(),
+        }
+    }
+
+    // BGM：`UseBgm` 且曲库非空；BgmIndex > 0 取指定首，== 0 走 AI 匹配（失败回退第一首）
+    let mut bgm_path: Option<PathBuf> = None;
+    if jy_cfg.use_bgm {
+        let dir = if !o.bgm_dir.trim().is_empty() {
+            o.bgm_dir.to_string()
+        } else if let Some(bd) = cfg.base_data_dir() {
+            bd.join("JyBag").join("Bgm").to_string_lossy().to_string()
+        } else {
+            String::new()
+        };
+        let bgms = crate::task::list_bgm_dir(&dir);
+        if !bgms.is_empty() {
+            if jy_cfg.bgm_index > 0 {
+                let idx = (jy_cfg.bgm_index as usize) - 1;
+                bgm_path = bgms.get(idx).map(|b| b.path.clone());
+            } else {
+                let lines: Vec<(usize, String, f64)> = draft_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
+                    .map(|(i, it)| (i, it.text.trim().to_string(), 0.0))
+                    .collect();
+                bgm_path = match crate::task::match_bgm_llm_lines(cfg, model, &lines, &bgms).await {
+                    Ok(Some(b)) => Some(b),
+                    _ => bgms.first().map(|b| b.path.clone()),
+                };
+            }
+        }
+    }
+    let (bgm_arg, bgm_dur) = match bgm_path.as_deref() {
+        Some(b) => match sj_media::probe(o.ffprobe, b) {
+            Ok(i) if i.duration > 0.0 => (Some(b), i.duration),
+            _ => (None, 0.0),
+        },
+        None => (None, 0.0),
+    };
+
+    // 花字：`UseHuazi && UsePackaging` → 资源包模板 + AI 匹配（原版 MatchHuaziFromConfigAsync）
+    let mut jy_huazi: Vec<crate::huazi::HuaziMatched> = Vec::new();
+    if jy_cfg.use_huazi && jy_cfg.use_packaging {
+        if let Some(bag) = o.bag.filter(|p| p.is_dir()) {
+            let templates = crate::huazi::load_templates(bag);
+            if !templates.is_empty() {
+                let fonts = crate::huazi::load_font_items(bag);
+                if let Ok(v) = crate::huazi::match_huazi_jianying(
+                    cfg,
+                    model,
+                    &draft_items,
+                    &templates,
+                    &fonts,
+                    bag,
+                    jy_cfg.huazi_font_index as i32,
+                    jy_cfg.huazi_time_index as i32,
+                    jy_cfg.end_padding_ms as i32,
+                )
+                .await
+                {
+                    jy_huazi = v;
+                }
+            }
+        }
+    }
+
+    let dv = crate::jianying_draft::DraftVideo {
+        path: o.main_video.to_string(),
+        width: o.main_w,
+        height: o.main_h,
+        duration: o.main_dur,
+    };
+    let req = crate::jianying_draft::DraftReq {
+        root: o.root,
+        name: o.name,
+        cfg: &jy_cfg,
+        items: &draft_items,
+        video: &dv,
+        item_videos: Some(&item_videos),
+        bgm: bgm_arg,
+        bgm_dur,
+        cover_jpg: None,
+        ffmpeg: o.ffmpeg,
+        ffprobe: o.ffprobe,
+        bag: o.bag,
+        huazi: &jy_huazi,
+        cover_video: None,
+        cover_dur: 0.0,
+    };
+    crate::jianying_draft::export(&req).map_err(|e| format!("{e:#}"))
 }

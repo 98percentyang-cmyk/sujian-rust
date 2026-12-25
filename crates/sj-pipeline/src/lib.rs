@@ -26,6 +26,7 @@ pub mod prompts;
 pub mod task;
 pub mod timeline;
 pub mod tts_block;
+pub mod yingshi;
 pub use task::{
     gen_title, highlight_keywords, rewrite_script, run_task, split_lines, write_ass_full, Ctx2,
     ReviewGate, ReviewItem, StageRec2, SubStyle, TaskJob, TaskReport,

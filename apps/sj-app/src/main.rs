@@ -1424,9 +1424,143 @@ fn urlenc(s: &str) -> String {
     o
 }
 
+/// 读取 `pipei`：可以是 JSON 数组，也可以是 pipei.json 的路径（前端「生成 → 审核修改 → 导出」复用的就是数组）
+fn parse_pipei_arg(v: &Value) -> Result<Vec<sj_pipeline::duanju::PipeiItem>, String> {
+    if let Some(p) = v.as_str() {
+        let txt = std::fs::read_to_string(p).map_err(|e| format!("读取 pipei 失败: {e}"))?;
+        return serde_json::from_str(&txt).map_err(|e| format!("pipei JSON 解析失败: {e}"));
+    }
+    serde_json::from_value(v.clone()).map_err(|e| format!("pipei JSON 解析失败: {e}"))
+}
+
+/// 短剧 / 影视共用出口：配音（逐段 wav）→ 基础画面（按配音三档变速）→ 合流 → 字幕烧录 → 剪映草稿。
+#[allow(clippy::too_many_arguments)]
+async fn export_pipei_to_files(
+    cfg: &sj_core::Config,
+    s: &sj_core::SettingsFile,
+    tools: &sj_pipeline::Tools,
+    path: &str,
+    info: &sj_media::MediaInfo,
+    items: Vec<sj_pipeline::duanju::PipeiItem>,
+    body: &Value,
+    prefix: &str,
+) -> Value {
+    let width = body.get("width").and_then(|v| v.as_u64()).unwrap_or(info.width as u64) as u32;
+    let height = body.get("height").and_then(|v| v.as_u64()).unwrap_or(info.height as u64) as u32;
+    let fps = body.get("fps").and_then(|v| v.as_f64()).unwrap_or(if info.fps > 1.0 { info.fps } else { 30.0 });
+    let stem = sj_core::safe_name(&Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| prefix.into()));
+    let work = sj_core::work_dir().join(format!("{}-{}-{}", prefix, sj_core::timestamp(), stem));
+    let out_name = body
+        .get("out_name")
+        .and_then(|v| v.as_str())
+        .map(|x| sj_core::safe_name(x.trim()))
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| format!("{}_{}", stem, prefix));
+    let out_dir = PathBuf::from(&cfg.out_dir).join("处理成功");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let out_mp4 = out_dir.join(format!("{}.mp4", out_name));
+    let edge = sj_ai::EdgeTts {
+        voice: if s.task.voice_code.trim().is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { s.task.voice_code.clone() },
+        rate: s.task.speed.max(0.1),
+        pitch: s.task.pitch,
+        volume: s.task.volume,
+    };
+
+    // 1) 配音（原版 DubAllAsync：只给解说段配音，逐段落盘 wav）
+    let work1 = work.clone();
+    let dubs = match sj_pipeline::duanju::dub_items(&tools.ffmpeg, &items, &edge, &work1).await {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let pad_sec = s.jianying.end_padding_ms.max(0) as f64 / 1000.0;
+    let targets = sj_pipeline::duanju::plan_targets(&items, &dubs, pad_sec);
+    // 2) 基础画面（解说段按配音时长走原版三档变速，画面跟着解说结束）
+    let base = match sj_pipeline::duanju::render_base_video(&tools.ffmpeg, &items, Some(&targets), path, width, height, fps, &work).await {
+        Ok(p) => p,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    // 3) 音轨合流
+    let muxed = work.join("muxed.mp4");
+    let muxed = match sj_pipeline::duanju::mux_av(&tools.ffmpeg, &items, &dubs, &targets, path, &base, &work, &muxed).await {
+        Ok(p) => p,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    // 4) 字幕烧录（解说字幕，样式取「字幕配置」）
+    let mut burned = false;
+    let burn = body.get("burn_sub").and_then(|v| v.as_bool()).unwrap_or(true);
+    let lines = sj_pipeline::duanju::narration_lines(&items, &targets, s.jianying.max_chars());
+    let mut final_src = muxed.clone();
+    if burn && !lines.is_empty() {
+        let fonts = cfg.base_data_dir().map(|d| d.join("JyBag").join("Font"));
+        match sj_pipeline::duanju::burn_subtitles(&tools.ffmpeg, &s.task, &muxed, &lines, &[], width, height, fonts.as_deref(), &work).await {
+            Ok(p) => {
+                burned = true;
+                final_src = p;
+            }
+            Err(e) => return json!({"ok": false, "error": e}),
+        }
+    }
+    if let Err(e) = tokio::fs::copy(&final_src, &out_mp4).await {
+        return json!({"ok": false, "error": format!("写出成片失败: {e}")});
+    }
+    // 5) 剪映草稿（原版 ExportJianyingNewAsync：配音 wav + 多源片段 + 变速子段 + 文本/关键词/花字/BGM）
+    let mut draft_path = String::new();
+    let mut draft_note = String::new();
+    if body.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let root = if s.jianying.jianying_dir.trim().is_empty() {
+            sj_core::data_dir().join("jianying")
+        } else {
+            PathBuf::from(s.jianying.jianying_dir.trim())
+        };
+        let dname = body
+            .get("draft_name")
+            .and_then(|v| v.as_str())
+            .map(|x| sj_core::safe_name(x.trim()))
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| format!("{}_{}_{}", prefix, stem, &sj_core::timestamp()));
+        let bag = cfg.base_data_dir().map(|d| d.join("JyBag"));
+        let o = sj_pipeline::duanju::DuanjuDraft {
+            root: &root,
+            name: &dname,
+            jy: &s.jianying,
+            task: &s.task,
+            main_video: path,
+            main_w: info.width,
+            main_h: info.height,
+            main_dur: info.duration,
+            bag: bag.as_deref(),
+            bgm_dir: &cfg.bgm_dir,
+            ffmpeg: &tools.ffmpeg,
+            ffprobe: &tools.ffprobe,
+        };
+        let model = {
+            let m = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if m.is_empty() { cfg.llm_model.clone() } else { m }
+        };
+        match sj_pipeline::duanju::export_draft(cfg, &model, &o, &items, &dubs, &targets).await {
+            Ok(p) => draft_path = p.to_string_lossy().to_string(),
+            Err(e) => draft_note = e,
+        }
+    }
+    json!({
+        "ok": true,
+        "out": out_mp4.to_string_lossy(),
+        "count": items.len(),
+        "items": items,
+        "targets": targets,
+        "burned": burned,
+        "sub_lines": lines.len(),
+        "draft": draft_path,
+        "draft_error": draft_note,
+        "url": format!("/api/file?path={}", urlenc(&out_mp4.to_string_lossy())),
+        "work": work.to_string_lossy(),
+    })
+}
+
 /// POST /api/duanju/analyze {path, video_model?} —— 原版短剧「解析视频」：多模态识别场景 + 剧情分析
-/// POST /api/duanju/export {path, ...同 generate, width?, height?, fps?, out_name?}
-/// 原版短剧一步出片：生成 PipeiItem → 基础画面（多源裁切拼接）→ 微软 TTS 配音 + 原声抽取 → 合流成片
+/// POST /api/duanju/export {path, pipei?|生成参数, burn_sub?, draft?, draft_name?, width?, height?, fps?, out_name?}
+/// 原版短剧一步出片：PipeiItem（可用前端已生成的 pipei 复用）→ 配音 → 基础画面（按配音三档变速）
+/// → 合流 → 字幕烧录 → 剪映草稿
 async fn api_duanju_export(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
     let cfg = app.cfg();
     let s = app.settings();
@@ -1438,57 +1572,39 @@ async fn api_duanju_export(State(app): State<Arc<App>>, Json(body): Json<Value>)
         Ok(t) => t,
         Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
     };
-    let info = match sj_media::probe(&tools.ffmpeg, Path::new(&path)) {
+    let info = match sj_media::probe(&tools.ffprobe, Path::new(&path)) {
         Ok(i) => i,
         Err(e) => return Json(json!({"ok": false, "error": format!("探测视频失败: {e:#}")})),
     };
-    let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
-    opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
-    opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
-    opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
-    opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
-    opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
-    opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
-    let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    opt.rand_pick = (used as usize) % 5;
-    opt.rand_gaoguang = (used as usize / 5) % 3;
-    if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
-        let d = sj_media::probe(&tools.ffmpeg, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0);
-        opt.jiewei_video = Some((jw.to_string(), d));
-    }
-    let items = match sj_pipeline::duanju::run_generate_all(&cfg, &path, &s.api_key, &opt).await {
-        Ok(v) => v,
-        Err(e) => return Json(json!({"ok": false, "error": e})),
+    let items = if let Some(pf) = body.get("pipei").filter(|v| !v.is_null()) {
+        match parse_pipei_arg(pf) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return Json(json!({"ok": false, "error": "pipei 里没有片段"})),
+            Err(e) => return Json(json!({"ok": false, "error": e})),
+        }
+    } else {
+        let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
+        opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
+        opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
+        opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+        opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
+        opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
+        opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
+        let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        opt.rand_pick = (used as usize) % 5;
+        opt.rand_gaoguang = (used as usize / 5) % 3;
+        if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
+            let d = sj_media::probe(&tools.ffprobe, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0);
+            opt.jiewei_video = Some((jw.to_string(), d));
+        }
+        match sj_pipeline::duanju::run_generate_all(&cfg, &path, &s.api_key, &opt).await {
+            Ok(v) => v,
+            Err(e) => return Json(json!({"ok": false, "error": e})),
+        }
     };
-    let width = body.get("width").and_then(|v| v.as_u64()).unwrap_or(info.width as u64) as u32;
-    let height = body.get("height").and_then(|v| v.as_u64()).unwrap_or(info.height as u64) as u32;
-    let fps = body.get("fps").and_then(|v| v.as_f64()).unwrap_or(if info.fps > 1.0 { info.fps } else { 30.0 });
-    let stem = sj_core::safe_name(&Path::new(&path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "duanju".into()));
-    let work = sj_core::work_dir().join(format!("duanju-{}-{}", sj_core::timestamp(), stem));
-    let base = match sj_pipeline::duanju::render_base_video(&tools.ffmpeg, &items, &path, width, height, fps, &work).await {
-        Ok(p) => p,
-        Err(e) => return Json(json!({"ok": false, "error": e})),
-    };
-    let out_name = body.get("out_name").and_then(|v| v.as_str()).map(|x| sj_core::safe_name(x.trim())).filter(|x| !x.is_empty()).unwrap_or_else(|| format!("{}_短剧解说", stem));
-    let out_dir = PathBuf::from(&cfg.out_dir).join("处理成功");
-    let _ = std::fs::create_dir_all(&out_dir);
-    let out_mp4 = out_dir.join(format!("{}.mp4", out_name));
-    let edge = sj_ai::EdgeTts {
-        voice: if s.task.voice_code.trim().is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { s.task.voice_code.clone() },
-        rate: s.task.speed.max(0.1),
-        pitch: s.task.pitch,
-        volume: s.task.volume,
-    };
-    match sj_pipeline::duanju::dub_and_mux(&tools.ffmpeg, &items, &path, &edge, &base, &work, &out_mp4).await {
-        Ok(p) => Json(json!({
-            "ok": true, "out": p.to_string_lossy(), "count": items.len(), "items": items,
-            "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
-            "work": work.to_string_lossy(),
-        })),
-        Err(e) => Json(json!({"ok": false, "error": e})),
-    }
+    Json(export_pipei_to_files(&cfg, &s, &tools, &path, &info, items, &body, "短剧解说").await)
 }
 
 async fn api_duanju_analyze(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1531,7 +1647,7 @@ async fn api_duanju_generate(State(app): State<Arc<App>>, Json(body): Json<Value
     opt.rand_gaoguang = (used as usize / 5) % 3;
     if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
         let d = match ensure_tools(&app).await {
-            Ok(t) => sj_media::probe(&t.ffmpeg, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0),
+            Ok(t) => sj_media::probe(&t.ffprobe, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0),
             Err(_) => 0.0,
         };
         opt.jiewei_video = Some((jw.to_string(), d));
@@ -1550,6 +1666,327 @@ async fn api_duanju_generate(State(app): State<Arc<App>>, Json(body): Json<Value
         }
         Err(e) => Json(json!({"ok": false, "error": e})),
     }
+}
+
+// ──────────────────────────── 影视解说（原版 YingShiJieShuo） ────────────────────────────
+
+/// 解析请求里的 `analysis`（可以是 JSON 对象，也可以是 yingshi_analysis_*.json 的路径）
+fn read_analysis(v: Option<&Value>) -> Result<Value, String> {
+    match v {
+        None | Some(Value::Null) => Err("缺少解析结果 analysis".into()),
+        Some(Value::String(p)) => {
+            let txt = std::fs::read_to_string(p).map_err(|e| format!("读取解析结果失败: {e}"))?;
+            serde_json::from_str(&txt).map_err(|e| format!("解析结果 JSON 解析失败: {e}"))
+        }
+        Some(o) => Ok(o.clone()),
+    }
+}
+
+/// analysis + 页面参数 → `YingshiParams`
+fn yingshi_params(a: &Value, body: &Value) -> Result<sj_pipeline::yingshi::YingshiParams, String> {
+    let srt: Vec<sj_media::Segment> = serde_json::from_value(a.get("srt").cloned().unwrap_or(json!([])))
+        .map_err(|e| format!("字幕数据异常: {e}"))?;
+    let scenes: Vec<sj_pipeline::yingshi::FrameScene> = serde_json::from_value(a.get("scenes").cloned().unwrap_or(json!([])))
+        .map_err(|e| format!("镜头数据异常: {e}"))?;
+    let str_of = |k: &str, d: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or(d).trim().to_string();
+    let film = {
+        let f = str_of("film", "");
+        if !f.is_empty() { f } else { a.get("film").and_then(|v| v.as_str()).unwrap_or("影视作品").to_string() }
+    };
+    let juqing = {
+        let j = str_of("juqing", "");
+        if !j.is_empty() { j } else { a.get("juqing").and_then(|v| v.as_str()).unwrap_or("").to_string() }
+    };
+    let duration = body
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .or_else(|| a.get("duration").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0);
+    let shichang_sec = body
+        .get("shichang_sec")
+        .and_then(|v| v.as_f64())
+        .or_else(|| a.get("shichang_sec").and_then(|v| v.as_f64()))
+        .filter(|v| *v > 0.0)
+        .unwrap_or_else(|| {
+            let d = if duration > 0.0 { duration / 3.0 } else { 300.0 };
+            d.max(60.0)
+        });
+    Ok(sj_pipeline::yingshi::YingshiParams {
+        film,
+        duration,
+        shichang_sec,
+        yuanpian_mode: {
+            let m = str_of("yuanpian_mode", "");
+            if m.is_empty() { "自动穿插".into() } else { m }
+        },
+        shijiao: {
+            let v = str_of("shijiao", "");
+            if v.is_empty() { "第三人称视角".into() } else { v }
+        },
+        script_mode: {
+            let m = str_of("mode", "ai");
+            if m == "myscript" { "myscript".into() } else { "ai".into() }
+        },
+        juqing,
+        srt,
+        scenes,
+    })
+}
+
+/// POST /api/yingshi/parse {path, film?, juqing?, video_model?}
+/// 原版影视「解析」：字幕（缓存优先）→ 1 小时分段 + 逐段抽帧识别镜头 → 剧情摘要，结果落盘 yingshi_analysis_*.json
+async fn api_yingshi_parse(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let info = match sj_media::probe(&tools.ffprobe, Path::new(&path)) {
+        Ok(i) => i,
+        Err(e) => return Json(json!({"ok": false, "error": format!("探测视频失败: {e:#}")})),
+    };
+    let work = sj_core::work_dir().join(format!("yingshi-{}", sj_core::timestamp()));
+    let _ = std::fs::create_dir_all(&work);
+
+    // 1) 字幕：缓存优先，其次按「字幕提取配置」
+    let mut srt = sj_pipeline::asr_rec::read_cache(Path::new(&path)).unwrap_or_default();
+    if srt.is_empty() {
+        let acfg = sj_pipeline::asr_rec::AsrCfg {
+            subtitle_source: &s.subtitle_source,
+            zimu_api_key: &s.zimu_api_key,
+            zimu_resource_id: &s.zimu_resource_id,
+            upload_key: &s.api_key,
+            local_url: cfg.asr_url(),
+            engine: &cfg.asr_engine,
+        };
+        match sj_pipeline::asr_rec::recognize_file(&tools.ffmpeg, Path::new(&path), &acfg, &work).await {
+            Ok((segs, _)) => {
+                if segs.is_empty() {
+                    return Json(json!({"ok": false, "error": "字幕提取结果为空，请检查「字幕提取配置」"}));
+                }
+                let _ = sj_pipeline::asr_rec::write_cache(Path::new(&path), &segs);
+                srt = segs;
+            }
+            Err(e) => return Json(json!({"ok": false, "error": format!("字幕提取失败: {e:#}")})),
+        }
+    }
+
+    let film = {
+        let f = body.get("film").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !f.is_empty() {
+            f
+        } else {
+            Path::new(&path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "影视作品".into())
+        }
+    };
+    let video_model = {
+        let m = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if !m.is_empty() { m } else { s.models.video_analysis.model.clone() }
+    };
+
+    // 2) 抽帧识别镜头（原版 RecognizeFramesAsync）
+    let scenes = match sj_pipeline::yingshi::recognize_scenes(
+        &cfg,
+        &video_model,
+        &s.api_key,
+        &tools.ffmpeg,
+        Path::new(&path),
+        &srt,
+        &film,
+        info.duration,
+        &work,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+
+    // 3) 剧情摘要（原版 EnsureJuqingAsync，失败降级为空）
+    let mut params = sj_pipeline::yingshi::YingshiParams {
+        film: film.clone(),
+        duration: info.duration,
+        shichang_sec: (info.duration / 3.0).max(60.0),
+        yuanpian_mode: {
+            let m = body.get("yuanpian_mode").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if m.is_empty() { "自动穿插".into() } else { m }
+        },
+        shijiao: "第三人称视角".into(),
+        script_mode: "ai".into(),
+        juqing: body.get("juqing").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        srt: srt.clone(),
+        scenes: scenes.clone(),
+    };
+    let juqing = match sj_pipeline::yingshi::ensure_juqing(&cfg, &s.models.plot.model, &params).await {
+        Ok(j) => j,
+        Err(_) => String::new(),
+    };
+    params.juqing = juqing.clone();
+
+    let analysis = json!({
+        "path": path,
+        "film": film,
+        "duration": info.duration,
+        "width": info.width,
+        "height": info.height,
+        "fps": info.fps,
+        "srt": srt,
+        "scenes": scenes,
+        "juqing": juqing,
+        "shichang_sec": params.shichang_sec,
+        "yuanpian_mode": params.yuanpian_mode,
+        "shijiao": params.shijiao,
+    });
+    let ap = work.join("analysis.json");
+    let _ = std::fs::write(&ap, serde_json::to_string_pretty(&analysis).unwrap_or_else(|_| "{}".into()));
+    Json(json!({
+        "ok": true,
+        "analysis_path": ap.to_string_lossy(),
+        "url": format!("/api/file?path={}", urlenc(&ap.to_string_lossy())),
+        "film": analysis["film"],
+        "duration": info.duration,
+        "srt_count": analysis["srt"].as_array().map(|a| a.len()).unwrap_or(0),
+        "srt": analysis["srt"],
+        "scenes": analysis["scenes"],
+        "scene_count": analysis["scenes"].as_array().map(|a| a.len()).unwrap_or(0),
+        "juqing": analysis["juqing"],
+        "shichang_sec": analysis["shichang_sec"],
+    }))
+}
+
+/// POST /api/yingshi/chat {analysis, mode, messages:[{role,content}], user, ...页面参数}
+/// 原版影视「对话式写稿」：系统提示词 + 对话历史 + 当前用户消息 → 回复；带回【解说文案】时解析脚本
+async fn api_yingshi_chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let analysis = match read_analysis(body.get("analysis")) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let params = match yingshi_params(&analysis, &body) {
+        Ok(p) => p,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let user = body.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if user.is_empty() {
+        return Json(json!({"ok": false, "error": "请输入要发送的内容"}));
+    }
+    let system = if params.script_mode == "myscript" {
+        sj_pipeline::yingshi::my_script_system_prompt(&params)
+    } else {
+        sj_pipeline::yingshi::ai_create_system_prompt(&params)
+    };
+    let mut history = String::new();
+    if let Some(arr) = body.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("assistant");
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if content.is_empty() {
+                continue;
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut history,
+                format_args!("{}：{}\n", if role == "user" { "用户" } else { "助手" }, content),
+            );
+        }
+    }
+    let prompt = format!(
+        "{}\n\n# 对话历史\n{}\n\n# 当前用户消息\n{}\n\n请回复用户。如果本轮需要给出或更新完整解说文案，必须按系统提示中的格式完整输出【解说文案】。",
+        system,
+        if history.is_empty() { "（无）" } else { &history },
+        user
+    );
+    let model = {
+        let m = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if m.is_empty() { s.models.script.model.clone() } else { m }
+    };
+    let o = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model,
+        system: prompt,
+        user,
+        temperature: 0.9,
+    };
+    match sj_ai::chat(&o).await {
+        Ok(reply) => {
+            let script = sj_pipeline::yingshi::extract_final_script(&reply);
+            Json(json!({
+                "ok": true,
+                "reply": reply,
+                "has_script": script.is_some(),
+                "script": script,
+                "script_count": script.as_ref().map(|v| sj_pipeline::yingshi::script_count_text(v)),
+            }))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+/// POST /api/yingshi/export {analysis, script?:{items}|{text}, shichang_sec?, yuanpian_mode?, burn_sub?, draft?, ...}
+/// 原版影视「确认并匹配」：脚本 → 原声本地定位 → 时长预算 → AI 逐句匹配画面 → 配音 → 成片/剪映草稿
+async fn api_yingshi_export(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let analysis = match read_analysis(body.get("analysis")) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let path = analysis.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let info = match sj_media::probe(&tools.ffprobe, Path::new(&path)) {
+        Ok(i) => i,
+        Err(e) => return Json(json!({"ok": false, "error": format!("探测视频失败: {e:#}")})),
+    };
+    let params = match yingshi_params(&analysis, &body) {
+        Ok(p) => p,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+
+    // 脚本：优先用前端编辑后的 items，其次从文案里抽【解说文案】
+    let mut script: Vec<sj_pipeline::yingshi::ScriptItem> = if let Some(items) = body.pointer("/script/items") {
+        match serde_json::from_value(items.clone()) {
+            Ok(v) => v,
+            Err(e) => return Json(json!({"ok": false, "error": format!("脚本文本行异常: {e}")})),
+        }
+    } else {
+        let text = body.pointer("/script/text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if text.trim().is_empty() {
+            return Json(json!({"ok": false, "error": "缺少解说文案"}));
+        }
+        sj_pipeline::yingshi::extract_final_script(&text)
+            .or_else(|| sj_pipeline::yingshi::parse_script_block(&text))
+            .unwrap_or_else(|| sj_pipeline::yingshi::split_plain_text(&text))
+    };
+    if script.is_empty() {
+        return Json(json!({"ok": false, "error": "文案里没有可用内容"}));
+    }
+    // 原声本地定位 → 时长预算（原版 LocateSrtSegmentsLocally + BuildDurationBudget）
+    let missed = sj_pipeline::yingshi::locate_srt_segments(&mut script, &params.srt);
+    sj_pipeline::yingshi::build_duration_budget(&mut script, params.shichang_sec);
+    // AI 逐句匹配画面（原版 MatchFramesForScriptAsync）
+    let items = match sj_pipeline::yingshi::match_frames(&cfg, &s.models.match_shot.model, &params, &script, &path).await {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "error": e})),
+    };
+    let mut resp = export_pipei_to_files(&cfg, &s, &tools, &path, &info, items, &body, "影视解说").await;
+    if let Some(o) = resp.as_object_mut() {
+        o.insert("script".into(), json!(script));
+        o.insert("not_located".into(), json!(missed));
+        o.insert("shichang_sec".into(), json!(params.shichang_sec));
+    }
+    Json(resp)
 }
 
 async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1967,6 +2404,9 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/duanju/analyze", post(api_duanju_analyze))
         .route("/api/duanju/generate", post(api_duanju_generate))
         .route("/api/duanju/export", post(api_duanju_export))
+        .route("/api/yingshi/parse", post(api_yingshi_parse))
+        .route("/api/yingshi/chat", post(api_yingshi_chat))
+        .route("/api/yingshi/export", post(api_yingshi_export))
         .route("/api/recognize", post(api_recognize))
         .route("/api/test_fx", post(api_test_fx))
         .route("/api/ai/test", post(api_ai_test))
