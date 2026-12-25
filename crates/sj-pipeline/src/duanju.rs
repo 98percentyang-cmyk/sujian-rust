@@ -1132,3 +1132,139 @@ mod stage_tests {
         assert!(build_compress_desc("retell").contains("重述剧情"));
     }
 }
+
+// ──────────────────────────── 短剧管线总编排（对照 DuanJuJieshuo.cs GenerateAllAsync L1510-1589）────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct DuanjuOptions {
+    /// 视频多模态识别模型（空则 `qwen3.8-max-econ`）
+    pub video_model: String,
+    /// 普通 LLM 槽位模型（SendWen / 选镜头 / 开头等）
+    pub llm_model: String,
+    /// 先识别好的字幕（可选；存在时用它补画面段，并拼进识别提示词）
+    pub srt_items: Option<Vec<(f64, f64, String)>>,
+    /// 开头：None / Some("gouxue") / Some("yuanpian")
+    pub kaitou_mode: Option<String>,
+    pub need_jieshuo: bool,
+    /// 解说比例百分比
+    pub ratio_percent: i32,
+    /// 压缩程度：none/auto/30/50/80/retell
+    pub yasuo_mode: String,
+    pub lang_name: String,
+    /// 结尾成片（可选：追加一个 hua 段）
+    pub jiewei_video: Option<(String, f64)>,
+    pub jieshuo_req: Option<String>,
+    pub gouxue_dir: Option<std::path::PathBuf>,
+    /// 狗血开头随机参数（原版 Random: 画面条数 4..=8、目标高光前 3 取 1）
+    pub rand_pick: usize,
+    pub rand_gaoguang: usize,
+}
+
+impl Default for DuanjuOptions {
+    fn default() -> Self {
+        Self {
+            video_model: String::new(),
+            llm_model: String::new(),
+            srt_items: None,
+            kaitou_mode: None,
+            need_jieshuo: true,
+            ratio_percent: 80,
+            yasuo_mode: "auto".into(),
+            lang_name: "中文".into(),
+            jiewei_video: None,
+            jieshuo_req: None,
+            gouxue_dir: None,
+            rand_pick: 0,
+            rand_gaoguang: 0,
+        }
+    }
+}
+
+fn srt_text_of(items: &[(f64, f64, String)]) -> String {
+    items
+        .iter()
+        .map(|(a, b, t)| format!("{} --> {}\n{}", fmt_srt_time(*a), fmt_srt_time(*b), t))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn fmt_srt_time(sec: f64) -> String {
+    let ms = (sec.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
+}
+
+/// 原版 `GenerateAllAsync`：识别场景 → 剧情分析 → 开头（狗血/原片高光）→ 正片（解说/纯片）→ 合并结尾成片 → 重新编号。
+pub async fn run_generate_all(
+    cfg: &sj_core::Config,
+    video_path: &str,
+    api_key: &str,
+    opt: &DuanjuOptions,
+) -> Result<Vec<PipeiItem>, String> {
+    let srt_text = opt.srt_items.as_ref().filter(|v| !v.is_empty()).map(|v| srt_text_of(v));
+    let groups = recognize_scene_groups(&opt.video_model, api_key, Path::new(video_path), srt_text.as_deref())
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let scenes = match opt.srt_items.as_ref() {
+        Some(items) if !items.is_empty() => build_scenes_from_srt(items, &groups),
+        _ => build_scenes_from_groups(&groups),
+    };
+    let juqing = analyze_juqing_llm(cfg, &opt.video_model, &scenes).await?;
+    let mut kaitou_items: Vec<PipeiItem> = Vec::new();
+    match opt.kaitou_mode.as_deref().map(|s| s.trim()) {
+        Some("gouxue") | Some("狗血") => {
+            let dir = opt.gouxue_dir.clone().unwrap_or_else(|| sj_core::data_dir().join("DuanjuGouxue"));
+            let mats = load_dogblood_materials(&dir);
+            kaitou_items = generate_gouxue_kaitou_llm(cfg, &opt.llm_model, &juqing, &mats, opt.rand_pick, opt.rand_gaoguang).await?;
+        }
+        Some("yuanpian") | Some("原片素材") => {
+            kaitou_items = generate_yuanpian_kaitou_llm(cfg, &opt.llm_model, video_path, &scenes, &juqing, &opt.lang_name).await?;
+        }
+        _ => {}
+    }
+    let kaitou_wenan: String = kaitou_items
+        .iter()
+        .map(|i| i.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    let zhengpian = if opt.need_jieshuo {
+        generate_zhengpian_llm(
+            cfg,
+            &opt.llm_model,
+            video_path,
+            &scenes,
+            &juqing,
+            &kaitou_wenan,
+            opt.ratio_percent,
+            &opt.yasuo_mode,
+            &opt.lang_name,
+            opt.jieshuo_req.as_deref(),
+        )
+        .await?
+    } else {
+        build_plain_zhengpian_llm(cfg, &opt.llm_model, video_path, &scenes, &juqing, &kaitou_wenan, &opt.yasuo_mode).await?
+    };
+    let mut combined = kaitou_items;
+    combined.extend(zhengpian);
+    if let Some((jw_path, jw_dur)) = &opt.jiewei_video {
+        let d = if *jw_dur <= 0.0 { 5.0 } else { *jw_dur };
+        combined.push(PipeiItem {
+            id: 0,
+            kind: "hua".into(),
+            text: String::new(),
+            org: String::new(),
+            video_path: jw_path.clone(),
+            cover_path: String::new(),
+            sta: 0.0,
+            end: round2(d),
+            duration: round2(d),
+        });
+    }
+    if combined.is_empty() {
+        return Err("AI生成失败：没有可导出的内容，请重试。".into());
+    }
+    for (i, it) in combined.iter_mut().enumerate() {
+        it.id = i as i32 + 1;
+    }
+    Ok(combined)
+}
