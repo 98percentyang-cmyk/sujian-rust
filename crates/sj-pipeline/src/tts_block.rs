@@ -423,6 +423,73 @@ pub async fn synth_oneshot(
 /// 为什么不用整段分块：整段合成后必须按词边界硬切 PCM 再拼回句子，切点落在波形
 /// 非零点会咔哒、尾音被截断，对齐失败的句子只能补纯静音，听起来就是「一卡一卡」。
 /// 原版之所以连贯，是因为每句都是独立合成、自带自然的头尾静音。
+/// 把任意格式的配音音频归一化成 24k 单声道 wav，并裁掉首尾静音（原版 `TrimAudioSilenceAsync`），
+/// 返回裁后的真实时长（秒）。逐段配音用它把每段的真实时长交给时间轴（原版同款顺序：
+/// 先裁静音，再 GetAudioDuration，最后以真实时长进 CalculateSubSegments）。
+pub async fn finalize_clip_wav(ffmpeg: &Path, src: &Path, out: &Path) -> Result<f64> {
+    let tmp = out.with_extension("raw24.wav");
+    sj_media::transcode_audio(ffmpeg, src, &tmp, 24000).await?;
+    let buf = std::fs::read(&tmp).with_context(|| format!("读 {}", tmp.display()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let pcm = wav_pcm(&buf)?;
+    // 原版 silenceremove 阈值 -50dB ≈ 16bit 幅度 104；略放宽到 150 免削气声
+    let trimmed = trim_pcm_silence(&pcm, 150);
+    if trimmed.is_empty() {
+        bail!("配音裁静音后为空");
+    }
+    write_wav_24k(out, trimmed)?;
+    Ok(trimmed.len() as f64 / 2.0 / 24000.0)
+}
+
+/// 从原片切一段原声（保留原片对话时播原声），归一成 24k 单声道 wav，
+/// 样本数补齐/截断到精确 `dur` 秒 —— 不补齐的话音频比画面短一截，后面每段都会错位。
+pub async fn slice_original_audio(
+    ffmpeg: &Path,
+    input: &Path,
+    sta: f64,
+    dur: f64,
+    out: &Path,
+) -> Result<()> {
+    let tmp = out.with_extension("slice.wav");
+    let o = tokio::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            &format!("{sta:.3}"),
+            "-t",
+            &format!("{dur:.3}"),
+            "-i",
+        ])
+        .arg(input)
+        .args(["-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le"])
+        .arg(&tmp)
+        .output()
+        .await?;
+    if !o.status.success() {
+        bail!("切原声失败: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    let buf = std::fs::read(&tmp).with_context(|| format!("读 {}", tmp.display()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut pcm = wav_pcm(&buf)?;
+    let want = ((dur * 24000.0).round() as usize) * 2;
+    if pcm.len() > want {
+        pcm.truncate(want);
+    } else if pcm.len() < want {
+        pcm.resize(want, 0);
+    }
+    write_wav_24k(out, &pcm)?;
+    Ok(())
+}
+
+/// 写一段纯静音 wav（画面留白段占位，保证配音时间轴与画面时间轴逐样本对齐）
+pub fn write_silence_24k(out: &Path, dur: f64) -> Result<()> {
+    let n = ((dur.max(0.0) * 24000.0).round() as usize) * 2;
+    write_wav_24k(out, &vec![0u8; n])
+}
+
 /// 裁掉一段 PCM（16bit/24k/单声道）首尾的静音，保留 `KEEP` 余量避免削掉气口。
 ///
 /// 逐句请求微软时，每句返回的音频都自带前导和尾随静音（实测平均每句约 1.3s，

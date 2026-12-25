@@ -413,6 +413,15 @@ pub fn setpts_expr(blocks: &[Block], dst_total: f64, src_dur: f64, lo: f64, hi: 
             b.src_start, right, b.dst_start, b.src_start, r, dl, e
         );
     }
+    // 片头帧（第一块源区间之前的画面）不能落到 else——else 是片尾时间 dst_total，
+    // 让一帧带着 70 秒的 PTS 走到流最前面，fps 会按它把整段时间用这一帧填满（画面卡死）。
+    // 这里把片头线性映射到 [0, 第一块成片起点)（build_pieces 的首块 dst_start = 0 → 全压在 0，fps 吃掉）。
+    if let Some(f) = blocks.first() {
+        if f.src_start > 0.01 && f.dst_start >= 0.0 && f.src_len() > 1e-4 && f.dst_len() > 1e-4 {
+            let rr = (f.dst_start / f.src_start).clamp(lo, hi);
+            e = format!("if(lt(T,{:.3}),T*{:.6},{})", f.src_start, rr, e);
+        }
+    }
     format!("{e}/TB")
 }
 
@@ -470,6 +479,94 @@ impl Timeline {
         }
         s
     }
+}
+
+// ---------------------------------------------------------------- 原版直通路径（二创去重）
+
+/// 片段表里的一段：源区间 `[sta, end]`，`target` = 该段在成片里要占的时长。
+/// `target = None` 表示这段不配音（保留原声的对白 / 纯画面留白），按原速 1:1 播放。
+#[derive(Debug, Clone, Copy)]
+pub struct Piece {
+    pub sta: f64,
+    pub end: f64,
+    pub target: Option<f64>,
+}
+
+/// 原版 `ExportJianYing.CalculateSubSegments` 的三档落点，返回 `(src_start, src_end, target)`：
+///   * `0.8 ≤ rawSpeed ≤ 1.2` → 原区间直接变速到 target（rawSpeed = 源长 / target）
+///   * `rawSpeed > 1.2`（画面过多）→ 速度锁 1.0，从源区间居中裁到 target
+///   * `rawSpeed < 0.8`（画面不够）→ 先把源区间尾部延到下一片段开口前 0.1s（借停顿），
+///     重算后仍 >1.2 则居中裁，否则按新比例放慢
+pub fn plan_piece(p: &Piece, next_sta: Option<f64>) -> Option<(f64, f64, f64)> {
+    let dur = p.end - p.sta;
+    if dur <= 0.05 {
+        return None;
+    }
+    let Some(target) = p.target else {
+        // 不配音的片段：原速 1:1（原版 CalculateSubSegments 第一分支）
+        return Some((p.sta, p.end, dur));
+    };
+    let target = target.max(0.2);
+    let raw = dur / target;
+    if (0.8..=1.2).contains(&raw) {
+        return Some((p.sta, p.end, target));
+    }
+    if raw > 1.2 {
+        let a = p.sta + (dur - target) / 2.0;
+        return Some((a, a + target, target));
+    }
+    let mut e = p.end;
+    if let Some(ns) = next_sta {
+        if ns > p.end + 0.001 {
+            let cand = ns - 0.1;
+            if cand > p.end {
+                e = cand;
+            }
+        }
+    }
+    let new_src = e - p.sta;
+    let ratio = new_src / target;
+    if ratio > 1.2 {
+        let a = p.sta + (new_src - target) / 2.0;
+        Some((a, a + target, target))
+    } else {
+        Some((p.sta, e, target))
+    }
+}
+
+/// 原版直通时间轴：按片段表（原版 `PipeiListModel`）逐段算三档落点，首尾相接排进成片时间轴。
+///
+/// 与 [`build`] 的差别：这里不做「配音句 ↔ 字幕段」的对齐猜测——片段表本身就把画面、原文、
+/// 配音一一对应好了（原版数据模型就是 1:1），所以每个片段的画面区间是确定的。
+pub fn build_pieces(pieces: &[Piece], src_dur: f64) -> Option<Timeline> {
+    if pieces.len() < 2 || src_dur <= 0.1 {
+        return None;
+    }
+    let mut blocks: Vec<Block> = Vec::with_capacity(pieces.len());
+    let mut cur = 0.0f64;
+    for (i, p) in pieces.iter().enumerate() {
+        let next_sta = pieces.get(i + 1).map(|n| n.sta);
+        let Some((s0, s1, t)) = plan_piece(p, next_sta) else { continue };
+        let s0 = s0.clamp(0.0, (src_dur - 0.05).max(0.0));
+        let s1 = s1.min(src_dur);
+        if s1 - s0 < 0.05 || t <= 0.05 {
+            continue;
+        }
+        blocks.push(Block { src_start: s0, src_end: s1, dst_start: cur, dst_end: cur + t });
+        cur += t;
+    }
+    if blocks.len() < 2 {
+        return None;
+    }
+    let picked = if blocks.len() > MAX_BLOCKS { cluster(&blocks, MAX_BLOCKS) } else { blocks };
+    let dst_total = picked.last()?.dst_end;
+    // 下限 1/1.2：三档里最快只到 1.2 倍（再快已经居中裁掉，不会靠压帧硬凑）；
+    // 上限 3.0 对应最慢 1/3 倍（<0.8 的放慢档，原版也不再往下走了）
+    let expr = setpts_expr(&picked, dst_total, src_dur, 1.0 / 1.2, 3.0);
+    let src_sum: f64 = picked.iter().map(|b| b.src_len()).sum();
+    let dst_sum: f64 = picked.iter().map(|b| b.dst_len()).sum();
+    let avg = if dst_sum > 1e-6 { src_sum / dst_sum } else { 1.0 };
+    Some(Timeline { expr, blocks: picked, avg })
 }
 
 /// 对齐 + 原版三档 + 生成表达式的一步到位版本，供 task.rs 直接调用。
@@ -613,6 +710,54 @@ mod tests {
         assert!((p[0].src_len() - 0.5).abs() < 1e-6, "过量画面应收敛到配音长度，实际 {}", p[0].src_len());
         assert!((p[0].speed() - 1.0).abs() < 1e-6, "裁完必须是原速");
         assert!((p[1].src_len() - 2.0).abs() < 1e-6, "1.0 倍速的块不该被动");
+    }
+
+    /// 原版三档：0.8~1.2 直接变速、>1.2 居中裁、<0.8 借下一段开口前的停顿
+    #[test]
+    fn plan_piece_three_tiers() {
+        // 1) 段长 3.0s，配音 2.8s → raw=1.071 直接变速
+        let p = Piece { sta: 10.0, end: 13.0, target: Some(2.8) };
+        let (a, b, t) = plan_piece(&p, Some(13.0)).unwrap();
+        assert!((a - 10.0).abs() < 1e-9 && (b - 13.0).abs() < 1e-9 && (t - 2.8).abs() < 1e-9);
+        // 2) 段长 4.0s，配音 2.0s → raw=2.0 >1.2 → 居中裁到 2.0s，速度锁 1.0
+        let p = Piece { sta: 10.0, end: 14.0, target: Some(2.0) };
+        let (a, b, t) = plan_piece(&p, Some(14.0)).unwrap();
+        assert!((a - 11.0).abs() < 1e-9 && (b - a - 2.0).abs() < 1e-9);
+        assert!((t - 2.0).abs() < 1e-9, "居中裁后时长 = 配音时长，构图中心不丢");
+        // 3) 段长 2.0s，配音 3.0s → raw=0.667<0.8，下一段在 2.6 开口 → 借到 2.5 → 2.5/3.0=0.833
+        let p = Piece { sta: 10.0, end: 12.0, target: Some(3.0) };
+        let (a, b, t) = plan_piece(&p, Some(12.6)).unwrap();
+        assert!((a - 10.0).abs() < 1e-9);
+        assert!((b - 12.5).abs() < 1e-9, "应借到下一段开口前 0.1s，实际尾 {b}");
+        assert!((t - 3.0).abs() < 1e-9);
+        // 4) 没得借（下一段紧贴）→ 只能放慢，区间不变
+        let p = Piece { sta: 10.0, end: 12.0, target: Some(3.0) };
+        let (a, b, _t) = plan_piece(&p, Some(12.0)).unwrap();
+        assert!((a - 10.0).abs() < 1e-9 && (b - 12.0).abs() < 1e-9);
+        // 5) 不配音的片段原速 1:1
+        let p = Piece { sta: 20.0, end: 22.2, target: None };
+        let (a, b, t) = plan_piece(&p, Some(22.2)).unwrap();
+        assert!((a - 20.0).abs() < 1e-9 && (b - 22.2).abs() < 1e-9 && (t - 2.2).abs() < 1e-9);
+    }
+
+    /// 片段表连续铺满时：成片区间首尾相接，源区间首尾相接（不跳帧），总长 = Σ 目标时长
+    #[test]
+    fn build_pieces_is_continuous_and_sums_targets() {
+        let pieces = vec![
+            Piece { sta: 0.0, end: 4.0, target: Some(3.6) },
+            Piece { sta: 4.0, end: 6.0, target: None },
+            Piece { sta: 6.0, end: 10.0, target: Some(3.2) },
+        ];
+        let t = build_pieces(&pieces, 12.0).unwrap();
+        assert_eq!(t.blocks.len(), 3);
+        assert!((t.blocks[0].dst_start - 0.0).abs() < 1e-9);
+        for i in 1..t.blocks.len() {
+            assert!((t.blocks[i].dst_start - t.blocks[i - 1].dst_end).abs() < 1e-9, "成片区间必须连续");
+            // 居中裁的块会往前收一点（丢掉源区间头尾各一小截），但绝不能往回退到播过的画面
+            assert!(t.blocks[i].src_start >= t.blocks[i - 1].src_end - 1e-6, "源区间只能前进不能回退");
+        }
+        let total: f64 = t.blocks.iter().map(|b| b.dst_len()).sum();
+        assert!((total - (3.6 + 2.0 + 3.2)).abs() < 1e-9, "成片总长 = Σ 目标时长，实际 {total}");
     }
 
     #[test]

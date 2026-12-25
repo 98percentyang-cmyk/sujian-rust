@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use sj_media::{ComposeSpec, Encoder, MediaInfo, Segment};
 
+pub mod clips;
 pub mod cover;
 pub mod task;
 pub mod timeline;

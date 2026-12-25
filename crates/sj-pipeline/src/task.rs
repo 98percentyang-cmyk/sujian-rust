@@ -624,6 +624,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     // 这一份留作「画面逐句映射」的锚点：新句子按字符位置回落到原片段，取它的 start 当画面起点。
     let mut asr_segs: Vec<Segment> = Vec::new();
     let mut voice_wav: Option<PathBuf> = None;
+    // 原版二创片段表（P2.5 归类 → P3 文案 → P4 配音后每段都有目标时长），P6 逐段映射用
+    let mut pieces: Vec<crate::timeline::Piece> = Vec::new();
+    // 配音轨总长（= Σ 各段目标时长，与成片时间轴总长一致）
+    let mut voice_total: f64 = 0.0;
     let mut bgm_path: Option<PathBuf> = None;
     let mut title = String::new();
 
@@ -663,272 +667,313 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             timed("P2 字幕识别", t, &format!("{} 段 · {engine}", segments.len()));
         }
 
-        // ---- P3 文案
+// ---- P2.5 片段归类（原版 QuChongJianYing.RunAnalysisAsync）
+        // 把逐条字幕按语义合并成「片段」并标类型；片段间隔 >1.5s 补 hua 画面段 →
+        // 片段表连续覆盖整条视频，每段画面 ↔ 每段文案 ↔ 每段配音 一一对应（原版的数据模型）。
+        let mut clips: Vec<crate::clips::Clip> = Vec::new();
+        if !asr_segs.is_empty() {
+            ctx.stage("P2.5 片段归类", 0.0);
+            ctx.check()?;
+            let t = Instant::now();
+            let model = ctx.cfg.llm_model.clone();
+            let (cs, cnote, ai_ok) = crate::clips::classify_clips(ctx.cfg, &model, &asr_segs).await;
+            if ai_ok {
+                ctx.log("INFO", &format!("片段归类：{cnote}"));
+            } else {
+                ctx.log("WARN", &format!("片段归类：{cnote}"));
+            }
+            clips = cs;
+            timed("P2.5 片段归类", t, &cnote);
+        }
+
+        // ---- P3 文案（原版 GenerateRewriteAsync：整篇一次批量改写 + 区间字数，随后审核）
         let t = Instant::now();
         let mode = task.rewrite_mode();
         let mut note3 = "沿用原文本".to_string();
-        // 段级文案：一句对一段，长度与 `asr_segs` 一致。这是原版的做法——文案按片段配额生成，
-        // 「配音时长 / 画面时长」在进画面阶段之前就被限定在 0.8~1.2，画面只需要微调。
-        let mut seg_lines: Vec<String> = Vec::new();
-        if !script.is_empty() && asr_segs.len() >= 2 {
+        let cps = crate::clips::clip_cps(task.speed);
+        if !clips.is_empty() {
             ctx.stage("P3 文案", 0.0);
             ctx.check()?;
+            ctx.log(
+                "INFO",
+                &format!(
+                    "文案口径：配音语速标定 {:.2} 字/秒（{:.2} × 界面语速 {:.2}）；解说段字数区间 = 原文长度 ×0.8~1.2，其余段 = 段时长 × 语速 ×0.8~1.2（下限 10 字）",
+                    cps,
+                    crate::clips::TTS_CPS_1X,
+                    task.speed
+                ),
+            );
             if mode == "off" {
-                // 不改写时也保持一段一句，否则句数与段数不一致，逐句映射只能靠字符比例猜位置
-                seg_lines = asr_segs.iter().map(|s| s.text.trim().to_string()).collect();
-                note3 = format!("不改写 · 一段一句沿用原字幕（{} 段）", seg_lines.len());
+                for c in clips.iter_mut() {
+                    if crate::clips::need_narration(c, task.keep_original) {
+                        c.kind = crate::clips::ClipKind::Narration;
+                        c.text = c.orig.trim().to_string();
+                    }
+                }
+                note3 = format!("不改写 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
             } else {
                 let model = ctx.cfg.llm_model.clone();
-                match rewrite_segmentwise(ctx.cfg, &model, &asr_segs, mode, job.style(), &task.language_code).await {
-                    Ok(v) => {
-                        let total: usize = v.iter().map(|s| spoken_len(s)).sum();
-                        let want: usize = asr_segs.iter().map(|s| quota_chars((s.end - s.start).max(0.1))).sum();
-                        note3 = format!(
-                            "{}·段级配额 · {} 段 / {} 字（配额 {} 字，每秒 {:.0} 字，一句对一段）",
-                            mode,
-                            v.len(),
-                            total,
-                            want,
-                            QUOTA_CPS
-                        );
-                        seg_lines = v;
-                    }
-                    Err(e) => {
-                        ctx.log("WARN", &format!("段级配额改写失败，回退整篇改写：{e:#}"));
-                        match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style()).await {
-                            Ok(txt) => {
-                                note3 = format!("{}·整篇回退：{} 字 → {} 字", mode, script.chars().count(), txt.chars().count());
-                                script = txt;
-                            }
-                            Err(e2) => {
-                                if mode == "deep" {
-                                    return Err(e2.context("深度改写失败（该模式要求文案必须生成成功）"));
-                                }
-                                ctx.log("WARN", &format!("整篇改写也失败，沿用原文本：{e2:#}"));
+                match crate::clips::rewrite_clips(ctx.cfg, &model, &mut clips, &task.language_code, task.keep_original, cps).await {
+                    Ok(r) => {
+                        ctx.log("INFO", &format!("批量文案：{}", r.note));
+                        if !r.script.is_empty() {
+                            script = r.script.clone();
+                        }
+                        // 逐段明细：核验每段写了什么、字数落没落在区间里
+                        for (i, c) in clips.iter().enumerate() {
+                            if c.dubbed() {
+                                let (mn, mx) = crate::clips::quota_range(c, task.keep_original, cps);
+                                ctx.log(
+                                    "INFO",
+                                    &format!(
+                                        "  文案 #{} [{:.2}-{:.2}s {:.2}s] 原 {} 字 → 新 {} 字（区间 {}~{}） {}",
+                                        i + 1,
+                                        c.sta,
+                                        c.end,
+                                        c.dur(),
+                                        crate::clips::full_len(c.orig.trim()),
+                                        crate::clips::spoken_len(&c.text),
+                                        mn,
+                                        mx,
+                                        c.text
+                                    ),
+                                );
+                            } else if c.kind == crate::clips::ClipKind::Picture {
+                                ctx.log("INFO", &format!("  画面 #{} [{:.2}-{:.2}s {:.2}s] 纯画面留白（不配音）", i + 1, c.sta, c.end, c.dur()));
+                            } else {
+                                ctx.log("INFO", &format!("  对白 #{} [{:.2}-{:.2}s {:.2}s] 保留原声：{}", i + 1, c.sta, c.end, c.dur(), c.orig));
                             }
                         }
+                        // 字数审核（原版 AuditGaixieNarrationAsync）
+                        let na = crate::clips::audit_clips(ctx.cfg, &model, &mut clips, cps, &task.language_code).await;
+                        ctx.log("INFO", &format!("{na}"));
+                        if na.contains("送重写") {
+                            script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.clone()).collect::<Vec<_>>().join("");
+                            for (i, c) in clips.iter().enumerate() {
+                                if !c.dubbed() {
+                                    continue;
+                                }
+                                let (mn, mx) = crate::clips::quota_range(c, task.keep_original, cps);
+                                ctx.log(
+                                    "INFO",
+                                    &format!("  文案 #{} [审核后] {} 字（区间 {}~{}） {}", i + 1, crate::clips::spoken_len(&c.text), mn, mx, c.text),
+                                );
+                            }
+                        }
+                        note3 = format!("{} · {} 段（需配音 {} 段）", r.note, clips.len(), clips.iter().filter(|c| c.dubbed()).count());
+                    }
+                    Err(e) => {
+                        if mode == "deep" {
+                            return Err(e.context("深度改写失败（该模式要求文案必须生成成功）"));
+                        }
+                        // 批量文案失败：退回原文照配，并在日志与阶段备注里写明（不静默）
+                        ctx.log("WARN", &format!("批量文案失败，退回原文照读：{e:#}"));
+                        for c in clips.iter_mut() {
+                            if crate::clips::need_narration(c, task.keep_original) {
+                                c.kind = crate::clips::ClipKind::Narration;
+                                c.text = c.orig.trim().to_string();
+                            }
+                        }
+                        script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.clone()).collect::<Vec<_>>().join("");
+                        note3 = format!("批量文案失败·退回原文({} 段)", clips.len());
                     }
                 }
-                if !seg_lines.is_empty() {
-                    script = seg_lines.join("");
-                }
             }
-        } else if mode != "off" && !script.is_empty() {
-            ctx.stage("P3 文案", 0.0);
-            ctx.check()?;
-            let model = ctx.cfg.llm_model.clone();
-            match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style()).await {
-                Ok(txt) => {
-                    note3 = format!("{}：{} 字 → {} 字", mode, script.chars().count(), txt.chars().count());
-                    script = txt;
-                }
-                Err(e) => {
-                    if mode == "deep" {
-                        return Err(e.context("深度改写失败（该模式要求文案必须生成成功）"));
-                    }
-                    ctx.log("WARN", &format!("文案改写失败，沿用原文本：{e}"));
-                }
-            }
-        } else if mode == "off" {
-            note3 = "不改写文案（原样使用）".into();
         }
         timed("P3 文案", t, &note3);
 
-        // ---- P4 逐句配音
+        // ---- P4 逐段配音（原版 DubAllAsync / DubOneItemAsync / TrimAudioSilenceAsync）
         ctx.stage("P4 配音", 0.0);
         ctx.check()?;
         let t = Instant::now();
         let max_chars = job.jianying.max_chars();
-        // 段级文案就按段切句（一句对一段）；只有整篇回退时才按标点切
-        let lines = if !seg_lines.is_empty() { seg_lines.clone() } else { split_lines(&script, max_chars) };
         let mut note4 = "跳过（无文案或未配置配音）".to_string();
         let kind = job.voice_kind();
-        let tts_ready = if lines.is_empty() {
+        let dub_ids: Vec<usize> = clips.iter().enumerate().filter(|(_, c)| c.dubbed()).map(|(i, _)| i).collect();
+        let tts_ready = if dub_ids.is_empty() {
             false
         } else {
             match kind {
                 "edge" => true,
-                "volcano" => {
-                    !job.volcano_tts_app_id.trim().is_empty() && !job.volcano_tts_token.trim().is_empty()
-                }
-                _ => {
-                    !ctx.cfg.voice_ref_wav.trim().is_empty() && Path::new(&ctx.cfg.voice_ref_wav).is_file()
-                }
+                "volcano" => !job.volcano_tts_app_id.trim().is_empty() && !job.volcano_tts_token.trim().is_empty(),
+                _ => !ctx.cfg.voice_ref_wav.trim().is_empty() && Path::new(&ctx.cfg.voice_ref_wav).is_file(),
             }
         };
         if tts_ready {
-            ctx.log("INFO", &format!("配音方式：{}（{}）", task.voice_platform, task.voice_name));
-            let mut parts: Vec<(usize, PathBuf, f64)> = Vec::new();
+            ctx.log(
+                "INFO",
+                &format!("配音方式：{}（{}）· 语速 {} · 逐段独立合成 + 裁首尾静音", task.voice_platform, task.voice_name, task.speed),
+            );
             let edge = sj_ai::EdgeTts {
                 voice: task.voice_code.clone(),
                 rate: task.speed.max(0.1),
                 pitch: task.pitch,
                 volume: task.volume,
             };
-
-            // 微软配音优先走「分段并行合成」：按句子聚成约 300 字一段、段内句间插 <break>、
-            // 8 路并行请求，各段音频按段序直接拼 PCM（接点数 = 段数-1），字幕按段内对齐再叠加段偏移。
-            // 注意：微软单次合成有 10 分钟音频硬上限（实测截断在 600.000s），整段一次请求不可用，
-            // 因此这里是首选而非回退。失败依次回退「逐句并发」→「逐句串行」。
-            let mut block_done = false;
-            if kind == "edge" {
-                // 原版 `endPaddingMs`（默认 500）= 每句说完后再留一段空白，画面因此有余量按接近
-                // 原速走、不用数倍速扫过。要精确插到句末，只能逐句合成：分段合成的段内是连续波形，
-                // 中途切一刀会咔哒（已实测）。所以有留白时走逐句并发，没留白时走分段并行（握手更少）。
-                // 句间停顿不靠 SSML <break>（readaloud 端点会拒绝该 SSML、返回空音频），
-                // 而是直接往 PCM 里补等长静音，时间轴与音频同源推进。
-                let pad_ms = job.jianying.end_padding_ms;
-                let mut got = if pad_ms > 0 {
-                    match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg, pad_ms).await {
-                        Ok(o) => Some(o),
-                        Err(e) => {
-                            ctx.log("WARN", &format!("逐句并发(含留白)失败，回退分段并行：{e:#}"));
-                            match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, 0, 300).await {
-                                Ok(o) => Some(o),
-                                Err(e2) => {
-                                    ctx.log("WARN", &format!("分段并行失败，回退逐句串行：{e2:#}"));
-                                    None
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, 0, 300).await {
-                        Ok(o) => Some(o),
-                        Err(e) => {
-                            ctx.log("WARN", &format!("分段并行失败，回退逐句并发：{e:#}"));
-                            match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg, 0).await {
-                                Ok(o) => Some(o),
-                                Err(e2) => {
-                                    ctx.log("WARN", &format!("逐句并发失败，回退逐句串行：{e2:#}"));
-                                    None
-                                }
-                            }
-                        }
-                    }
-                };
-                if let Some(o) = got.take() {
-                    for d in &o.detail {
-                        ctx.log("INFO", d);
-                    }
-                    segments = o.segments;
-                    voice_wav = Some(o.voice_wav);
-                    note4 = o.note;
-                    block_done = true;
-                }
-            }
-
-            for (i, line) in lines.iter().enumerate() {
-                if block_done {
+            let v_app = job.volcano_tts_app_id.clone();
+            let v_tok = job.volcano_tts_token.clone();
+            let v_clu = if job.volcano_cluster.trim().is_empty() {
+                "volcano_tts".to_string()
+            } else {
+                job.volcano_cluster.clone()
+            };
+            let v_code = task.voice_code.clone();
+            let cosy_url = ctx.cfg.cosyvoice_url.clone();
+            let cosy_ref = ctx.cfg.voice_ref_wav.clone();
+            let cosy_pt = ctx.cfg.voice_prompt_text.clone();
+            let speed = task.speed;
+            let pitch = task.pitch;
+            let volume = task.volume;
+            // 并发合成：原版是 2 路 SemaphoreSlim；在线合成每段一次 TLS 握手，6 路足够稳又快一倍
+            const DUB_CONC: usize = 6;
+            let mut done = 0usize;
+            for round in 0..2 {
+                let todo: Vec<usize> = dub_ids.iter().copied().filter(|&i| clips[i].audio.is_none()).collect();
+                if todo.is_empty() {
                     break;
                 }
-                if ctx.cancelled() {
-                    bail!("任务已取消");
+                if round > 0 {
+                    ctx.log("WARN", &format!("配音补跑 {} 段（上一轮失败）", todo.len()));
                 }
-                let p = work.join(format!("v{:04}.wav", i));
-                let mut ok = false;
-                let mut err_msg = String::new();
-                match kind {
-                    "edge" => {
-                        match sj_ai::edge_tts(&edge, line).await {
-                            Ok(mp3) => {
-                                let mp3p = work.join(format!("v{:04}.mp3", i));
-                                if tokio::fs::write(&mp3p, &mp3).await.is_ok() {
-                                    match sj_media::transcode_audio(&ctx.tools.ffmpeg, &mp3p, &p, 24000).await {
-                                        Ok(()) => ok = true,
-                                        Err(e) => err_msg = format!("{e}"),
+                for chunk in todo.chunks(DUB_CONC) {
+                    ctx.check()?;
+                    let mut handles = Vec::with_capacity(chunk.len());
+                    for &i in chunk {
+                        let text = clips[i].text.clone();
+                        let wav = work.join(format!("v{:04}.wav", i));
+                        let src = work.join(format!("v{:04}.src", i));
+                        let ff = ctx.tools.ffmpeg.clone();
+                        let edge2 = edge.clone();
+                        let kind_s = kind.to_string();
+                        let (a_app, a_tok, a_clu, a_code) = (v_app.clone(), v_tok.clone(), v_clu.clone(), v_code.clone());
+                        let (c_url, c_ref, c_pt) = (cosy_url.clone(), cosy_ref.clone(), cosy_pt.clone());
+                        handles.push(tokio::spawn(async move {
+                            let t0 = Instant::now();
+                            let r: Result<f64> = async {
+                                let bytes = match kind_s.as_str() {
+                                    "edge" => sj_ai::edge_tts(&edge2, &text).await?,
+                                    "volcano" => {
+                                        let vt = sj_ai::VolcanoTts {
+                                            app_id: a_app,
+                                            token: a_tok,
+                                            cluster: a_clu,
+                                            voice_type: a_code,
+                                            speed,
+                                            pitch,
+                                            volume,
+                                            encoding: "wav".into(),
+                                        };
+                                        sj_ai::volcano_tts(&vt, &text).await?
                                     }
-                                }
-                                let _ = tokio::fs::remove_file(&mp3p).await;
+                                    _ => sj_ai::tts(&c_url, &text, &c_ref, &c_pt, speed).await?,
+                                };
+                                tokio::fs::write(&src, &bytes).await.with_context(|| format!("写 {}", src.display()))?;
+                                let d = crate::tts_block::finalize_clip_wav(&ff, &src, &wav).await;
+                                let _ = tokio::fs::remove_file(&src).await;
+                                d
                             }
-                            Err(e) => err_msg = format!("{e}"),
-                        }
+                            .await;
+                            (i, r, t0.elapsed().as_secs_f64())
+                        }));
                     }
-                    "volcano" => {
-                        let vt = sj_ai::VolcanoTts {
-                            app_id: job.volcano_tts_app_id.clone(),
-                            token: job.volcano_tts_token.clone(),
-                            cluster: if job.volcano_cluster.trim().is_empty() {
-                                "volcano_tts".into()
-                            } else {
-                                job.volcano_cluster.clone()
-                            },
-                            voice_type: task.voice_code.clone(),
-                            speed: task.speed,
-                            pitch: task.pitch,
-                            volume: task.volume,
-                            encoding: "wav".into(),
-                        };
-                        match sj_ai::volcano_tts(&vt, line).await {
-                            Ok(bytes) => {
-                                if tokio::fs::write(&p, &bytes).await.is_ok() {
-                                    ok = true;
-                                }
+                    for h in handles {
+                        let (i, r, cost) = h.await.context("配音任务异常退出")?;
+                        done += 1;
+                        match r {
+                            Ok(d) => {
+                                clips[i].audio = Some(work.join(format!("v{:04}.wav", i)));
+                                clips[i].audio_dur = d;
+                                let c = &clips[i];
+                                ctx.log(
+                                    "INFO",
+                                    &format!(
+                                        "  配音 #{} [{:.2}-{:.2}s {:.2}s] {} 字 → {:.2}s（合成 {:.1}s，源/配 倍速 {:.3}）",
+                                        i + 1,
+                                        c.sta,
+                                        c.end,
+                                        c.dur(),
+                                        crate::clips::spoken_len(&c.text),
+                                        d,
+                                        cost,
+                                        c.dur() / d.max(0.05)
+                                    ),
+                                );
                             }
-                            Err(e) => err_msg = format!("{e}"),
-                        }
-                    }
-                    _ => {
-                        match sj_ai::tts(&ctx.cfg.cosyvoice_url, line, &ctx.cfg.voice_ref_wav, &ctx.cfg.voice_prompt_text, task.speed).await {
-                            Ok(bytes) => {
-                                if tokio::fs::write(&p, &bytes).await.is_ok() {
-                                    ok = true;
-                                }
+                            Err(e) => {
+                                ctx.log("WARN", &format!("  配音 #{} 失败：{e:#}", i + 1));
                             }
-                            Err(e) => err_msg = format!("{e}"),
                         }
+                        ctx.stage("P4 配音", (done as f32 / dub_ids.len().max(1) as f32).min(0.99));
                     }
                 }
-                if ok {
-                    // 真实时长：逐句探测，用于精确时间轴
-                    let d = sj_media::probe(&ctx.tools.ffprobe, &p).map(|m| m.duration).unwrap_or_else(|_| sj_core::estimate_seconds(line));
-                    parts.push((i, p, d));
-                } else {
-                    // 写盘失败等静默路径也要留痕，否则成片缺句却查不到原因
-                    let why = if err_msg.is_empty() { "音频写入磁盘失败".to_string() } else { err_msg };
-                    ctx.log("WARN", &format!("第 {} 句配音失败：{why}", i + 1));
-                }
-                ctx.stage("P4 配音", (i as f32 + 1.0) / lines.len() as f32);
             }
-            if block_done {
-                // 整段路径已产出 voice.wav 与 segments
-            } else if !parts.is_empty() {
-                let list = work.join("voice_list.txt");
-                let pad = job.jianying.end_padding_ms as f64 / 1000.0;
-                // 留白必须真的进到音频里：只推进时间轴不补静音，后面每句都会越错越远
-                let silence_p = work.join("silence.wav");
-                let mut has_silence = false;
-                if pad > 0.001 {
-                    let samples = ((pad * 24000.0).round() as usize) * 2;
-                    has_silence = crate::tts_block::write_wav_24k(&silence_p, &vec![0u8; samples]).is_ok();
+            let failed: Vec<usize> = dub_ids.iter().copied().filter(|&i| clips[i].audio.is_none()).collect();
+            if !failed.is_empty() {
+                // 原版 DubVerifyHelper 重试后仍失败会终止本次创作；这里同样不静默放行（缺段会让时间轴错位）
+                let ids: Vec<String> = failed.iter().map(|i| format!("#{}", i + 1)).collect();
+                bail!("配音失败：{} 段（{}）重试后仍未成功，终止本次创作", failed.len(), ids.join("、"));
+            }
+            ctx.log("INFO", &format!("逐段配音完成：{} 段，耗时 {:.1}s", dub_ids.len(), t.elapsed().as_secs_f64()));
+
+            // 组装配音轨 + 字幕段 + 时间轴片段表（原版 ConvertToPipeiJson → BuildDraftContent）
+            //   解说段 → 配音真实时长；对白段（保留原片）→ 原声切片；画面段 → 静音；
+            //   每段「目标时长」随后交给 timeline::build_pieces 做原版三档变速。
+            let mut out_segments: Vec<Segment> = Vec::new();
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut cursor = 0.0f64;
+            for (i, c) in clips.iter().enumerate() {
+                let dubbed = c.dubbed() && c.audio.is_some();
+                let target = if dubbed { c.audio_dur.max(0.2) } else { c.dur() };
+                if dubbed {
+                    out_segments.extend(crate::clips::subtitle_segments(&c.text, cursor, target, max_chars));
+                } else if c.kind == crate::clips::ClipKind::Dialogue && !c.orig.trim().is_empty() {
+                    out_segments.extend(crate::clips::subtitle_segments(&c.orig, cursor, target, max_chars));
                 }
-                let mut c = String::new();
-                for (_, p, _) in &parts {
-                    c.push_str(&format!("file '{}'\n", p.to_string_lossy().replace('\\', "/")));
-                    if has_silence {
-                        c.push_str(&format!("file '{}'\n", silence_p.to_string_lossy().replace('\\', "/")));
-                    }
-                }
-                tokio::fs::write(&list, c).await.ok();
-                let out = work.join("voice.wav");
-                if sj_media::concat_videos(&ctx.tools.ffmpeg, &list, &out).await.is_ok() {
-                    // 用真实时长重建时间轴（不再平均分配）
-                    let mut cur = 0.0f64;
-                    let mut segs = Vec::new();
-                    for (li, _p, d) in parts.iter() {
-                        let text = lines.get(*li).cloned().unwrap_or_default();
-                        if text.is_empty() {
-                            continue;
+                let item_wav = work.join(format!("clip_{:04}.wav", i));
+                if dubbed {
+                    files.push(c.audio.clone().unwrap());
+                } else if c.kind == crate::clips::ClipKind::Dialogue {
+                    match crate::tts_block::slice_original_audio(&ctx.tools.ffmpeg, input, c.sta, target, &item_wav).await {
+                        Ok(()) => files.push(item_wav.clone()),
+                        Err(e) => {
+                            ctx.log("WARN", &format!("原声切片失败（#{}），该段改静音：{e:#}", i + 1));
+                            crate::tts_block::write_silence_24k(&item_wav, target)?;
+                            files.push(item_wav.clone());
                         }
-                        segs.push(Segment { start: cur, end: cur + *d, text });
-                        cur += *d + pad;
                     }
-                    segments = segs;
-                    voice_wav = Some(out);
-                    note4 = format!("{} 句 · 配音 {:.1}s", parts.len(), cur);
+                } else {
+                    crate::tts_block::write_silence_24k(&item_wav, target)?;
+                    files.push(item_wav.clone());
                 }
-            } else {
-                note4 = "全部失败，沿用原音轨".into();
+                pieces.push(crate::timeline::Piece { sta: c.sta, end: c.end, target: Some(target) });
+                cursor += target;
+            }
+            let list = work.join("voice_list.txt");
+            let mut cbuf = String::new();
+            for f in &files {
+                cbuf.push_str(&format!("file '{}'\n", f.to_string_lossy().replace('\\', "/")));
+            }
+            tokio::fs::write(&list, cbuf).await.ok();
+            let out = work.join("voice.wav");
+            match sj_media::concat_videos(&ctx.tools.ffmpeg, &list, &out).await {
+                Ok(()) => {
+                    voice_wav = Some(out);
+                    voice_total = cursor;
+                    segments = out_segments;
+                    note4 = format!(
+                        "{} 段配音（+{} 段原声/留白）· 配音轨 {:.1}s ↔ 原片 {:.1}s",
+                        dub_ids.len(),
+                        clips.len() - dub_ids.len(),
+                        cursor,
+                        info.duration
+                    );
+                    ctx.log("INFO", &format!("配音轨组装：{} 个音频块 → voice.wav（{:.2}s）", files.len(), cursor));
+                }
+                Err(e) => {
+                    ctx.log("WARN", &format!("配音轨拼接失败，沿用原音轨：{e:#}"));
+                    pieces.clear();
+                    voice_total = 0.0;
+                }
             }
         }
         timed("P4 配音", t, &note4);
@@ -987,61 +1032,109 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     } else {
         None
     };
-    // 配音比画面短时，成片按配音长度封口：-shortest 对 filter_complex 输出不可靠，
-    // 实测会留下几十秒没人声的干画面，所以这里算出配音时长显式给 -t。
-    let voice_dur = voice_wav.as_ref().and_then(|v| {
-        std::fs::metadata(v).ok().map(|m| (m.len().saturating_sub(44)) as f64 / 48000.0)
-    });
-    // 配音比画面短时按配音长度封口；keep_original 是「保留原片对话」的开关，
-    // 与是否裁剪画面无关（默认值 true 曾导致裁剪永远不生效）。
-    // 逐句画面映射：把每个配音句对回原片对应的那段画面，按各自「源时长 / 配音时长」变速后
-    // 首尾相接（对应原版 ExportJianYing.CalculateSubSegments 的做法）。画面逐句跟着语音走，
-    // 成片总长 = 配音总长，不再需要「整片铺完之后把尾巴切掉」那种粗暴封口。
+// 配音轨总长：P4 组装时已按片段目标时长累加（voice_total），不再靠文件大小反推
+    // （concat 出来的 wav 头长度不固定，44 字节假设会偏几毫秒；拿不到才退回文件尺寸估算）。
+    let voice_dur = if voice_total > 0.1 {
+        Some(voice_total)
+    } else {
+        voice_wav.as_ref().and_then(|v| {
+            std::fs::metadata(v).ok().map(|m| (m.len().saturating_sub(44)) as f64 / 48000.0)
+        })
+    };
+    // 逐段画面映射（原版 ExportJianYing.CalculateSubSegments）：
+    // 片段表里每段都有「源区间 + 目标时长」，按原版三档（0.8~1.2 变速 / >1.2 居中裁 / <0.8 借停顿放慢）
+    // 逐段落点后首尾相接 —— 成片总长 = Σ 目标时长，画面与配音天然同长，不再整片裁尾。
     let timeline = if job.decode_gpu {
         // setpts/fps 是 CPU 滤镜，GPU 解码时帧还在显存里接不上去；宁可退化成整片铺，
-        // 也不能让日志说"已逐句映射"而实际没映射（静默不一致比慢更糟）。
+        // 也不能让日志说"已逐段映射"而实际没映射（静默不一致比慢更糟）。
         if voice_wav.is_some() {
-            ctx.log("WARN", "开启 GPU 解码时不支持逐句画面映射，本片退回整片铺（关闭 GPU 解码即可启用）");
+            ctx.log("WARN", "开启 GPU 解码时不支持逐段画面映射，本片退回整片铺（关闭 GPU 解码即可启用）");
         }
         None
-    } else if voice_wav.is_some() && asr_segs.len() >= 2 && segments.len() >= 2 {
-        match crate::timeline::build(&asr_segs, &segments, info.duration) {
+    } else if voice_wav.is_some() && pieces.len() >= 2 {
+        match crate::timeline::build_pieces(&pieces, info.duration) {
             Some(tl) => {
-                let (smin, p50, smax, slow, fast) = tl.speed_stats();
+                let (smin, p50, smax, _, _) = tl.speed_stats();
+                let dst_total = tl.blocks.last().map(|b| b.dst_end).unwrap_or(0.0);
+                let mut n_speed = 0usize;
+                let mut n_cut = 0usize;
+                let mut n_slow = 0usize;
+                let mut n_raw = 0usize;
+                for p in &pieces {
+                    match p.target {
+                        None => {}
+                        Some(t) => {
+                            let raw = (p.end - p.sta) / t.max(0.05);
+                            if raw > 1.2 {
+                                n_cut += 1;
+                            } else if raw < 0.8 {
+                                n_slow += 1;
+                            } else {
+                                n_speed += 1;
+                            }
+                            n_raw += 1;
+                        }
+                    }
+                }
                 ctx.log(
                     "INFO",
                     &format!(
-                        "画面逐句映射：{} 句配音 ↔ {} 段原片字幕 → {} 个变速块，平均 {:.3} 倍速（原片 {:.2}s → 成片 {:.2}s）",
+                        "画面逐段映射：{} 个片段（配音 {} 段 / 字幕 {} 块）→ {} 个时间轴块，平均 {:.3} 倍速（原片 {:.2}s → 成片 {:.2}s）",
+                        pieces.len(),
+                        n_raw,
                         segments.len(),
-                        asr_segs.len(),
                         tl.blocks.len(),
                         tl.avg,
                         info.duration,
-                        voice_dur.unwrap_or(0.0)
+                        dst_total
                     ),
                 );
-                // 变速分布是流畅度的直接指标：>1.5 的画面过多才居中裁（裁会让段间断开），
-                // 其余以 1.0~1.5 连续加速走完，画面不断档；<0.8 只能放慢，越多重复帧越顿
                 ctx.log(
                     "INFO",
                     &format!(
-                        "变速分布：最慢 {:.3} / 中位 {:.3} / 最快 {:.3}；画面不足需放慢(<0.8)的块 {} 个，画面过多需居中裁(>1.5){} 个",
-                        smin, p50, smax, slow, fast
+                        "原版三档：直接变速 {} 段 · 居中裁(>1.2→原速) {} 段 · 放慢/借停顿(<0.8) {} 段；实际倍速 最慢 {:.3} / 中位 {:.3} / 最快 {:.3}",
+                        n_speed, n_cut, n_slow, smin, p50, smax
                     ),
                 );
-                ctx.log(
-                    "INFO",
-                    &format!("映射表达式 {} 字符（ffmpeg 解析上限实测 90 块，超了会退化成聚类后的大段）", tl.expr.len()),
-                );
+                ctx.log("INFO", &format!("映射表达式 {} 字符（ffmpeg 表达式上限实测约 90 块，超了会聚成粗块）", tl.expr.len()));
                 // 落盘对齐表，方便拿具体数字核验画面切点对不对
                 let tsv = work.join("align.tsv");
-                if std::fs::write(&tsv, tl.to_tsv(&asr_segs, &segments)).is_ok() {
+                let mut s = String::new();
+                s.push_str("# 片段表（源区间 + 目标时长）\nidx\tsta\tend\ttarget\n");
+                for (i, p) in pieces.iter().enumerate() {
+                    s.push_str(&format!(
+                        "{}\t{:.3}\t{:.3}\t{}\n",
+                        i,
+                        p.sta,
+                        p.end,
+                        p.target.map(|t| format!("{t:.3}")).unwrap_or_else(|| "原速".into())
+                    ));
+                }
+                s.push_str("# 时间轴块\nidx\tsrc_start\tsrc_end\tsrc_len\tdst_start\tdst_end\tdst_len\tspeed\n");
+                for (i, b) in tl.blocks.iter().enumerate() {
+                    s.push_str(&format!(
+                        "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+                        i,
+                        b.src_start,
+                        b.src_end,
+                        b.src_len(),
+                        b.dst_start,
+                        b.dst_end,
+                        b.dst_len(),
+                        b.speed()
+                    ));
+                }
+                s.push_str("# 字幕段（成片时间轴）\nidx\tstart\tend\ttext\n");
+                for (i, sg) in segments.iter().enumerate() {
+                    s.push_str(&format!("{}\t{:.3}\t{:.3}\t{}\n", i, sg.start, sg.end, sg.text));
+                }
+                if std::fs::write(&tsv, s).is_ok() {
                     ctx.log("INFO", &format!("对齐表已写：{}", tsv.display()));
                 }
                 Some(tl.expr)
             }
             None => {
-                ctx.log("WARN", "画面逐句映射不可用（对齐块不足 2 个），本片退回整片铺");
+                ctx.log("WARN", "画面逐段映射不可用（有效块不足 2 个），本片退回整片铺");
                 None
             }
         }
@@ -1055,7 +1148,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     match (&timeline, cut_at) {
         (Some(_), _) => ctx.log(
             "INFO",
-            "画面收尾：逐句映射后画面长度由配音决定，末帧与最后一句配音同时结束（不再整体裁尾）",
+            "画面收尾：逐段映射后成片长度 = Σ 片段目标时长，末帧与最后一段配音同时结束（不再整体裁尾）",
         ),
         (None, Some(t)) => ctx.log(
             "INFO",
