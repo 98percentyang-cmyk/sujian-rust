@@ -21,3 +21,14 @@ pub const REWRITE_MODE_SIMPLE: &str = include_str!("../prompts/RewriteModeSimple
 pub const REWRITE_MODE_DEEP: &str = include_str!("../prompts/RewriteModeDeep.txt");
 pub const ZHICHU_KEEP_ORIGINAL_INSTR: &str = include_str!("../prompts/KeepOriginalInstruction.txt");
 pub const ZHICHU_FULL_REWRITE_INSTR: &str = include_str!("../prompts/FullRewriteInstruction.txt");
+
+// ── 短剧/影视深度能力（原版 `DuanjuPrompts.cs` 9 条常量逐字提取，落盘 `prompts/duanju/*.txt`）──
+pub const DUANJU_VIDEO_FENXI: &str = include_str!("../prompts/duanju/DuanJuVideoFenxi.txt");
+pub const DUANJU_FENXI_JUQING: &str = include_str!("../prompts/duanju/DuanjuFenxiJuqing.txt");
+pub const DUANJU_GOUXUE_KAITOU: &str = include_str!("../prompts/duanju/DuanjuGouXueKaitou.txt");
+pub const DUANJU_KAITOU_GAOGUANG: &str = include_str!("../prompts/duanju/DuanjuKaitouGaoguang.txt");
+pub const DUANJU_RANJIAN: &str = include_str!("../prompts/duanju/DuanjuRanjian.txt");
+pub const DUANJU_SEND_WEN: &str = include_str!("../prompts/duanju/DuanjuSendWen.txt");
+pub const DUANJU_SHENHE_WENAN: &str = include_str!("../prompts/duanju/DuanjuShenheWenan.txt");
+pub const DUANJU_SHENHE_WENAN1: &str = include_str!("../prompts/duanju/DuanjuShenheWenan1.txt");
+pub const DUANJU_XUANZE_JINGTOU: &str = include_str!("../prompts/duanju/DuanjuXuanzeJingtou.txt");
