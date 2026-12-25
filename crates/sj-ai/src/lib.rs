@@ -1717,3 +1717,139 @@ pub async fn volcano_asr(cfg: &VolcanoAsrCfg, audio: &Path) -> Result<AsrOut> {
     }
     Ok(AsrOut { language: "zh".into(), segments })
 }
+
+// ──────────────────────────── 视频多模态分析（原版 Api.Fcuntion_FenxiFile 链路）────────────────────────────
+
+/// 原版 `Api.JikeUploadFile`：通用 multipart 上传，返回公网 URL。
+pub async fn jike_upload_file(file: &Path, key: &str, mime: &str) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 API Key（上传文件需要）");
+    }
+    let bytes = std::fs::read(file).with_context(|| format!("读取文件失败：{}", file.display()))?;
+    let fname = file
+        .file_name()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file.bin".into());
+    let boundary = format!("----sujian{}", new_request_id());
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 1024);
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfile-url\r\n").as_bytes());
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{}\r\n", key.trim()).as_bytes());
+    body.extend(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend(&bytes);
+    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let c = client(1800)?;
+    let r = c
+        .post(JIKE_UPLOAD_URL)
+        .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .context("上传文件失败")?;
+    let status = r.status();
+    let text = r.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("上传文件失败 HTTP {}：{}", status.as_u16(), text.chars().take(300).collect::<String>());
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).context("上传接口返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let file_url = v.pointer("/data/url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || file_url.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("未知错误");
+        bail!("上传失败：{msg}");
+    }
+    Ok(file_url)
+}
+
+const FENXI_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_FenxiFile";
+const FENXI_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetFenxiFileResult";
+
+/// 原版 `RecognizeVideoAsync` + `SubmitAndPollFenxiAsync`：上传视频 → 模型链提交任务 → 每 3s 轮询（最多 120 次）→ 返回 content。
+/// 模型链：`model_code`（空则 `qwen3.8-max-econ`）→ `gemini-3.5-flash-lite-direct`，前一个失败自动切换下一个。
+pub async fn fenxi_video_file(model_code: &str, key: &str, file: &Path, prompt: &str) -> Result<String> {
+    let mc = if model_code.trim().is_empty() { "qwen3.8-max-econ" } else { model_code.trim() };
+    let ext = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "flv" => "video/x-flv",
+        "avi" => "video/x-msvideo",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    };
+    let file_url = jike_upload_file(file, key, mime).await?;
+    let mut chain: Vec<String> = vec![mc.to_string()];
+    if mc != "gemini-3.5-flash-lite-direct" {
+        chain.push("gemini-3.5-flash-lite-direct".into());
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for model in &chain {
+        match fenxi_submit_and_poll(model, key, &file_url, prompt).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("视频识别失败：未知错误")))
+}
+
+async fn fenxi_submit_and_poll(model: &str, key: &str, file_url: &str, prompt: &str) -> Result<String> {
+    let c = client(300)?;
+    let submit_body = serde_json::json!({
+        "model_code": model,
+        "key": key,
+        "file_url": file_url,
+        "prompt": prompt,
+        "is_async": true
+    });
+    let r = c.post(FENXI_SUBMIT_URL).json(&submit_body).send().await.context("提交视频识别任务失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("提交识别任务返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let task_id = v.pointer("/data/task_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || task_id.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("提交识别任务失败");
+        bail!("{msg}");
+    }
+    let c2 = client(60)?;
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let r = c2
+            .post(FENXI_QUERY_URL)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(format!("task_id={task_id}"))
+            .send()
+            .await
+            .context("查询识别结果失败")?;
+        let text = r.text().await.unwrap_or_default();
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+        if code != 1 {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("查询识别结果失败");
+            bail!("{msg}");
+        }
+        let status = v.pointer("/data/status").and_then(|x| x.as_str()).unwrap_or("");
+        if status == "succeed" {
+            let content = v.pointer("/data/content").and_then(|x| x.as_str()).unwrap_or("");
+            if content.is_empty() {
+                bail!("识别结果为空");
+            }
+            return Ok(content.to_string());
+        }
+        if status == "failed" || status == "fail" {
+            let msg = v.pointer("/data/msg").and_then(|x| x.as_str()).unwrap_or("识别失败");
+            bail!("识别失败：{msg}");
+        }
+    }
+    bail!("视频识别超时");
+}

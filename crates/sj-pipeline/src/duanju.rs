@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 
 /// 原版 `DuanjuSceneGroupResult`：AI 返回的场景分组。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -490,4 +491,50 @@ mod tests {
         assert_eq!(j.jianjia_json, "剪辑顺序");
         assert_eq!(j.jiewei_text, "看全集");
     }
+}
+// ──────────────────────────── 异步阶段（对照原版 ParseVideoAsync / AnalyzeScenesJuqingAsync）────────────────────────────
+
+async fn llm_text(cfg: &sj_core::Config, model: &str, system: &str, user: String, temperature: f32) -> Result<String, String> {
+    let o = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system: system.to_string(),
+        user,
+        temperature,
+    };
+    sj_ai::chat(&o).await.map_err(|e| format!("{e:#}"))
+}
+
+/// 原版 `ParseVideoAsync` 的 AI 部分：可选拼接识别字幕 → 多模态识别视频 → `ParseSceneGroups`。
+pub async fn recognize_scene_groups(
+    model_code: &str,
+    api_key: &str,
+    video: &Path,
+    srt_text: Option<&str>,
+) -> anyhow::Result<Vec<SceneGroup>> {
+    let mut prompt = crate::prompts::DUANJU_VIDEO_FENXI.to_string();
+    if let Some(s) = srt_text {
+        if !s.trim().is_empty() {
+            prompt.push_str("\n\n【识别字幕（SRT）】\n");
+            prompt.push_str(s);
+        }
+    }
+    let content = sj_ai::fenxi_video_file(model_code, api_key, video, &prompt).await?;
+    let groups = parse_scene_groups(&content).ok_or_else(|| anyhow::anyhow!("视频识别结果解析失败。"))?;
+    Ok(groups)
+}
+
+/// 原版 `AnalyzeScenesJuqingAsync`：场景 JSON + `DuanjuFenxiJuqing` 提示词 → 解析剧情分析。
+pub async fn analyze_juqing_llm(cfg: &sj_core::Config, model: &str, scenes: &[DuanjuScene]) -> Result<JuqingData, String> {
+    if scenes.is_empty() {
+        return Ok(JuqingData::default());
+    }
+    let user = format!(
+        "{}\n【场景数据（JSON）】\n{}",
+        crate::prompts::DUANJU_FENXI_JUQING,
+        scenes_input_json(scenes)
+    );
+    let raw = llm_text(cfg, model, "你是一名资深短剧内容分析师，只输出 JSON。", user, 0.3).await?;
+    parse_juqing(&raw)
 }
