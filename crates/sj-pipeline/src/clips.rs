@@ -525,6 +525,7 @@ pub async fn audit_clips(
         temperature: 0.4,
     };
     let mut applied = 0usize;
+    let mut why = String::new();
     match sj_ai::chat(&opts).await {
         Ok(raw) => match parse_id_text(&raw) {
             Some(got) => {
@@ -537,15 +538,22 @@ pub async fn audit_clips(
                         }
                     }
                 }
+                if applied == 0 {
+                    why = "模型返回的 id 均不在待重写列表".into();
+                }
             }
-            None => {}
+            None => why = format!("模型返回无法解析为 JSON 数组：{}", raw.chars().take(120).collect::<String>()),
         },
-        Err(_) => {}
+        Err(e) => why = format!("审核调用失败：{e:#}"),
     }
-    format!(
+    let mut note = format!(
         "字数审核：{total} 段里 {lo_n} 段偏短(<0.8)、{hi_n} 段偏长(>1.2)，送重写 {} 段，采纳 {applied} 段",
         to_fix.len()
-    )
+    );
+    if !why.is_empty() && applied == 0 {
+        note.push_str(&format!("（未生效：{why}）"));
+    }
+    note
 }
 
 /// 字幕分块：按标点切到每块 ≤ max_chars 字（对齐原版 `SplitTextByPunctuation(text, false, SubMaxChars)`），
