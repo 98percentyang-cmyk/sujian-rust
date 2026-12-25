@@ -178,12 +178,34 @@ pub struct TaskReport {
     pub gaixie_json: String,
 }
 
+/// 审核弹窗条目（原版 `BuildReviewList`：只列 `new_type == "narration"` 且文案非空的片段）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReviewItem {
+    /// 在 clips 里的下标（按顺序回传编辑后的文案）
+    pub idx: usize,
+    /// 展示标签，如 `解说 [3.0-7.2s]`
+    pub label: String,
+    pub text: String,
+}
+
+/// 手动审核闸门（原版 `ReviewCheck` → `BuildReviewList` / `ApplyReviewEdits`）：
+/// task 在 P3 文案（含字数审核）之后暂停，把解说文案交给前端弹窗编辑；
+/// `Ok(Some(texts))` = 用户确认（按顺序给出每段最终文案）；`Ok(None)` = 用户取消（任务终止）。
+pub trait ReviewGate: Send + Sync {
+    fn ask<'a>(
+        &'a self,
+        items: Vec<ReviewItem>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<String>>>> + Send + 'a>>;
+}
+
 pub struct Ctx2<'a> {
     pub cfg: &'a sj_core::Config,
     pub tools: &'a Tools,
     pub cancel: Arc<AtomicBool>,
     pub reporter: &'a dyn Reporter,
     pub job_id: &'a str,
+    /// 审核闸门（仅 HTTP 服务端任务提供；CLI / 工具页为 None → 不做审核暂停）
+    pub review: Option<&'a dyn ReviewGate>,
 }
 
 impl<'a> Ctx2<'a> {
@@ -852,6 +874,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         let mode = task.rewrite_mode();
         let mut note3 = "沿用原文本".to_string();
         let cps = crate::clips::clip_cps(task.speed);
+        // 批量直出（batch_zhichu / batch_duanju）走原版 PiliangZhiChu 的 ZhiChuGaiXieWenAn + 简单/深度修改；
+        // 直出单页（quchong_zhichu）在「改写模式=扰动改写」时走原版 QuChongZhiChu 的 disrupt 分支
+        let is_batch_direct = matches!(job.profile.as_str(), "batch_zhichu" | "batch_duanju");
+        let use_disrupt = job.profile == "quchong_zhichu" && task.rewrite_disrupt && mode != "no_change";
         if !clips.is_empty() {
             ctx.stage("P3 文案", 0.0);
             ctx.check()?;
@@ -864,17 +890,76 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     task.speed
                 ),
             );
-            if mode == "off" {
+            if mode == "off" || mode == "no_change" {
                 for c in clips.iter_mut() {
                     if crate::clips::need_narration(c, task.keep_original) {
                         c.kind = crate::clips::ClipKind::Narration;
                         c.text = c.orig.trim().to_string();
                     }
                 }
-                note3 = format!("不改写 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
+                script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.clone()).collect::<Vec<_>>().join("");
+                note3 = format!("不改写文案 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
+            } else if use_disrupt {
+                // 原版 QuChongZhiChu.GenerateRewriteAsync 的 disrupt 分支（改写模式=扰动改写）
+                let model = job.model_for("script").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                ctx.log(
+                    "INFO",
+                    &format!(
+                        "改写模式：扰动改写（改写方式 {} · 保留原片比例 {}% · 目标时长 {}%{} · 保留开头 {}）",
+                        if !task.rewrite_prompt.trim().is_empty() {
+                            "自定义提示词".to_string()
+                        } else if task.disrupt_main_line {
+                            "主线剧情".to_string()
+                        } else {
+                            "深度改写".to_string()
+                        },
+                        task.original_ratio_index.clamp(0, 10) * 10,
+                        task.duration_percent,
+                        if task.rewrite_prompt.trim().is_empty() { String::new() } else { format!(" · 自定义提示词 {} 字", task.rewrite_prompt.trim().chars().count()) },
+                        if task.keep_opening { "是" } else { "否" }
+                    ),
+                );
+                let dopts = crate::clips::DisruptOpts {
+                    main_line: task.disrupt_main_line,
+                    ratio_index: task.original_ratio_index,
+                    duration_percent: task.duration_percent,
+                    custom_prompt: &task.rewrite_prompt,
+                    keep_opening: task.keep_opening,
+                    lang: &task.language_code,
+                };
+                match crate::clips::rewrite_disrupt(ctx.cfg, &model, &clips, &dopts).await {
+                    Ok(new_clips) => {
+                        clips = new_clips;
+                        for (i, c) in clips.iter().enumerate() {
+                            match c.kind {
+                                crate::clips::ClipKind::Narration => ctx.log(
+                                    "INFO",
+                                    &format!(
+                                        "  文案 #{} [{:.2}-{:.2}s {:.2}s] 解说 {} 字（原片段：{}） {}",
+                                        i + 1, c.sta, c.end, c.dur(), crate::clips::spoken_len(&c.text), if c.orig.trim().is_empty() { "无对应原片段" } else { c.orig.trim() }, c.text
+                                    ),
+                                ),
+                                crate::clips::ClipKind::Dialogue => ctx.log("INFO", &format!("  对白 #{} [{:.2}-{:.2}s {:.2}s] 保留原声", i + 1, c.sta, c.end, c.dur())),
+                                crate::clips::ClipKind::Picture => ctx.log("INFO", &format!("  画面 #{} [{:.2}-{:.2}s {:.2}s] 原片画面留白", i + 1, c.sta, c.end, c.dur())),
+                            }
+                        }
+                        // 字数审核（原版 disrupt 分支同样调用 AuditGaixieNarrationAsync）
+                        let na = crate::clips::audit_clips(ctx.cfg, &model, &mut clips, cps, &task.language_code).await;
+                        ctx.log("INFO", &format!("{na}"));
+                        script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.trim().to_string()).collect::<Vec<_>>().join("");
+                        note3 = format!("扰动改写 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
+                    }
+                    Err(e) => return Err(e.context("扰动改写失败")),
+                }
             } else {
                 let model = job.model_for("script").unwrap_or_else(|| ctx.cfg.llm_model.clone());
-                match crate::clips::rewrite_clips(ctx.cfg, &model, &mut clips, &task.language_code, task.keep_original, cps).await {
+                // 批量直出 → ZhiChuGaiXieWenAn（简单/深度修改）；其余（剪映版 / 直出单页普通改写 / 短剧 / 影视）→ GaixieBatchWenAn2
+                let rw = if is_batch_direct {
+                    crate::clips::rewrite_clips_zhichu(ctx.cfg, &model, &mut clips, &task.language_code, task.keep_original, cps, mode == "deep").await
+                } else {
+                    crate::clips::rewrite_clips(ctx.cfg, &model, &mut clips, &task.language_code, task.keep_original, cps, task.keep_opening).await
+                };
+                match rw {
                     Ok(r) => {
                         ctx.log("INFO", &format!("批量文案：{}", r.note));
                         if !r.script.is_empty() {
@@ -883,7 +968,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                         // 逐段明细：核验每段写了什么、字数落没落在区间里
                         for (i, c) in clips.iter().enumerate() {
                             if c.dubbed() {
-                                let (mn, mx) = crate::clips::quota_range(c, task.keep_original, cps);
+                                let (mn, mx) = if is_batch_direct { crate::clips::quota_range_zhichu(c, cps) } else { crate::clips::quota_range(c, task.keep_original, cps) };
                                 ctx.log(
                                     "INFO",
                                     &format!(
@@ -914,7 +999,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                                 if !c.dubbed() {
                                     continue;
                                 }
-                                let (mn, mx) = crate::clips::quota_range(c, task.keep_original, cps);
+                                let (mn, mx) = if is_batch_direct { crate::clips::quota_range_zhichu(c, cps) } else { crate::clips::quota_range(c, task.keep_original, cps) };
                                 ctx.log(
                                     "INFO",
                                     &format!("  文案 #{} [审核后] {} 字（区间 {}~{}） {}", i + 1, crate::clips::spoken_len(&c.text), mn, mx, c.text),
@@ -942,6 +1027,53 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             }
         }
         timed("P3 文案", t, &note3);
+
+        // ---- P3.5 手动审核（原版 QuChongZhiChu / QuChongJianYing 的 ReviewCheck：
+        //      改写 + 字数审核之后弹窗逐段编辑解说文案，用户确认后再进入配音）
+        if let Some(gate) = ctx.review {
+            if task.review && matches!(job.profile.as_str(), "quchong_zhichu" | "quchong_jianying") && !clips.is_empty() {
+                let items: Vec<ReviewItem> = clips
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.dubbed())
+                    .map(|(i, c)| ReviewItem {
+                        idx: i,
+                        label: format!("解说 {} [{:.1}-{:.1}s]", i + 1, c.sta, c.end),
+                        text: c.text.clone(),
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    ctx.stage("P3.5 审核文案", 0.5);
+                    ctx.log("INFO", &format!("等待人工审核：{} 段解说文案（确认或修改后继续配音）", items.len()));
+                    match gate.ask(items).await {
+                        Ok(Some(texts)) => {
+                            let mut changed = 0usize;
+                            let mut k = 0usize;
+                            for c in clips.iter_mut() {
+                                if c.dubbed() {
+                                    if let Some(t) = texts.get(k) {
+                                        let t = t.trim();
+                                        if !t.is_empty() && t != c.text.trim() {
+                                            c.text = t.to_string();
+                                            changed += 1;
+                                        }
+                                    }
+                                    k += 1;
+                                }
+                            }
+                            script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.trim().to_string()).collect::<Vec<_>>().join("");
+                            ctx.log("INFO", &format!("人工审核完成：{} 段解说，修改 {} 段，继续配音", k, changed));
+                        }
+                        Ok(None) => {
+                            ctx.log("WARN", "人工审核被取消，终止本次任务");
+                            ctx.cancel.store(true, Ordering::SeqCst);
+                            ctx.check()?;
+                        }
+                        Err(e) => ctx.log("WARN", &format!("审核等待异常（按原样继续）：{e:#}")),
+                    }
+                }
+            }
+        }
 
         // ---- P4 逐段配音（原版 DubAllAsync / DubOneItemAsync / TrimAudioSilenceAsync）
         ctx.stage("P4 配音", 0.0);
@@ -1337,6 +1469,11 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             work: &work,
             ffmpeg: &ctx.tools.ffmpeg,
             asr_url: ctx.cfg.asr_url(),
+            asr_engine: &ctx.cfg.asr_engine,
+            subtitle_source: &job.subtitle_source,
+            zimu_api_key: &job.zimu_api_key,
+            zimu_resource_id: &job.zimu_resource_id,
+            upload_key: &job.upload_key,
             log: &|m: &str| ctx.log("INFO", m),
         };
         match crate::direct::render_no_rewrite(&req, info.duration).await {
@@ -1437,6 +1574,11 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             work: &work,
             ffmpeg: &ctx.tools.ffmpeg,
             asr_url: ctx.cfg.asr_url(),
+            asr_engine: &ctx.cfg.asr_engine,
+            subtitle_source: &job.subtitle_source,
+            zimu_api_key: &job.zimu_api_key,
+            zimu_resource_id: &job.zimu_resource_id,
+            upload_key: &job.upload_key,
             log: &|m: &str| ctx.log("INFO", m),
         };
         let r = crate::direct::render(&req).await;

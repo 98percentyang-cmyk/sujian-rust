@@ -56,6 +56,9 @@ struct JobView {
     /// 本任务工作目录里的 gaixie_video.json（批量页「另存改写 JSON」）
     #[serde(default)]
     gaixie_json: String,
+    /// 审核弹窗内容（仅在 status == "review" 时有值）：逐段解说文案，前端编辑后 POST /api/review
+    #[serde(default)]
+    review: Vec<sj_pipeline::ReviewItem>,
 }
 
 impl Default for JobView {
@@ -79,6 +82,7 @@ impl Default for JobView {
             draft: String::new(),
             srt_json: String::new(),
             gaixie_json: String::new(),
+            review: Vec::new(),
         }
     }
 }
@@ -88,6 +92,8 @@ struct App {
     settings: RwLock<SettingsFile>,
     jobs: Mutex<HashMap<String, JobView>>,
     cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// 等待人工审核的任务：job id → 回传编辑后文案的通道（None = 用户取消）
+    reviews: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<Vec<String>>>>>,
     tools: RwLock<Option<Tools>>,
     /// 同时处理的视频数上限（批量任务排队执行）
     sem: Arc<tokio::sync::Semaphore>,
@@ -105,10 +111,11 @@ impl App {
         if let Ok(txt) = std::fs::read_to_string(sj_core::jobs_path()) {
             if let Ok(list) = serde_json::from_str::<Vec<JobView>>(&txt) {
                 for mut j in list.into_iter().take(200) {
-                    if j.status == "running" || j.status == "queued" {
+                    if j.status == "running" || j.status == "queued" || j.status == "review" {
                         j.status = "error".into();
                         j.stage = "中断".into();
                         j.error = "上次退出时任务未完成".into();
+                        j.review.clear();
                     }
                     if !j.id.is_empty() {
                         jobs.insert(j.id.clone(), j);
@@ -121,6 +128,7 @@ impl App {
             settings: RwLock::new(settings),
             jobs: Mutex::new(jobs),
             cancel: Mutex::new(HashMap::new()),
+            reviews: Mutex::new(HashMap::new()),
             tools: RwLock::new(None),
             sem: Arc::new(tokio::sync::Semaphore::new(permits)),
         })
@@ -972,6 +980,7 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
             draft: String::new(),
             srt_json: String::new(),
             gaixie_json: String::new(),
+            review: Vec::new(),
         };
         app.jobs.lock().unwrap().insert(id.clone(), view);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1014,6 +1023,98 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
     Json(json!({"ok": true, "ids": ids, "count": inputs.len()}))
 }
 
+/// 人工审核闸门（原版 ReviewCheck：改写后弹窗逐段编辑文案，确认后再继续配音）
+struct AppReviewGate {
+    app: Arc<App>,
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl sj_pipeline::ReviewGate for AppReviewGate {
+    fn ask<'a>(
+        &'a self,
+        items: Vec<sj_pipeline::ReviewItem>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<Vec<String>>>> + Send + 'a>> {
+        let app = self.app.clone();
+        let id = self.id.clone();
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<Option<Vec<String>>>();
+            {
+                let mut jobs = app.jobs.lock().unwrap();
+                if let Some(j) = jobs.get_mut(&id) {
+                    j.status = "review".into();
+                    j.stage = "等待审核文案".into();
+                    j.review = items.clone();
+                }
+            }
+            app.reviews.lock().unwrap().insert(id.clone(), tx);
+            app.save_jobs();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);
+            let res: Option<Option<Vec<String>>> = loop {
+                tokio::select! {
+                    r = &mut rx => break r.ok(),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            app.reviews.lock().unwrap().remove(&id);
+                            break None;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            // 超过 1 小时没人确认：按取消处理，不无限挂住并发闸门
+                            app.cancel.lock().unwrap().get(&id).map(|c| c.store(true, Ordering::SeqCst));
+                            app.reviews.lock().unwrap().remove(&id);
+                            break None;
+                        }
+                    }
+                }
+            };
+            {
+                let mut jobs = app.jobs.lock().unwrap();
+                if let Some(j) = jobs.get_mut(&id) {
+                    j.review.clear();
+                    if j.status == "review" {
+                        j.status = "running".into();
+                        j.stage = "继续".into();
+                    }
+                }
+            }
+            app.save_jobs();
+            match res {
+                Some(Some(v)) => Ok(Some(v)),
+                _ => Ok(None),
+            }
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ReviewReq {
+    id: String,
+    /// 与 JobView.review 顺序一致的最终文案
+    #[serde(default)]
+    texts: Vec<String>,
+    /// true = 取消任务（原版关掉弹窗=不再继续）
+    #[serde(default)]
+    cancel: bool,
+}
+
+/// POST /api/review {id, texts?, cancel?} —— 提交/取消人工审核
+async fn api_review(State(app): State<Arc<App>>, Json(req): Json<ReviewReq>) -> impl IntoResponse {
+    let tx = app.reviews.lock().unwrap().remove(&req.id);
+    let Some(tx) = tx else {
+        return Json(json!({"ok": false, "error": "该任务当前不在等待审核"}));
+    };
+    if req.cancel {
+        if let Some(c) = app.cancel.lock().unwrap().get(&req.id) {
+            c.store(true, Ordering::SeqCst);
+        }
+        let _ = tx.send(None);
+    } else {
+        let _ = tx.send(Some(req.texts));
+    }
+    Json(json!({"ok": true}))
+}
+
 async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipeline::TaskJob, cancel: Arc<AtomicBool>) {
     // 并发闸门：Whisper / CosyVoice 本机各只有一个实例，多个视频同时跑只会互相抢 CPU
     // 实测 2 个 5s 视频并发 276s，串行各 33s，所以默认同一时刻只跑 1 个，其余排队
@@ -1051,12 +1152,14 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
             return;
         }
     };
+    let gate = AppReviewGate { app: app.clone(), id: id.clone(), cancel: cancel.clone() };
     let ctx = sj_pipeline::Ctx2 {
         cfg: &cfg,
         tools: &tools,
         cancel: cancel.clone(),
         reporter: &rep,
         job_id: &id,
+        review: Some(&gate),
     };
     let res = sj_pipeline::run_task(&ctx, &input, &job).await;
     let was_cancelled = cancel.load(Ordering::SeqCst);
@@ -1729,6 +1832,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/scan", post(api_scan))
         .route("/api/task", post(api_task))
         .route("/api/job/cancel", post(api_cancel))
+            .route("/api/review", post(api_review))
         .route("/api/jobs/clear", post(api_jobs_clear))
         .route("/api/tts", post(api_tts))
         .route("/api/asr", post(api_asr))
@@ -1879,6 +1983,7 @@ async fn main() -> Result<()> {
                     cancel: cancel.clone(),
                     reporter: &reporter,
                     job_id: "cli",
+                    review: None,
                 };
                 match sj_pipeline::run_task(&ctx, f, &job).await {
                     Ok(r) => {

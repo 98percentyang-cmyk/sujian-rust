@@ -1,0 +1,23 @@
+//! 原版提示词原文（逐字内置）。
+//!
+//! 来源：
+//!   * 服务端 `GetTipList` 抓取（与原版 `Api.GetPromptAsync` 下发逐字一致）：
+//!     `GaixieSendWen1`（直出单页·扰动改写）、`DisruptMainLine` / `DisruptDeep`（改写方式）、
+//!     `ShenheTextLength`（字数审核）、`GaixieBatchWenAn2`（按原剧情改写生成文案 2）。
+//!   * 原版 `PiliangZhiChu.cs` 内置常量：`ZhiChuGaiXieWenAn`（批量直出改写提示词）、
+//!     `RewriteModeSimple` / `RewriteModeDeep`（简单修改 / 深度修改）、
+//!     `KeepOriginalInstruction` / `FullRewriteInstruction`（保留原片对话 / 全文改写）。
+//!
+//! 全部按原文落盘在 `crates/sj-pipeline/prompts/*.txt`，用 `include_str!` 引入，不做任何改写。
+
+pub const GAIXIE_SEND_WEN1: &str = include_str!("../prompts/GaixieSendWen1.txt");
+pub const DISRUPT_MAIN_LINE: &str = include_str!("../prompts/DisruptMainLine.txt");
+pub const DISRUPT_DEEP: &str = include_str!("../prompts/DisruptDeep.txt");
+pub const SHENHE_TEXT_LENGTH: &str = include_str!("../prompts/ShenheTextLength.txt");
+pub const GAIXIE_BATCH_WENAN2: &str = include_str!("../prompts/GaixieBatchWenAn2.txt");
+
+pub const ZHICHU_GAIXIE_WENAN: &str = include_str!("../prompts/ZhiChuGaiXieWenAn.txt");
+pub const REWRITE_MODE_SIMPLE: &str = include_str!("../prompts/RewriteModeSimple.txt");
+pub const REWRITE_MODE_DEEP: &str = include_str!("../prompts/RewriteModeDeep.txt");
+pub const ZHICHU_KEEP_ORIGINAL_INSTR: &str = include_str!("../prompts/KeepOriginalInstruction.txt");
+pub const ZHICHU_FULL_REWRITE_INSTR: &str = include_str!("../prompts/FullRewriteInstruction.txt");

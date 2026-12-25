@@ -515,6 +515,43 @@ function renderCreate(page) {
         </div>
       </div>
 
+      ${page.profile === 'quchong_zhichu' ? `
+      <div class="row">
+        <label class="k">改写模式：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${rad('rwm', '0', '普通改写（按原剧情改写）', t.rewrite_disrupt ? '1' : '0', "onTask('rewrite_disrupt', false)")}
+          ${rad('rwm', '1', '扰动改写（重构剧情·按时长重写脚本）', t.rewrite_disrupt ? '1' : '0', "onTask('rewrite_disrupt', true)")}
+        </div>
+      </div>
+      ${t.rewrite_disrupt ? `
+      <div class="row">
+        <label class="k">改写方式：</label>
+        <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
+          ${rad('dm', '0', '深度改写', t.disrupt_main_line ? '1' : '0', "onTask('disrupt_main_line', false)")}
+          ${rad('dm', '1', '主线剧情', t.disrupt_main_line ? '1' : '0', "onTask('disrupt_main_line', true)")}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">保留原片比例：</label>
+        <select class="input" style="width:110px" onchange="onTask('original_ratio_index', +this.value)">
+          ${Array.from({ length: 11 }, (_, i) => `<option value="${i}" ${(+t.original_ratio_index || 0) === i ? 'selected' : ''}>${i * 10}%</option>`).join('')}
+        </select>
+        <span class="hint" style="margin-left:14px">目标时长：</span>
+        <div style="width:260px">${slider('durPct', 10, 100, 5, +t.duration_percent || 50, "onTask('duration_percent', this.valueAsNumber)", 'v => Math.round(v) + "%"')}</div>
+      </div>
+      <div class="row" style="margin-left:88px">
+        ${chk('keepOpening', '保留开头（开头 5 秒内的片段不改写）', t.keep_opening, "onTask('keep_opening', this.checked)")}
+      </div>
+      <div class="row">
+        <label class="k">自定义改写提示词：</label>
+        <textarea class="input grow" style="height:70px" placeholder="留空 = 按「改写方式」使用原版默认提示词（深度改写 / 主线剧情）" onchange="onTask('rewrite_prompt', this.value)">${esc(t.rewrite_prompt || '')}</textarea>
+      </div>` : ''}` : ''}
+
+      ${(page.profile === 'quchong_zhichu' || page.profile === 'quchong_jianying') ? `
+      <div class="row" style="margin-left:88px">
+        ${chk('reviewWenan', '审核（改写完成后弹窗确认/修改每段文案，再继续配音）', t.review, "onTask('review', this.checked)")}
+      </div>` : ''}
+
       <div class="row">
         <label class="k"></label>
         <div class="grow" style="display:flex;gap:22px">
@@ -1540,7 +1577,12 @@ async function refreshSvcState() {
 // ------------------------------------------------------------------ 设置写回
 async function onTask(key, val) {
   const r = await api('/api/settings', { task: { [key]: val } });
-  if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
+  if (r.ok) {
+    S.settings = r.settings;
+    // 直出单页的「改写模式/改写方式」会切换下方可见控件，改完立即重绘本页
+    const pg = PAGES.find(p => p.id === S.current);
+    if (pg && pg.kind === 'create' && pg.profile === 'quchong_zhichu' && ['rewrite_disrupt', 'disrupt_main_line', 'keep_opening'].includes(key) && !$('#modalRoot').innerHTML) renderCreate(pg);
+  } else toast(r.error, 'err');
 }
 // 顶层设置（不在 task 下的字段：subtitle_source / 火山字幕凭据 / api_key 等）
 async function onTop(key, val) {
@@ -1926,8 +1968,48 @@ async function pollJobs() {
     if (S.current === 'home') renderJobs();
     else if (S.current === 'queue') refreshQueue();
     else syncFileStatus();
+    checkReviewModal();
   }
   setTimeout(pollJobs, 1500);
+}
+
+// ------------------------------------------------------------------ 人工审核（原版 ReviewCheck）
+// 某个任务 status==='review' 时弹出：逐段展示解说文案可编辑，「确认并继续」提交后该任务继续配音；
+// 「取消任务」等价原版关掉审核弹窗不再继续。
+let reviewShowing = null;
+function checkReviewModal() {
+  const j = (S.jobs || []).find(x => x.status === 'review' && x.review && x.review.length);
+  if (!j) {
+    if (reviewShowing) { reviewShowing = null; const el = $('#reviewRoot'); if (el) el.innerHTML = ''; }
+    return;
+  }
+  if (reviewShowing && reviewShowing.id === j.id) return;
+  reviewShowing = { id: j.id };
+  $('#reviewRoot').innerHTML = `<div class="modal-mask">
+    <div class="modal" style="max-width:860px">
+      <div class="modal-head"><h3>审核文案 · ${esc(j.name || j.input || j.id)}</h3></div>
+      <div class="modal-body" style="max-height:70vh;overflow:auto">
+        <div class="hint" style="margin-bottom:8px">改写已完成：确认或修改每段解说文案后点「确认并继续」，任务会接着配音与合成。</div>
+        ${j.review.map((it, i) => `<div style="margin-bottom:10px">
+          <div class="hint">${esc(it.label || ('解说 #' + (i + 1)))}</div>
+          <textarea class="input review-item" data-i="${i}" style="width:100%;height:56px">${esc(it.text || '')}</textarea>
+        </div>`).join('')}
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" id="rvCancel">取消任务</button>
+        <button class="btn primary" id="rvOk">确认并继续</button>
+      </div>
+    </div></div>`;
+  $('#rvOk').onclick = () => submitReview(j.id, false);
+  $('#rvCancel').onclick = () => submitReview(j.id, true);
+}
+async function submitReview(id, cancel) {
+  const texts = $$('#reviewRoot .review-item').map(el => el.value);
+  const r = await api('/api/review', cancel ? { id, cancel: true } : { id, texts });
+  if (!r.ok) { toast(r.error || '提交失败', 'err'); return; }
+  reviewShowing = null;
+  $('#reviewRoot').innerHTML = '';
+  toast(cancel ? '已取消该任务' : '已确认，继续配音', cancel ? '' : 'ok');
 }
 
 // 创作页（含批量）把任务状态回写到文件表格，能直接看到 排队/进度/完成
@@ -1944,6 +2026,7 @@ function syncFileStatus() {
     const j = byInput[f.path];
     if (!j) return;
     const st = j.status === 'queued' ? '排队中'
+      : j.status === 'review' ? '等待审核文案'
       : j.status === 'running' ? `${j.stage} ${Math.round((j.pct || 0) * 100)}%`
       : j.status === 'done' ? '完成' : j.status === 'error' ? `失败：${(j.error || '').slice(0, 50)}`
       : j.status;

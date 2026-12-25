@@ -279,7 +279,7 @@ pub async fn classify_clips(
 // ---------------------------------------------------------------- 2. 批量文案
 
 /// 原版 `GenerateRewriteAsync` 的批量改写提示词（`{language}` / `{keep_original_instruction}` 占位）
-const BATCH_PROMPT: &str = "你是一个专业的解说文案生成助手。你会收到一个视频的完整脚本片段数组（按时间顺序排列）。请先通读整个脚本，理解这是一部怎样的视频、整体剧情脉络和深层含义，再按照下方规则生成解说文案。\n\n## 输出语言要求（强制）\n你必须使用【{language}】输出所有解说文案内容。这是最高优先级的强制要求，无论输入数据是什么语言，输出必须是指定的语言。\n\n## 处理模式与规则\n{keep_original_instruction}\n\n## 核心要求：生成连贯流畅的解说文案\n本次任务不是逐段独立翻译或逐段独立改写，而是要让生成的解说文案整体通顺流畅。必须做到：\n- 全文上下文自然衔接，读起来像是一篇完整的解说词，而不是多个独立段落的拼凑\n- 前后片段之间必须有流畅的过渡，读者感受不到片段切换的割裂感\n- 整体叙事风格统一，语气一致，像是同一个人在连续讲述\n- 避免每个片段都以相似句式开头（如\"画面中\"\"我们看到\"等），多样化表达\n- 相邻片段之间要有逻辑承接关系（因果、递进、转折、并列等），让叙事层层推进\n- 不要出现生硬的段落开头或结尾，每个片段的新文案要自然融入整篇解说之中\n\n## 输入格式\n一个JSON数组，每个元素代表一个镜头片段，按视频时间顺序排列，包含：\n- id: 镜头编号\n- type: 镜头类型，取值：\n  - \"narration\"：当前片段是解说文案\n  - \"srt\"：当前片段是原片对话（角色直接说出的台词）\n  - \"hua\"：当前片段是画面视觉描述\n- content: 当前片段的文本内容（镜头描述内容）\n- need_narration: 是否需要解说（true 表示该片段需要改写生成新的解说词；false 表示该片段原样保留，仅作上下文参考）\n- min_quantity: 解说词最低用字（仅对 need_narration=true 的片段有意义，详见「字数指引」）\n- max_quantity: 解说词最多用字（仅对 need_narration=true 的片段有意义，详见「字数指引」）\n\n示例输入：\n[\n  {\"id\":1, \"type\":\"hua\", \"content\":\"夜色中的城市街道，车辆穿行\", \"need_narration\":true, \"min_quantity\":11, \"max_quantity\":17},\n  {\"id\":2, \"type\":\"narration\", \"content\":\"这座城市从来不缺少故事，每一个角落都藏着不为人知的秘密。\", \"need_narration\":true, \"min_quantity\":16, \"max_quantity\":24},\n  {\"id\":3, \"type\":\"srt\", \"content\":\"你真的要这样做吗？\", \"need_narration\":false, \"min_quantity\":0, \"max_quantity\":0}\n]\n\n## 字数指引（min_quantity / max_quantity）\nmin_quantity 和 max_quantity 是根据该片段原文字数计算得出的建议字数区间，目的是让你改写后的解说文案字数与原文字数接近，配音时长与原片段一致。\n\n你必须遵守以下规则（这是硬性要求，不是建议）：\n- 字数必须严格落在区间内：改写后中文字数必须落在该片段 min_quantity 到 max_quantity 之间，超出上限和低于下限都算不合格。英文按每秒2-3个单词换算。\n- 这是同义改写，不是扩写：改写后字数应与原文字数大致相当，禁止添加原文没有的修饰词，禁止堆砌同义词把句子拉长。\n- 严禁概括压缩：这是\"同义改写\"，不是\"总结摘要\"。原文中的每个信息点（人物、动作、对象、结果、细节）都必须完整保留，不得省略、合并、或用一句话概括多件事。\n- 禁止截断：不要为了凑字数而让句子没说完就断掉；内容自然收尾时字数略有超出可以接受。\n- 核心目标：改写后字数与原文字数接近，信息量与原文完全对等，正常语速朗读时长与原片段一致。\n\n## 输出要求\n严格返回JSON数组，每个元素包含id和text两个字段。不要任何额外文字、标记、解释或代码块标记。\n\n注意：\n- 只输出需要改写的片段（哪些片段需要改写，见上方「处理模式与规则」）。\n- 你输出的text必须使用【{language}】进行输出，这是强制要求。\n- 请确保所有输出片段的新文案读起来像一篇完整的解说词，上下文衔接自然流畅。\n- 每个片段生成的新文案字数请参照输入数据中的 min_quantity / max_quantity 指引。\n\n以下是输入数据：";
+// 原版批量改写提示词 `GaixieBatchWenAn2` 原文见 `crate::prompts::GAIXIE_BATCH_WENAN2`（与原版服务端下发逐字一致）
 
 const KEEP_ORIGINAL_INSTR: &str = "本次任务是「保留原片，只改写解说」：\n- 输入数组包含整个视频脚本的所有片段（type：narration解说、srt原片对话、hua画面描述），按时间顺序排列，供你完整理解视频剧情和上下文。\n- 你只需要改写 need_narration=true 的片段，核心事实、动作顺序、因果关系绝不能变，人物称呼保持不变、用词风格不变，就是修改语句内容和用词。\n- 信息完整度是最高要求：原文中的每一个信息点（人物、动作、对象、结果、细节）都必须在新文案中完整保留，不得省略、不得概括。但这是同义改写，不是扩写——改写后字数应与原文字数大致相当，禁止添加原文没有的修饰词，禁止堆砌同义词把句子拉长。\n- 表达要自然口语化：像真人解说一样说话，避免生硬的书面压缩句式。\n- 字数必须严格落在该片段 min_quantity 到 max_quantity 之间（超出上限和低于下限都算不合格），与原文信息量对等，禁止大幅超出 max_quantity。\n- need_narration=false 的片段（srt原片对话和 hua画面描述）仅作为上下文参考，帮助你理解剧情和保证衔接，它们的原文会原样保留，你不需要改写它们，也绝对不要输出它们。\n- 改写解说时，必须结合前后文（包括相邻的 srt 对话和 hua 画面），让新解说与原片台词、画面在叙事上自然衔接，避免出现解说讲A、紧接着原片讲B却毫无关联的割裂感。\n- 输出时，只输出 need_narration=true 片段的 id 和 text，不要输出其他片段。";
 
@@ -351,7 +351,20 @@ pub struct RewriteNote {
     pub ai_ok: bool,
 }
 
-/// 整篇批量改写（原版 `GenerateRewriteAsync` 非 disrupt 分支）。
+/// 原版 `KeepOpeningCheckBox`：`for (i=0; i<segs.Count && !(segs[i].sta >= 5.0); i++) cutoff = i+1;`
+/// —— 开头 5 秒内（段起点 < 5s）的片段不参与改写（只改写后面的内容）。
+pub fn keep_opening_cutoff(clips: &[Clip]) -> usize {
+    let mut cutoff = 0usize;
+    for (i, c) in clips.iter().enumerate() {
+        if c.sta >= 5.0 {
+            break;
+        }
+        cutoff = i + 1;
+    }
+    cutoff
+}
+
+/// 整篇批量改写（原版 `GenerateRewriteAsync` 非 disrupt 分支，提示词 `GaixieBatchWenAn2` 原文）。
 /// 会把 `clips` 的 `text` / `kind` 更新到最终状态。
 pub async fn rewrite_clips(
     cfg: &sj_core::Config,
@@ -360,20 +373,23 @@ pub async fn rewrite_clips(
     lang: &str,
     keep_original: bool,
     cps: f64,
+    keep_opening: bool,
 ) -> Result<RewriteNote> {
     let lang_name = match lang {
         "en" => "English",
         "ja" => "日本語",
         _ => "中文",
     };
+    // 原版 `keepOpeningCutoff`：开头 5 秒内的片段 needRewrite=false（原文不动）
+    let cutoff = if keep_opening { keep_opening_cutoff(clips) } else { 0 };
     let mut input = Vec::with_capacity(clips.len());
     let mut need_cnt = 0usize;
     for (i, c) in clips.iter().enumerate() {
-        let need = need_narration(c, keep_original);
+        let need = i >= cutoff && need_narration(c, keep_original);
         if need {
             need_cnt += 1;
         }
-        let (min_q, max_q) = quota_range(c, keep_original, cps);
+        let (min_q, max_q) = if need { quota_range(c, keep_original, cps) } else { (0, 0) };
         input.push(serde_json::json!({
             "id": i + 1,
             "type": c.kind.as_str(),
@@ -391,7 +407,7 @@ pub async fn rewrite_clips(
         });
     }
     let instr = if keep_original { KEEP_ORIGINAL_INSTR } else { FULL_NARRATION_INSTR };
-    let system = BATCH_PROMPT
+    let system = crate::prompts::GAIXIE_BATCH_WENAN2
         .replace("{language}", lang_name)
         .replace("{keep_original_instruction}", instr);
     let user = serde_json::Value::Array(input).to_string();
@@ -417,7 +433,7 @@ pub async fn rewrite_clips(
     let mut before = 0usize;
     let mut after = 0usize;
     for (i, c) in clips.iter_mut().enumerate() {
-        let need = need_narration(c, keep_original);
+        let need = i >= cutoff && need_narration(c, keep_original);
         if need {
             before += spoken_len(&c.orig);
             match texts[i].take() {
@@ -456,15 +472,8 @@ pub async fn rewrite_clips(
 
 // ---------------------------------------------------------------- 3. 字数审核
 
-const AUDIT_SYSTEM: &str = "你是短视频解说文案的字数审核员。下面给出完整脚本（JSON）与待重写片段列表（JSON）。\n\
-每个待重写片段当前的字数不符合要求，请重写该片段的解说词，使：\n\
-1. 字数严格落在 min_quantity ~ max_quantity 之间（按汉字计，标点不计）；\n\
-2. 保留原意与全部信息点，不新增原文没有的情节、人物或细节；\n\
-3. 口语化、自然流畅，并与前后片段的 text 在叙事上自然衔接，读起来像同一篇完整解说；\n\
-4. 只重写列出的片段，不得改动其他片段；\n\
-5. 只输出 JSON 数组，元素格式 {\"id\": 片段id, \"text\": \"重写后的解说词\"}，不要任何解释或代码块标记。";
-
-/// 字数审核（原版 `AuditGaixieNarrationAsync`）：估算配音时长与画面时长之比不在 [0.8,1.2]
+/// 字数审核（原版 `AuditGaixieNarrationAsync`，提示词 `ShenheTextLength` 原文见
+/// `crate::prompts::SHENHE_TEXT_LENGTH`）：估算配音时长与画面时长之比不在 [0.8,1.2]
 /// 的片段才送去重写。返回摘要日志。
 pub async fn audit_clips(
     cfg: &sj_core::Config,
@@ -531,7 +540,7 @@ pub async fn audit_clips(
         base: cfg.llm_base.clone(),
         key: cfg.llm_key.clone(),
         model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
-        system: AUDIT_SYSTEM.to_string(),
+        system: crate::prompts::SHENHE_TEXT_LENGTH.to_string(),
         user,
         temperature: 0.4,
     };
@@ -565,6 +574,319 @@ pub async fn audit_clips(
         note.push_str(&format!("（未生效：{why}）"));
     }
     note
+}
+
+// ---------------------------------------------------------------- 3b. 批量直出（原版 PiliangZhiChu.cs）
+
+/// 原版 `PiliangZhiChu.ComputeQuantity`：字数区间（`cps` 用我们标定的配音语速，原版 `_realSpeed` 同义）
+///   * narration 且原文非空：max = min(原文长度×1.2, 段时长×语速)，min = max(4, max×0.8)
+///   * narration 原文为空 / srt：min = max(4, dur×cps×0.8)，max = max(min, dur×cps)
+///   * hua：min = 0，max = dur×cps
+pub fn quota_range_zhichu(c: &Clip, cps: f64) -> (usize, usize) {
+    let dur = c.end - c.sta;
+    match c.kind {
+        ClipKind::Narration => {
+            // 原版 `seg.content.Length`：原文长度按字符计数（含标点），不按有效字数
+            let len = c.orig.trim().chars().count();
+            if len > 0 {
+                let cap = (dur * cps).round().max(1.0) as usize;
+                let len12 = (len as f64 * 1.2).round().max(1.0) as usize;
+                let max_q = len12.min(cap);
+                let min_q = ((max_q as f64 * 0.8).round() as usize).max(4);
+                (min_q, max_q)
+            } else {
+                let min_q = ((dur * cps * 0.8).round() as usize).max(4);
+                let max_q = ((dur * cps).round() as usize).max(min_q);
+                (min_q, max_q)
+            }
+        }
+        ClipKind::Dialogue => {
+            let min_q = ((dur * cps * 0.8).round() as usize).max(4);
+            let max_q = ((dur * cps).round() as usize).max(min_q);
+            (min_q, max_q)
+        }
+        ClipKind::Picture => (0, (dur * cps).round().max(0.0) as usize),
+    }
+}
+
+/// 批量直出改写（原版 `PiliangZhiChu.GenerateRewriteAsync`，提示词 `ZhiChuGaiXieWenAn`）：
+///   * `deep = false` → 「简单修改」同义替换；`deep = true` → 「深度修改」重组句式；
+///   * 「保留原片对话 / 全文改写」两套规则取原版 `KeepOriginalInstruction` / `FullRewriteInstruction` 原文；
+///   * 每段带 `need_narration / min_quantity / max_quantity`（`ComputeQuantity`）。
+/// 会把 `clips` 的 `text` / `kind` 更新到最终状态（与剪映版 `rewrite_clips` 同一套落结果规则）。
+pub async fn rewrite_clips_zhichu(
+    cfg: &sj_core::Config,
+    model: &str,
+    clips: &mut [Clip],
+    lang: &str,
+    keep_original: bool,
+    cps: f64,
+    deep: bool,
+) -> Result<RewriteNote> {
+    let lang_name = match lang {
+        "en" => "English",
+        "ja" => "日本語",
+        _ => "中文",
+    };
+    let mut input = Vec::with_capacity(clips.len());
+    let mut need_cnt = 0usize;
+    for (i, c) in clips.iter().enumerate() {
+        let need = need_narration(c, keep_original);
+        if need {
+            need_cnt += 1;
+        }
+        let (min_q, max_q) = if need { quota_range_zhichu(c, cps) } else { (0, 0) };
+        input.push(serde_json::json!({
+            "id": i + 1,
+            "type": c.kind.as_str(),
+            "content": c.orig.trim(),
+            "need_narration": need,
+            "min_quantity": min_q,
+            "max_quantity": max_q,
+        }));
+    }
+    if need_cnt == 0 {
+        return Ok(RewriteNote { note: "无需要解说的片段".into(), script: String::new(), ai_ok: false });
+    }
+    let mode_instr = if deep { crate::prompts::REWRITE_MODE_DEEP } else { crate::prompts::REWRITE_MODE_SIMPLE };
+    let keep_instr = if keep_original { crate::prompts::ZHICHU_KEEP_ORIGINAL_INSTR } else { crate::prompts::ZHICHU_FULL_REWRITE_INSTR };
+    let system = crate::prompts::ZHICHU_GAIXIE_WENAN
+        .replace("{language}", lang_name)
+        .replace("{rewrite_mode_instruction}", mode_instr)
+        .replace("{keep_original_instruction}", keep_instr);
+    let user = serde_json::Value::Array(input).to_string();
+    let opts = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system,
+        user,
+        temperature: 0.5,
+    };
+    let raw = sj_ai::chat(&opts).await?;
+    let got = parse_id_text(&raw).ok_or_else(|| {
+        anyhow::anyhow!("批量直出文案不是合法 JSON 数组：{}", raw.chars().take(200).collect::<String>())
+    })?;
+    let mut texts: Vec<Option<String>> = vec![None; clips.len()];
+    for g in got {
+        if g.id >= 1 && g.id <= clips.len() {
+            texts[g.id - 1] = Some(g.text);
+        }
+    }
+    let mut missing = 0usize;
+    let mut before = 0usize;
+    let mut after = 0usize;
+    for (i, c) in clips.iter_mut().enumerate() {
+        if need_narration(c, keep_original) {
+            before += spoken_len(&c.orig);
+            match texts[i].take() {
+                Some(t) => {
+                    after += spoken_len(&t);
+                    c.kind = ClipKind::Narration;
+                    c.text = t;
+                }
+                None => {
+                    missing += 1;
+                    let o = c.orig.trim().to_string();
+                    after += spoken_len(&o);
+                    c.kind = ClipKind::Narration;
+                    c.text = o;
+                }
+            }
+        }
+    }
+    let script: String = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.trim().to_string()).collect::<Vec<_>>().join("");
+    let mut note = format!(
+        "批量直出·{}·{}：{} 段 → 改写 {} 段（{} 字 → {} 字，语速标定 {:.2} 字/秒）",
+        if deep { "深度修改" } else { "简单修改" },
+        if keep_original { "保留原片对话·只改写解说" } else { "全文解说·不保留原片对话" },
+        clips.len(),
+        need_cnt,
+        before,
+        after,
+        cps
+    );
+    if missing > 0 {
+        note.push_str(&format!("；模型漏回 {missing} 段，已沿用原文"));
+    }
+    Ok(RewriteNote { note, script, ai_ok: true })
+}
+
+// ---------------------------------------------------------------- 3c. 直出单页·扰动改写（原版 QuChongZhiChu.cs disrupt 分支）
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// 原版直出页「改写模式 / 改写方式 / 保留原片比例 / 目标时长 / 自定义改写提示词 / 保留开头」
+#[derive(Debug, Clone)]
+pub struct DisruptOpts<'a> {
+    /// 改写方式：true = 主线剧情（DisruptMainLine），false = 深度改写（DisruptDeep）
+    pub main_line: bool,
+    /// 保留原片比例下拉索引（0..=10 → 0%..100%）
+    pub ratio_index: i32,
+    /// 目标时长百分比（滑块 50 表示原片总长的 50%）
+    pub duration_percent: f64,
+    /// 自定义改写要求（非空时代替默认的 主线/深度 提示词）
+    pub custom_prompt: &'a str,
+    pub keep_opening: bool,
+    pub lang: &'a str,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DisruptItem {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    sta: f64,
+    #[serde(default)]
+    end: f64,
+}
+
+fn parse_disrupt(raw: &str) -> Option<Vec<DisruptItem>> {
+    let a = raw.find('[')?;
+    let b = raw.rfind(']')?;
+    if b <= a {
+        return None;
+    }
+    let mut v: Vec<DisruptItem> = serde_json::from_str(&raw[a..=b]).ok()?;
+    v.sort_by(|x, y| x.sta.total_cmp(&y.sta));
+    Some(v)
+}
+
+/// 原版 `FindOriginalSegment`：按 sta/end 精确匹配 → 区间包含 → sta 落在区间内
+fn find_original_clip<'a>(clips: &'a [Clip], sta: f64, end: f64) -> Option<&'a Clip> {
+    clips
+        .iter()
+        .find(|s| (s.sta - sta).abs() < 0.05 && (s.end - end).abs() < 0.05)
+        .or_else(|| clips.iter().find(|s| sta >= s.sta - 0.05 && end <= s.end + 0.05))
+        .or_else(|| clips.iter().find(|s| sta >= s.sta && sta < s.end))
+}
+
+/// 原版 `MapSegmentType`：srt/对话 → srt，hua/画面 → hua，其它 → narration
+fn map_segment_kind(t: &str) -> ClipKind {
+    match t.trim() {
+        "srt" | "对话" => ClipKind::Dialogue,
+        "hua" | "画面" => ClipKind::Picture,
+        _ => ClipKind::Narration,
+    }
+}
+
+/// 把模型返回的 `[{type,text,sta,end}]` 落成新的片段表（纯函数，便于单测）
+fn apply_disrupt_items(clips: &[Clip], items: &[DisruptItem]) -> Vec<Clip> {
+    let mut out = Vec::new();
+    for r in items {
+        if r.text.trim().is_empty() {
+            continue;
+        }
+        let orig = find_original_clip(clips, r.sta, r.end);
+        let (orig_text, kind) = match orig {
+            Some(s) => (s.orig.clone(), map_segment_kind(&r.kind)),
+            None => (String::new(), map_segment_kind(&r.kind)),
+        };
+        // 原版：只有 narration 才配音（text = 新文案）；srt/hua 走原片画面/原声，不配音
+        let text = match kind {
+            ClipKind::Narration => r.text.trim().to_string(),
+            _ => String::new(),
+        };
+        out.push(Clip {
+            sta: r.sta,
+            end: if r.end > r.sta + 0.05 { r.end } else { r.sta + 0.05 },
+            kind,
+            orig: orig_text,
+            text,
+            audio: None,
+            audio_dur: 0.0,
+        });
+    }
+    out
+}
+
+/// 直出单页·扰动改写（原版 `QuChongZhiChu.GenerateRewriteAsync` 的 `disrupt` 分支）：
+/// 提示词 = `GaixieSendWen1` 原文 + 【改写方式】+【保留原片比例】+【目标时长（秒）】+【输出语言】
+/// (+【额外要求】保留开头) + 原片脚本 JSON；模型返回一套新的 `[{type,text,sta,end}]` 脚本，
+/// sta/end 直接复制自原片片段（不重叠、按 sta 升序）。返回新的片段表（替换原片段表后照常配音）。
+pub async fn rewrite_disrupt(
+    cfg: &sj_core::Config,
+    model: &str,
+    clips: &[Clip],
+    opts: &DisruptOpts<'_>,
+) -> Result<Vec<Clip>> {
+    if clips.is_empty() {
+        anyhow::bail!("原片脚本为空，无法扰动改写");
+    }
+    let lang_name = match opts.lang {
+        "en" => "English",
+        "ja" => "日本語",
+        _ => "中文",
+    };
+    let mut rewrite_requirement = opts.custom_prompt.trim().to_string();
+    if rewrite_requirement.is_empty() {
+        rewrite_requirement = if opts.main_line {
+            crate::prompts::DISRUPT_MAIN_LINE.trim().to_string()
+        } else {
+            crate::prompts::DISRUPT_DEEP.trim().to_string()
+        };
+    }
+    let ratio = format!("{}%", opts.ratio_index.clamp(0, 10) * 10);
+    let max_end = clips.iter().map(|c| c.end).fold(f64::MIN, f64::max);
+    let min_sta = clips.iter().map(|c| c.sta).fold(f64::MAX, f64::min);
+    let orig_dur = max_end - min_sta;
+    let percent = opts.duration_percent / 100.0;
+    let mut target = round1(orig_dur * percent);
+    if target <= 0.0 {
+        target = round1(orig_dur / 2.0);
+    }
+    if target >= orig_dur {
+        target = round1(orig_dur - 0.1);
+    }
+    let script: Vec<serde_json::Value> = clips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            serde_json::json!({
+                "id": i + 1,
+                "type": c.kind.as_str(),
+                "text": c.orig.trim(),
+                "sta": round2(c.sta),
+                "end": round2(c.end),
+            })
+        })
+        .collect();
+    let keep_opening_instr = if opts.keep_opening {
+        "\n\n【额外要求】必须保留原视频开头部分的文案内容，后面的内容再按改写方式改写。"
+    } else {
+        ""
+    };
+    let system = format!(
+        "{}\n\n【改写方式】\n{}\n\n【保留原片比例】\n{}\n\n【目标时长（秒）】\n{}\n\n【输出语言】\n{}{}",
+        crate::prompts::GAIXIE_SEND_WEN1.trim_end(),
+        rewrite_requirement,
+        ratio,
+        target,
+        lang_name,
+        keep_opening_instr
+    );
+    let user = serde_json::Value::Array(script).to_string();
+    let copts = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system,
+        user,
+        temperature: 0.6,
+    };
+    let raw = sj_ai::chat(&copts).await?;
+    let items = parse_disrupt(&raw).ok_or_else(|| {
+        anyhow::anyhow!("扰动改写结果不是合法 JSON 数组：{}", raw.chars().take(200).collect::<String>())
+    })?;
+    let out = apply_disrupt_items(clips, &items);
+    if out.is_empty() {
+        anyhow::bail!("AI生成失败：所有文案内容均为空，请重试。");
+    }
+    Ok(out)
 }
 
 /// 原版 `ExportJianYing.PunctRegex`：`[，。！？；：、"''【】《》（）…—,\.!\?;:]+`
@@ -702,5 +1024,52 @@ mod tests {
         for s in &segs {
             assert!(full_len(&s.text) <= 12);
         }
+    }
+
+    #[test]
+    fn zhichu_quota_matches_original_compute_quantity() {
+        // narration 有原文：max = min(len*1.2, dur*cps)，min = max(4, max*0.8)
+        let c = Clip { sta: 0.0, end: 4.0, kind: ClipKind::Narration, orig: "一二三四五六七八九十".into(), text: String::new(), audio: None, audio_dur: 0.0 };
+        // len=10 → 12；dur*cps = 4*5 = 20 → max=12, min=round(9.6)=10
+        assert_eq!(quota_range_zhichu(&c, 5.0), (10, 12));
+        // narration 原文为空：min = max(4, dur*cps*0.8), max = dur*cps
+        let c2 = Clip { orig: String::new(), ..c.clone() };
+        assert_eq!(quota_range_zhichu(&c2, 5.0), (16, 20));
+        // srt 同空 narration
+        let c3 = Clip { kind: ClipKind::Dialogue, ..c.clone() };
+        assert_eq!(quota_range_zhichu(&c3, 5.0), (16, 20));
+        // hua：min=0, max=dur*cps
+        let c4 = Clip { kind: ClipKind::Picture, ..c.clone() };
+        assert_eq!(quota_range_zhichu(&c4, 5.0), (0, 20));
+    }
+
+    #[test]
+    fn keep_opening_cutoff_stops_at_5s() {
+        let mk = |a: f64, b: f64| Clip { sta: a, end: b, kind: ClipKind::Narration, orig: "x".into(), text: String::new(), audio: None, audio_dur: 0.0 };
+        let clips = vec![mk(0.0, 2.0), mk(2.0, 4.9), mk(4.9, 7.0), mk(7.0, 9.0)];
+        // sta<5.0 的段：0~2、2~4.9 → cutoff=2；4.9>=5? 否 → 也计入 → 3
+        assert_eq!(keep_opening_cutoff(&clips), 3);
+        let clips2 = vec![mk(0.0, 2.0), mk(5.0, 7.0)];
+        assert_eq!(keep_opening_cutoff(&clips2), 1);
+    }
+
+    #[test]
+    fn disrupt_items_map_to_clips() {
+        let mk = |a: f64, b: f64, k: ClipKind, t: &str| Clip { sta: a, end: b, kind: k, orig: t.into(), text: String::new(), audio: None, audio_dur: 0.0 };
+        let clips = vec![mk(0.0, 3.0, ClipKind::Narration, "原文一"), mk(3.0, 6.0, ClipKind::Dialogue, "原文二")];
+        let raw = r#"[{"type":"srt","text":"你好啊","sta":3.0,"end":6.0},{"type":"narration","text":"新解说词","sta":0.0,"end":3.0}]"#;
+        let items = parse_disrupt(raw).unwrap();
+        // 按 sta 升序
+        assert_eq!(items[0].sta, 0.0);
+        let out = apply_disrupt_items(&clips, &items);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind, ClipKind::Narration);
+        assert_eq!(out[0].text, "新解说词");
+        assert_eq!(out[0].orig, "原文一");
+        assert!(out[0].dubbed());
+        // srt 段不配音（text 清空、保留原声）
+        assert_eq!(out[1].kind, ClipKind::Dialogue);
+        assert_eq!(out[1].text, "");
+        assert!(!out[1].dubbed());
     }
 }

@@ -65,7 +65,15 @@ pub struct DirectReq<'a> {
     pub bgm: Option<&'a Path>,
     pub work: &'a Path,
     pub ffmpeg: &'a Path,
+    /// 本机字幕识别地址（未走火山时用）
     pub asr_url: &'a str,
+    /// 本机字幕引擎（sensevoice / whisper）
+    pub asr_engine: &'a str,
+    /// 字幕识别配置（原版 `SubtitleService.RecognizeAsync` 跟随 SettingsFile：火山 / 本机）
+    pub subtitle_source: &'a str,
+    pub zimu_api_key: &'a str,
+    pub zimu_resource_id: &'a str,
+    pub upload_key: &'a str,
     /// 日志回调（直出模块只打 INFO/WARN 级信息）
     pub log: &'a (dyn Fn(&str) + Send + Sync),
 }
@@ -884,14 +892,27 @@ pub struct SubLine {
 }
 
 async fn recognize_full_audio(req: &DirectReq<'_>, concat_out: &Path) -> Result<Vec<SubLine>> {
-    let wav = req.work.join("final_audio.wav");
-    sj_media::extract_audio(req.ffmpeg, concat_out, &wav).await.context("抽取成片音轨失败")?;
-    let asr = sj_ai::transcribe(req.asr_url, &wav).await.context("成片字幕识别不可用")?;
-    if asr.segments.is_empty() {
+    // 原版 RecognizeFullAudioAsync：`SubtitleService.RecognizeAsync(concatOut, …)` —— 跟随字幕配置，
+    // 火山 ASR 可用时走火山，否则本机 Whisper / SenseVoice（不再固定本机）
+    let acfg = crate::asr_rec::AsrCfg {
+        subtitle_source: req.subtitle_source,
+        zimu_api_key: req.zimu_api_key,
+        zimu_resource_id: req.zimu_resource_id,
+        upload_key: req.upload_key,
+        local_url: req.asr_url,
+        engine: req.asr_engine,
+    };
+    log(req.log, &format!("成片音轨再识别：{}", crate::asr_rec::describe(req.subtitle_source, req.zimu_api_key, req.asr_engine)));
+    let subwork = req.work.join("subasr");
+    let (segs, engine) = crate::asr_rec::recognize_file(req.ffmpeg, concat_out, &acfg, &subwork)
+        .await
+        .context("成片字幕识别不可用")?;
+    log(req.log, &format!("成片音轨再识别完成：{} 段（{engine}）", segs.len()));
+    if segs.is_empty() {
         bail!("识别字幕结果为空");
     }
     let mut lines: Vec<SubLine> = Vec::new();
-    for it in &asr.segments {
+    for it in &segs {
         let text = it.text.trim().to_string();
         if text.is_empty() {
             continue;
@@ -1418,6 +1439,11 @@ pub async fn preview_sweep_pip(
         work,
         ffmpeg,
         asr_url: "",
+        asr_engine: "sensevoice",
+        subtitle_source: "local",
+        zimu_api_key: "",
+        zimu_resource_id: "",
+        upload_key: "",
         log: &noop,
     };
     let pre = format!("fps={fps:.3}");

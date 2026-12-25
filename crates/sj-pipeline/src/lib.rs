@@ -21,12 +21,13 @@ pub mod cover;
 pub mod direct;
 pub mod huazi;
 pub mod jianying_draft;
+pub mod prompts;
 pub mod task;
 pub mod timeline;
 pub mod tts_block;
 pub use task::{
     gen_title, highlight_keywords, rewrite_script, run_task, split_lines, write_ass_full, Ctx2,
-    StageRec2, SubStyle, TaskJob, TaskReport,
+    ReviewGate, ReviewItem, StageRec2, SubStyle, TaskJob, TaskReport,
 };
 
 // ---------------------------------------------------------------- 上报接口

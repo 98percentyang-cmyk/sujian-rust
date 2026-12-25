@@ -60,6 +60,28 @@ pub struct TaskSettings {
     pub rewrite_no_change: bool,
     pub rewrite_deep: bool,
     pub keep_original: bool,
+    /// 原版直出单页（QuChongZhiChu）「改写模式」：true = 扰动改写（disrupt 分支），false = 普通改写
+    /// （`RewriteMode` 是原版 quchong_jianying_settings.txt 的键名，导入原版配置时兼容）
+    #[serde(default, alias = "RewriteMode")]
+    pub rewrite_disrupt: bool,
+    /// 原版直出单页「改写方式」：true = 主线剧情（DisruptMainLine），false = 深度改写（DisruptDeep）
+    #[serde(default)]
+    pub disrupt_main_line: bool,
+    /// 原版直出单页「保留原片比例」下拉索引（0..=10 → 0%..100%）
+    #[serde(default)]
+    pub original_ratio_index: i32,
+    /// 原版直出单页「目标时长」百分比（默认 50）
+    #[serde(default)]
+    pub duration_percent: f64,
+    /// 原版直出单页「自定义改写提示词」（留空 = 按改写方式用原版默认 主线/深度 提示词）
+    #[serde(default)]
+    pub rewrite_prompt: String,
+    /// 原版直出单页「保留开头」：开头 5 秒内（段起点 < 5s）的片段不参与改写
+    #[serde(default)]
+    pub keep_opening: bool,
+    /// 原版单页（直出 / 剪映版）「审核」：改写完成后暂停，弹窗逐段编辑解说文案再继续配音
+    #[serde(default)]
+    pub review: bool,
     pub deep_think: bool,
     pub language_code: String,
 
@@ -158,6 +180,13 @@ impl Default for TaskSettings {
             rewrite_no_change: false,
             rewrite_deep: false,
             keep_original: true,
+            rewrite_disrupt: false,
+            disrupt_main_line: false,
+            original_ratio_index: 0,
+            duration_percent: 50.0,
+            rewrite_prompt: String::new(),
+            keep_opening: false,
+            review: false,
             deep_think: false,
             language_code: "zh".into(),
 
