@@ -4,6 +4,7 @@
 //!   * 全流程只产生 2 个中间文件（audio.wav / sub.ass），其余在内存流转
 //!   * 每段独立计时，写入报告，可对比性能
 //!   * 硬件编码失败自动回退 x264，不因编码器问题中断任务
+#![recursion_limit = "512"]
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,12 @@ use std::time::Instant;
 
 use sj_media::{ComposeSpec, Encoder, MediaInfo, Segment};
 
+pub mod asr_rec;
 pub mod clips;
 pub mod cover;
+pub mod direct;
+pub mod huazi;
+pub mod jianying_draft;
 pub mod task;
 pub mod timeline;
 pub mod tts_block;

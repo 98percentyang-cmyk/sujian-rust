@@ -490,6 +490,17 @@ pub fn write_silence_24k(out: &Path, dur: f64) -> Result<()> {
     write_wav_24k(out, &vec![0u8; n])
 }
 
+/// 复制一段 24k 单声道 wav 并在末尾补 `pad_sec` 秒静音（原版 `EndPaddingMs` 每句说完的留白），
+/// 返回补齐后的总时长（秒）。
+pub fn pad_tail_24k(src: &Path, out: &Path, pad_sec: f64) -> Result<f64> {
+    let buf = std::fs::read(src).with_context(|| format!("读 {}", src.display()))?;
+    let mut pcm = wav_pcm(&buf)?.to_vec();
+    let pad_n = ((pad_sec.max(0.0) * 24000.0).round() as usize) * 2;
+    pcm.extend(std::iter::repeat(0u8).take(pad_n));
+    write_wav_24k(out, &pcm)?;
+    Ok(pcm.len() as f64 / 2.0 / 24000.0)
+}
+
 /// 裁掉一段 PCM（16bit/24k/单声道）首尾的静音，保留 `KEEP` 余量避免削掉气口。
 ///
 /// 逐句请求微软时，每句返回的音频都自带前导和尾随静音（实测平均每句约 1.3s，

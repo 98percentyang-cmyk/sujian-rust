@@ -46,6 +46,23 @@ pub struct TaskJob {
     /// 火山配音 cluster
     #[serde(default)]
     pub volcano_cluster: String,
+    /// AI 模型槽位（原版「AI 模型分配」页：分析剧情/生成文案/匹配画面/改写分析 等各自可指定模型）
+    #[serde(default)]
+    pub models: sj_core::settings::AiModels,
+    /// 预识别字幕（批量页逐任务「识别字幕」/ 导入 SRT JSON 得到，空则走缓存或自动识别）
+    #[serde(default)]
+    pub srt_json: String,
+    /// 字幕提取方式 local | volcano（来自 SettingsFile.top-level subtitle_source）
+    #[serde(default)]
+    pub subtitle_source: String,
+    /// 火山字幕识别 ApiKey / ResourceId
+    #[serde(default)]
+    pub zimu_api_key: String,
+    #[serde(default)]
+    pub zimu_resource_id: String,
+    /// 算力平台 Key（火山字幕识别上传音频用，原版 Tools.GetAIKey）
+    #[serde(default)]
+    pub upload_key: String,
 }
 
 impl TaskJob {
@@ -64,18 +81,49 @@ impl TaskJob {
             volcano_tts_app_id: String::new(),
             volcano_tts_token: String::new(),
             volcano_cluster: String::new(),
+            models: Default::default(),
+            srt_json: String::new(),
+            subtitle_source: "local".into(),
+            zimu_api_key: String::new(),
+            zimu_resource_id: String::new(),
+            upload_key: String::new(),
         }
     }
 
-    /// 配音平台规范化为三个内部分支
-    pub fn voice_kind(&self) -> &'static str {
-        let p = self.task.voice_platform.as_str();
-        if p.contains("微软") || p.to_ascii_lowercase().contains("edge") {
-            "edge"
-        } else if p.contains("火山") {
-            "volcano"
+    /// 取模型槽位：槽位为空则回退全局默认模型
+    pub fn model_for(&self, slot: &str) -> Option<String> {
+        let m = match slot {
+            "plot" => self.models.plot.model.trim(),
+            "script" => self.models.script.model.trim(),
+            "match_shot" => self.models.match_shot.model.trim(),
+            "find_shot" => self.models.find_shot.model.trim(),
+            "huazi_sfx" => self.models.huazi_sfx.model.trim(),
+            "rewrite_analysis" => self.models.rewrite_analysis.model.trim(),
+            "search_bg" => self.models.search_bg.model.trim(),
+            "translate" => self.models.translate.model.trim(),
+            "video_analysis" => self.models.video_analysis.model.trim(),
+            _ => "",
+        };
+        if m.is_empty() {
+            None
         } else {
-            "cosyvoice"
+            Some(m.to_string())
+        }
+    }
+
+    /// 配音平台规范化为内部分支：微软/edge → "edge"，火山 → "volcano"，CosyVoice/声音克隆 → "cosyvoice"。
+    /// 其它平台（阿里云/腾讯云/百度等尚未接入）返回 None，调用方必须明确报错，不能静默错配到别的引擎。
+    pub fn voice_kind(&self) -> Option<&'static str> {
+        let p = self.task.voice_platform.trim();
+        let low = p.to_ascii_lowercase();
+        if p.is_empty() || p.contains("微软") || low.contains("edge") {
+            Some("edge")
+        } else if p.contains("火山") || low.contains("volcano") {
+            Some("volcano")
+        } else if low.contains("cosy") || p.contains("克隆") {
+            Some("cosyvoice")
+        } else {
+            None
         }
     }
 
@@ -122,6 +170,12 @@ pub struct TaskReport {
     /// 导出的剪映草稿目录（未导出为空）
     #[serde(default)]
     pub draft: String,
+    /// 本任务落盘的 `srt.json`（原版 PrepareSrtJsonAsync，批量页「另存 SRT JSON」查看）
+    #[serde(default)]
+    pub srt_json: String,
+    /// 本任务落盘的 `gaixie_video.json`（原版 RunAnalysisAsync，批量页「另存改写 JSON」查看）
+    #[serde(default)]
+    pub gaixie_json: String,
 }
 
 pub struct Ctx2<'a> {
@@ -488,6 +542,9 @@ pub fn highlight_keywords(line: &str, keywords: &[String], color: &str) -> Strin
 pub struct SubStyle {
     pub font: String,
     pub size: u32,
+    /// 原版剪映版字幕：直接给定像素字号（剪映字号换算结果）；`Some` 时按原版剪映草稿样式烧制
+    /// （微软雅黑常规、白字黑边 0.06×字号、无阴影）。`None` 走直出版的 4.2× 换算 + 加粗。
+    pub px_size: Option<u32>,
     /// 关键词独立字体（"默认随机" 表示跟随正文字体）
     pub kw_font: String,
     /// 关键词独立字号（0 表示按正文 ×1.06）
@@ -510,14 +567,27 @@ pub fn write_ass_full(
     use_huazi: bool,
 ) -> Result<PathBuf> {
     let p = dir.join("sub.ass");
-    let bold = -1;
-    // 字号按 1080 宽基准换算到实际画布
+    let jy = st.px_size.is_some();
+    let bold = if jy { 0 } else { -1 };
+    // 字号按 1080 宽基准换算到实际画布（原版剪映版直接给像素字号）
     let scale = st.play_h as f32 / 1920.0;
-    let size = ((st.size as f32) * 4.2 * scale.max(0.4)).round().max(18.0);
-    let kw_size = if st.kw_size > 0 {
+    let size = match st.px_size {
+        Some(px) => px.max(18) as f32,
+        None => ((st.size as f32) * 4.2 * scale.max(0.4)).round().max(18.0),
+    };
+    let kw_size = if st.px_size.is_some() {
+        size
+    } else if st.kw_size > 0 {
         ((st.kw_size as f32) * 4.2 * scale.max(0.4)).round().max(18.0)
     } else {
         size * 1.06
+    };
+    // 原版剪映草稿文本样式：border_width 0.06（描边约为字号的 6%），无阴影
+    let (outline_w, shadow_w) = if jy { ((size * 0.06).round().max(2.0), 0) } else { (3.0, 1) };
+    let margin_v = if jy {
+        (st.play_h as f32 * 0.105).round() as u32
+    } else {
+        (st.play_h as f32 * 0.10) as u32
     };
     let kw_font = if st.kw_font.trim().is_empty() { st.font.clone() } else { st.kw_font.clone() };
     let hz_size = size * 1.5;
@@ -527,16 +597,16 @@ pub fn write_ass_full(
     s.push_str("[V4+ Styles]\n");
     s.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     s.push_str(&format!(
-        "Style: Default,{},{},{},&H000000FF,{},{},{},0,0,0,100,100,0,0,1,3,1,2,60,60,{},1\n",
+        "Style: Default,{},{},{},&H000000FF,{},{},{},0,0,0,100,100,0,0,1,{},{},2,60,60,{},1\n",
         st.font, size as u32, hex_to_ass(&st.text_color), hex_to_ass(&st.border_color),
         hex_to_ass(&st.text_color), bold,
-        (st.play_h as f32 * 0.10) as u32
+        outline_w, shadow_w, margin_v
     ));
     s.push_str(&format!(
         "Style: Kw,{},{},{},&H000000FF,{},{},{},0,0,0,100,100,0,0,1,4,1,2,60,60,{},1\n",
         kw_font, kw_size as u32, hex_to_ass(&st.kw_color), hex_to_ass(&st.kw_border),
         hex_to_ass(&st.kw_color), bold,
-        (st.play_h as f32 * 0.10) as u32
+        margin_v
     ));
     s.push_str(&format!(
         "Style: Huazi,{},{},{},&H000000FF,{},{},{},0,0,0,100,100,0,0,1,5,2,2,60,60,{},1\n\n",
@@ -585,11 +655,26 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         stages.push(StageRec2 { name: name.into(), ms, note: note.into() });
     };
     let task = &job.task;
+    // 两套独立管线（对齐原版）：
+    //   * 剪映版（quchong_jianying / batch_jianying）：原片 + 三档变速合成一镜到底 + 字幕样式取剪映草稿；
+    //     P8 导出真实剪映草稿。
+    //   * 直出版（quchong_zhichu / batch_zhichu / batch_duanju / duanju / yingshi）：走原版 QuChongZhiChu
+    //     RenderVideoAsync 独立管线（direct.rs）：遮挡原字幕 → 逐段渲染（setpts/居中裁/loudnorm）→ 连续原声段合并 →
+    //     concat → 扫光/画中画 → 成片音轨再 ASR 出字幕 → BuildSegAss → 烧录混音。直出版不导出剪映草稿（原版同）。
+    let jy_like = matches!(job.profile.as_str(), "quchong_jianying" | "batch_jianying");
+    // 批量直出（原版 PiliangZhiChu）：解说段配音 trim_center=true → 段时长取 min(配音, 原段)，居中裁不变速
+    let mut direct_task = job.task.clone();
+    if matches!(job.profile.as_str(), "batch_zhichu" | "batch_duanju") {
+        direct_task.trim_center = true;
+    }
+    let direct_no_rewrite = !jy_like && job.dedup_only;
     let out_dir = if task.output_path.trim().is_empty() {
         PathBuf::from(&ctx.cfg.out_dir)
     } else {
         PathBuf::from(&task.output_path)
     };
+    // 直出版（单页 QuChongZhiChu L1897 / 批量 PiliangZhiChu）：成片写进 `<输出目录>\处理成功\<成片名>.mp4`
+    let out_dir = if jy_like { out_dir } else { out_dir.join("处理成功") };
     tokio::fs::create_dir_all(&out_dir).await.ok();
 
     let src_stem = sj_core::safe_name(
@@ -629,42 +714,103 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     // 配音轨总长（= Σ 各段目标时长，与成片时间轴总长一致）
     let mut voice_total: f64 = 0.0;
     let mut bgm_path: Option<PathBuf> = None;
+    // 剪映草稿条目（原版 ConvertToPipeiJson 的 Config.PipeiListModel）：P4 装配时逐段收集，P8 写真实草稿
+    let mut draft_items: Vec<crate::jianying_draft::DraftItem> = Vec::new();
+    // 直出版条目（原版 ConvertToPipeiJson 的 PipeiListModel，P6 交给 direct.rs 逐段渲染）
+    let mut direct_items: Vec<crate::direct::DirectItem> = Vec::new();
     let mut title = String::new();
+    let mut srt_json_out = String::new();
+    let mut gaixie_json_out = String::new();
 
     if !job.dedup_only {
-        // ---- P1 抽音
-        ctx.stage("P1 抽音", 0.0);
-        ctx.check()?;
-        let t = Instant::now();
-        let wav = work.join("audio.wav");
-        let mut has_audio = info.has_audio;
-        if has_audio {
-            if let Err(e) = sj_media::extract_audio(&ctx.tools.ffmpeg, input, &wav).await {
-                ctx.log("WARN", &format!("抽音失败：{e}"));
-                has_audio = false;
+        // 字幕来源优先级（原版）：批量页逐任务预识别的 SRT JSON → 视频字幕缓存（原版 VideoDatabase）→ 现场识别
+        let mut pre_segs: Option<Vec<Segment>> = None;
+        let mut pre_src = "";
+        if !job.srt_json.trim().is_empty() {
+            match crate::asr_rec::read_srt_json(Path::new(job.srt_json.trim())) {
+                Some(s) if !s.is_empty() => {
+                    pre_segs = Some(s);
+                    pre_src = "指定 SRT JSON";
+                }
+                _ => ctx.log("WARN", &format!("指定字幕 JSON 无效或为空：{}，改走自动识别", job.srt_json)),
             }
         }
-        timed("P1 抽音", t, if has_audio { "16k 单声道" } else { "无音轨" });
-
-        // ---- P2 识别
-        if has_audio {
-            ctx.stage("P2 字幕识别", 0.0);
+        if pre_segs.is_none() {
+            if let Some(s) = crate::asr_rec::read_cache(input) {
+                if !s.is_empty() {
+                    pre_segs = Some(s);
+                    pre_src = "字幕缓存（同原版 VideoDatabase）";
+                }
+            }
+        }
+        if let Some(segs) = pre_segs {
+            ctx.stage("P1/P2 字幕", 0.0);
+            ctx.check()?;
+            segments = segs;
+            asr_segs = segments.clone();
+            script = asr_segs.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join("");
+            ctx.log("INFO", &format!("使用{pre_src}：{} 段 / {} 字", asr_segs.len(), script.chars().count()));
+            timed("P1/P2 字幕", Instant::now(), pre_src);
+        } else {
+            // ---- P1 抽音
+            ctx.stage("P1 抽音", 0.0);
             ctx.check()?;
             let t = Instant::now();
-            let asr_url = ctx.cfg.asr_url().to_string();
-            let engine = if ctx.cfg.asr_engine == "sensevoice" { "SenseVoice" } else { "Whisper" };
-            ctx.log("INFO", &format!("字幕识别引擎：{engine}（{asr_url}）"));
-            match sj_ai::transcribe(&asr_url, &wav).await {
-                Ok(asr) if !asr.segments.is_empty() => {
-                    script = asr.full_text();
-                    segments = asr.segments;
-                    asr_segs = segments.clone();
-                    ctx.log("INFO", &format!("识别 {} 段 / {} 字", segments.len(), script.chars().count()));
+            let wav = work.join("audio.wav");
+            let mut has_audio = info.has_audio;
+            if has_audio {
+                if let Err(e) = sj_media::extract_audio(&ctx.tools.ffmpeg, input, &wav).await {
+                    ctx.log("WARN", &format!("抽音失败：{e}"));
+                    has_audio = false;
                 }
-                Ok(_) => ctx.log("WARN", "识别结果为空"),
-                Err(e) => ctx.log("WARN", &format!("字幕识别不可用：{e}")),
             }
-            timed("P2 字幕识别", t, &format!("{} 段 · {engine}", segments.len()));
+            timed("P1 抽音", t, if has_audio { "16k 单声道" } else { "无音轨" });
+
+            // ---- P2 识别（火山 ASR / 本机 Whisper·SenseVoice，对齐原版 SubtitleService）
+            if has_audio {
+                ctx.stage("P2 字幕识别", 0.0);
+                ctx.check()?;
+                let t = Instant::now();
+                let acfg = crate::asr_rec::AsrCfg {
+                    subtitle_source: &job.subtitle_source,
+                    zimu_api_key: &job.zimu_api_key,
+                    zimu_resource_id: &job.zimu_resource_id,
+                    upload_key: &job.upload_key,
+                    local_url: ctx.cfg.asr_url(),
+                    engine: &ctx.cfg.asr_engine,
+                };
+                ctx.log(
+                    "INFO",
+                    &format!("字幕识别：{}", crate::asr_rec::describe(&job.subtitle_source, &job.zimu_api_key, &ctx.cfg.asr_engine)),
+                );
+                match crate::asr_rec::recognize_file(&ctx.tools.ffmpeg, input, &acfg, &work).await {
+                    Ok((segs, engine)) => {
+                        script = segs.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join("");
+                        segments = segs;
+                        asr_segs = segments.clone();
+                        ctx.log("INFO", &format!("识别 {} 段 / {} 字（{engine}）", segments.len(), script.chars().count()));
+                        if let Some(cp) = crate::asr_rec::write_cache(input, &asr_segs) {
+                            ctx.log("INFO", &format!("字幕已写入缓存：{}", cp.display()));
+                        }
+                        timed("P2 字幕识别", t, &format!("{} 段 · {engine}", segments.len()));
+                    }
+                    Err(e) => {
+                        ctx.log("WARN", &format!("字幕识别不可用：{e:#}"));
+                        timed("P2 字幕识别", t, "失败");
+                    }
+                }
+            }
+        }
+        // 原版 PrepareSrtJsonAsync / RunAnalysisAsync 落盘：工作目录 srt.json（供「另存 SRT JSON」查看）
+        if !asr_segs.is_empty() {
+            let sjp = work.join("srt.json");
+            match crate::asr_rec::write_srt_json(&sjp, &asr_segs) {
+                Ok(()) => {
+                    srt_json_out = sjp.to_string_lossy().to_string();
+                    ctx.log("INFO", &format!("字幕 JSON 已保存：{}", sjp.display()));
+                }
+                Err(e) => ctx.log("WARN", &format!("字幕 JSON 保存失败：{e:#}")),
+            }
         }
 
 // ---- P2.5 片段归类（原版 QuChongJianYing.RunAnalysisAsync）
@@ -675,7 +821,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             ctx.stage("P2.5 片段归类", 0.0);
             ctx.check()?;
             let t = Instant::now();
-            let model = ctx.cfg.llm_model.clone();
+            let model = job.model_for("rewrite_analysis").unwrap_or_else(|| ctx.cfg.llm_model.clone());
             let (cs, cnote, ai_ok) = crate::clips::classify_clips(ctx.cfg, &model, &asr_segs).await;
             if ai_ok {
                 ctx.log("INFO", &format!("片段归类：{cnote}"));
@@ -684,6 +830,21 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             }
             clips = cs;
             timed("P2.5 片段归类", t, &cnote);
+            // 原版 RunAnalysisAsync 落盘 gaixie_video.json（批量页「另存改写 JSON」查看）
+            if !clips.is_empty() {
+                let gj = work.join("gaixie_video.json");
+                let segs: Vec<(f64, f64, String, String)> = clips
+                    .iter()
+                    .map(|c| (c.sta, c.end, c.kind.as_str().to_string(), c.orig.clone()))
+                    .collect();
+                match crate::asr_rec::write_gaixie_json(&gj, &segs) {
+                    Ok(()) => {
+                        gaixie_json_out = gj.to_string_lossy().to_string();
+                        ctx.log("INFO", &format!("改写分析 JSON 已保存：{}", gj.display()));
+                    }
+                    Err(e) => ctx.log("WARN", &format!("改写分析 JSON 保存失败：{e:#}")),
+                }
+            }
         }
 
         // ---- P3 文案（原版 GenerateRewriteAsync：整篇一次批量改写 + 区间字数，随后审核）
@@ -712,7 +873,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 }
                 note3 = format!("不改写 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
             } else {
-                let model = ctx.cfg.llm_model.clone();
+                let model = job.model_for("script").unwrap_or_else(|| ctx.cfg.llm_model.clone());
                 match crate::clips::rewrite_clips(ctx.cfg, &model, &mut clips, &task.language_code, task.keep_original, cps).await {
                     Ok(r) => {
                         ctx.log("INFO", &format!("批量文案：{}", r.note));
@@ -788,10 +949,17 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         let t = Instant::now();
         let max_chars = job.jianying.max_chars();
         let mut note4 = "跳过（无文案或未配置配音）".to_string();
-        let kind = job.voice_kind();
+        let kind_opt = job.voice_kind();
         let dub_ids: Vec<usize> = clips.iter().enumerate().filter(|(_, c)| c.dubbed()).map(|(i, _)| i).collect();
+        if !dub_ids.is_empty() && kind_opt.is_none() {
+            bail!(
+                "配音平台「{}」尚未接入（当前支持：微软 EdgeTTS、火山 TTS、CosyVoice），请改选已支持的配音平台",
+                task.voice_platform
+            );
+        }
+        let kind = kind_opt.unwrap_or("edge");
         let tts_ready = if dub_ids.is_empty() {
-            false
+            true
         } else {
             match kind {
                 "edge" => true,
@@ -799,6 +967,16 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 _ => !ctx.cfg.voice_ref_wav.trim().is_empty() && Path::new(&ctx.cfg.voice_ref_wav).is_file(),
             }
         };
+        if !dub_ids.is_empty() && !tts_ready {
+            bail!(
+                "{} 配音未就绪：{}，无法跳过配音直接出片",
+                kind,
+                match kind {
+                    "volcano" => "未配置火山 AppID / Token",
+                    _ => "未配置 CosyVoice 参考音（voice_ref_wav 为空或文件不存在）",
+                }
+            );
+        }
         if tts_ready {
             ctx.log(
                 "INFO",
@@ -918,20 +1096,52 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             // 组装配音轨 + 字幕段 + 时间轴片段表（原版 ConvertToPipeiJson → BuildDraftContent）
             //   解说段 → 配音真实时长；对白段（保留原片）→ 原声切片；画面段 → 静音；
             //   每段「目标时长」随后交给 timeline::build_pieces 做原版三档变速。
+            //   原版 JianyingCfg.EndPaddingMs：解说段说完后再留 pad 秒空白，目标时长 = 配音时长 + pad
+            //   （对白/画面段不补）。剪映版按配置生效；是否走剪映版由 jy_like 决定。
+            let pad_sec = if jy_like { job.jianying.end_padding_ms as f64 / 1000.0 } else { 0.0 };
             let mut out_segments: Vec<Segment> = Vec::new();
             let mut files: Vec<PathBuf> = Vec::new();
             let mut cursor = 0.0f64;
             for (i, c) in clips.iter().enumerate() {
                 let dubbed = c.dubbed() && c.audio.is_some();
-                let target = if dubbed { c.audio_dur.max(0.2) } else { c.dur() };
+                let raw_target = if dubbed { c.audio_dur.max(0.2) } else { c.dur() };
+                if !jy_like {
+                    // 直出版：不做整轨拼接/时间轴映射，逐段交给 direct.rs（原版 PipeiListModel 的 narration/srt/hua）
+                    let dk = match c.kind {
+                        crate::clips::ClipKind::Narration => "narration",
+                        crate::clips::ClipKind::Dialogue => "srt",
+                        _ => "hua",
+                    };
+                    direct_items.push(crate::direct::DirectItem {
+                        kind: dk.into(),
+                        sta: c.sta,
+                        end: c.end,
+                        text: if dubbed { c.text.clone() } else { String::new() },
+                        audio: if dubbed { c.audio.clone() } else { None },
+                        audio_dur: if dubbed { raw_target } else { 0.0 },
+                    });
+                    cursor += raw_target;
+                    continue;
+                }
+                let target = if dubbed { raw_target + pad_sec } else { raw_target };
+                // 原版只为 narration（已改写文案）生成字幕；对白段没有字幕轨（draft text 轨只来自 narration）
                 if dubbed {
                     out_segments.extend(crate::clips::subtitle_segments(&c.text, cursor, target, max_chars));
-                } else if c.kind == crate::clips::ClipKind::Dialogue && !c.orig.trim().is_empty() {
-                    out_segments.extend(crate::clips::subtitle_segments(&c.orig, cursor, target, max_chars));
                 }
                 let item_wav = work.join(format!("clip_{:04}.wav", i));
                 if dubbed {
-                    files.push(c.audio.clone().unwrap());
+                    if pad_sec > 0.001 {
+                        let src = c.audio.clone().unwrap();
+                        match crate::tts_block::pad_tail_24k(&src, &item_wav, pad_sec) {
+                            Ok(_) => files.push(item_wav.clone()),
+                            Err(e) => {
+                                ctx.log("WARN", &format!("配音补留白失败（#{}），改用未补留白版本：{e:#}", i + 1));
+                                files.push(src);
+                            }
+                        }
+                    } else {
+                        files.push(c.audio.clone().unwrap());
+                    }
                 } else if c.kind == crate::clips::ClipKind::Dialogue {
                     match crate::tts_block::slice_original_audio(&ctx.tools.ffmpeg, input, c.sta, target, &item_wav).await {
                         Ok(()) => files.push(item_wav.clone()),
@@ -946,40 +1156,85 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     files.push(item_wav.clone());
                 }
                 pieces.push(crate::timeline::Piece { sta: c.sta, end: c.end, target: Some(target) });
+                {
+                    let (dk, dtext, daudio, adur) = if dubbed {
+                        ("narration", c.text.clone(), c.audio.clone(), raw_target)
+                    } else {
+                        let k = match c.kind {
+                            crate::clips::ClipKind::Narration => "narration",
+                            crate::clips::ClipKind::Dialogue => "srt",
+                            _ => "hua",
+                        };
+                        (k, String::new(), None, 0.0)
+                    };
+                    draft_items.push(crate::jianying_draft::DraftItem {
+                        kind: dk.into(),
+                        text: dtext,
+                        sta: c.sta,
+                        end: c.end,
+                        audio: daudio,
+                        audio_dur: adur,
+                    });
+                }
                 cursor += target;
             }
-            let list = work.join("voice_list.txt");
-            let mut cbuf = String::new();
-            for f in &files {
-                cbuf.push_str(&format!("file '{}'\n", f.to_string_lossy().replace('\\', "/")));
-            }
-            tokio::fs::write(&list, cbuf).await.ok();
-            let out = work.join("voice.wav");
-            match sj_media::concat_videos(&ctx.tools.ffmpeg, &list, &out).await {
-                Ok(()) => {
-                    voice_wav = Some(out);
-                    voice_total = cursor;
-                    segments = out_segments;
-                    note4 = format!(
-                        "{} 段配音（+{} 段原声/留白）· 配音轨 {:.1}s ↔ 原片 {:.1}s",
-                        dub_ids.len(),
-                        clips.len() - dub_ids.len(),
-                        cursor,
-                        info.duration
-                    );
-                    ctx.log("INFO", &format!("配音轨组装：{} 个音频块 → voice.wav（{:.2}s）", files.len(), cursor));
+            if jy_like {
+                let list = work.join("voice_list.txt");
+                let mut cbuf = String::new();
+                for f in &files {
+                    cbuf.push_str(&format!("file '{}'\n", f.to_string_lossy().replace('\\', "/")));
                 }
-                Err(e) => {
-                    ctx.log("WARN", &format!("配音轨拼接失败，沿用原音轨：{e:#}"));
-                    pieces.clear();
-                    voice_total = 0.0;
+                tokio::fs::write(&list, cbuf).await.ok();
+                let out = work.join("voice.wav");
+                match sj_media::concat_videos(&ctx.tools.ffmpeg, &list, &out).await {
+                    Ok(()) => {
+                        voice_wav = Some(out);
+                        voice_total = cursor;
+                        segments = out_segments;
+                        note4 = format!(
+                            "{} 段配音（+{} 段原声/留白）· 配音轨 {:.1}s ↔ 原片 {:.1}s",
+                            dub_ids.len(),
+                            clips.len() - dub_ids.len(),
+                            cursor,
+                            info.duration
+                        );
+                        ctx.log("INFO", &format!("配音轨组装：{} 个音频块 → voice.wav（{:.2}s）", files.len(), cursor));
+                    }
+                    Err(e) => {
+                        ctx.log("WARN", &format!("配音轨拼接失败，沿用原音轨：{e:#}"));
+                        pieces.clear();
+                        voice_total = 0.0;
+                    }
                 }
+            } else {
+                note4 = format!(
+                    "{} 段配音（+{} 段原声/画面）· 直出版逐段渲染",
+                    dub_ids.len(),
+                    clips.len() - dub_ids.len()
+                );
             }
         }
         timed("P4 配音", t, &note4);
 
-        // ---- BGM
-        if task.use_bgm {
+        // ---- BGM（原版剪映版：JianyingCfg.UseBgm + BgmVolumeDb，曲库 = 原版 BaseData\JyBag\Bgm）
+        if jy_like {
+            if job.jianying.use_bgm {
+                let dir = if !ctx.cfg.bgm_dir.trim().is_empty() {
+                    ctx.cfg.bgm_dir.clone()
+                } else if let Some(bd) = ctx.cfg.base_data_dir() {
+                    bd.join("JyBag").join("Bgm").to_string_lossy().to_string()
+                } else {
+                    String::new()
+                };
+                match pick_bgm_dir(&dir, job.jianying.bgm_index) {
+                    Some(b) => {
+                        ctx.log("INFO", &format!("BGM：{}（原版曲库，音量 {:.1} dB）", b.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), job.jianying.bgm_volume_db));
+                        bgm_path = Some(b);
+                    }
+                    None => ctx.log("WARN", &format!("BGM 未找到：曲库目录 [{}] 里没有可用 mp3（已按原版静音处理）", dir)),
+                }
+            }
+        } else if task.use_bgm {
             if let Some(b) = pick_bgm(&ctx.cfg.bgm_dir) {
                 bgm_path = Some(b);
             }
@@ -989,17 +1244,52 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     // ---- P5 字幕文件
     let w = if info.width > 0 { info.width } else { 1080 };
     let h = if info.height > 0 { info.height } else { 1920 };
-    let st = SubStyle {
-        font: sj_media::font_file(&task.sub_font_name),
-        size: task.sub_font_size,
-        kw_font: sj_media::font_file(&task.kw_font_name),
-        kw_size: task.kw_font_size,
-        text_color: task.sub_text_color.clone(),
-        border_color: task.sub_border_color.clone(),
-        kw_color: task.kw_text_color.clone(),
-        kw_border: task.kw_border_color.clone(),
-        play_w: w,
-        play_h: h,
+    let st = if jy_like {
+        // 原版剪映草稿文本样式（见 draft_content.json 的 materials.texts）：
+        //   font = C:/Windows/Fonts/msyh.ttc（常规、不加粗），size = 剪映字号（1 字号 ≈ 6px@1080p），
+        //   白字 + 黑描边（border_width 0.06×字号），无阴影，定位 y = -0.73（画面下方）
+        let unit = w.min(h) as f32 / 1080.0;
+        // 原版 JianyingExportHelper.ResolveFontSizeByIndex：index>0 时字号 = index+4（5..=20），否则 12。
+        // 配置里 SubFontSize=12 只是占位，原版实际写进草稿的是按索引解析出的 11。
+        let jy_size: u32 = {
+            let idx = job.jianying.sub_font_size_index;
+            if idx > 0 {
+                let n = idx + 4;
+                if (5..=20).contains(&n) { n } else { 12 }
+            } else if job.jianying.sub_font_size > 0 {
+                job.jianying.sub_font_size
+            } else {
+                12
+            }
+        };
+        let px = (jy_size as f32 * 6.0 * unit).round() as u32;
+        SubStyle {
+            font: "C:/Windows/Fonts/msyh.ttc".to_string(),
+            size: jy_size,
+            px_size: Some(px.max(18)),
+            kw_font: "C:/Windows/Fonts/msyh.ttc".to_string(),
+            kw_size: job.jianying.kw_font_size,
+            text_color: job.jianying.sub_text_color.clone(),
+            border_color: job.jianying.sub_border_color.clone(),
+            kw_color: job.jianying.kw_text_color.clone(),
+            kw_border: job.jianying.kw_border_color.clone(),
+            play_w: w,
+            play_h: h,
+        }
+    } else {
+        SubStyle {
+            font: sj_media::font_file(&task.sub_font_name),
+            size: task.sub_font_size,
+            px_size: None,
+            kw_font: sj_media::font_file(&task.kw_font_name),
+            kw_size: task.kw_font_size,
+            text_color: task.sub_text_color.clone(),
+            border_color: task.sub_border_color.clone(),
+            kw_color: task.kw_text_color.clone(),
+            kw_border: task.kw_border_color.clone(),
+            play_w: w,
+            play_h: h,
+        }
     };
     let ass = if !segments.is_empty() {
         Some(write_ass_full(&work, &segments, &st, &job.jianying.keywords, task.use_keyword && job.jianying.use_keyword, task.use_huazi)?)
@@ -1011,9 +1301,170 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     ctx.stage("P6 合成", 0.0);
     ctx.check()?;
     let t = Instant::now();
-    let out_path = out_dir.join(format!("{}_{}{}.mp4", stem, sj_core::timestamp(), tag));
-    let enc = sj_media::Encoder::from_name(&job.encoder).unwrap_or(ctx.tools.encoder);
-    let pip = if task.use_pip_mask {
+    let out_path = if jy_like {
+        out_dir.join(format!("{}_{}{}.mp4", stem, sj_core::timestamp(), tag))
+    } else {
+        // 原版 GetUniquePath：`<成片名>.mp4`，重名依次 `_2`、`_3`…
+        let mut p = out_dir.join(format!("{stem}.mp4"));
+        let mut k = 2;
+        while p.exists() {
+            p = out_dir.join(format!("{stem}_{k}.mp4"));
+            k += 1;
+        }
+        p
+    };
+    let used: Encoder;
+    // ---- 直出版（原版 QuChongZhiChu.RenderVideoAsync 独立管线，direct.rs）
+    let direct_mode = !jy_like && !job.dedup_only && !direct_items.is_empty();
+    if direct_no_rewrite {
+        // 原版批量直出「不修改文案」：RenderVideoNoRewriteAsync —— fps 归一 + 扫光/画中画，音频直拷，
+        // 不去重、不遮挡、不加字幕（其余 AI 步骤在上游 job.dedup_only 已跳过）
+        let bitrate_k = probe_bitrate_k(&ctx.tools.ffprobe, input).await;
+        let req = crate::direct::DirectReq {
+            input,
+            items: &[],
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            has_audio: info.has_audio,
+            bitrate_k,
+            task: &direct_task,
+            keywords: &[],
+            huazi: &[],
+            huazi_sfx: None,
+            fonts_dir: None,
+            bgm: None,
+            work: &work,
+            ffmpeg: &ctx.tools.ffmpeg,
+            asr_url: ctx.cfg.asr_url(),
+            log: &|m: &str| ctx.log("INFO", m),
+        };
+        match crate::direct::render_no_rewrite(&req, info.duration).await {
+            Ok(o) => {
+                tokio::fs::copy(&o, &out_path).await
+                    .with_context(|| format!("直出(不修改文案)成片复制失败：{} → {}", o.display(), out_path.display()))?;
+                ctx.log("INFO", &format!("直出（不修改文案）：fps 归一 + 扫光/画中画，码率 {}k · 成片 {}", bitrate_k, out_path.display()));
+                used = Encoder::X264;
+                timed("P6 合成", t, &format!("{} · 直出版（不修改文案）", used.label()));
+            }
+            Err(e) => return Err(anyhow::anyhow!("直出（不修改文案）渲染失败：{e:#}")),
+        }
+    } else if direct_mode {
+        let bitrate_k = probe_bitrate_k(&ctx.tools.ffprobe, input).await;
+        let mut keywords: Vec<String> = job.jianying.keywords.clone();
+        if direct_task.use_keyword && keywords.is_empty() {
+            match extract_keywords_llm(ctx.cfg, &job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone()), &direct_items).await {
+                Ok(k) if !k.is_empty() => {
+                    ctx.log("INFO", &format!("AI 关键词 {} 个：{}", k.len(), k.join(" / ")));
+                    keywords = k;
+                }
+                Ok(_) => ctx.log("INFO", "AI 关键词提取返回空，本次不做关键词高亮"),
+                Err(e) => ctx.log("WARN", &format!("AI 关键词提取失败，本次不做关键词高亮：{e:#}")),
+            }
+        }
+        let mut bgm: Option<PathBuf> = None;
+        if direct_task.use_bgm {
+            let dir = if !ctx.cfg.bgm_dir.trim().is_empty() {
+                ctx.cfg.bgm_dir.clone()
+            } else if let Some(bd) = ctx.cfg.base_data_dir() {
+                bd.join("JyBag").join("Bgm").to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+            let bgms = list_bgm_dir(&dir);
+            if bgms.is_empty() {
+                ctx.log("WARN", &format!("BGM 未找到：曲库目录 [{}] 里没有可用 mp3，本次无 BGM", dir));
+            } else {
+                let slot = job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                match match_bgm_llm(ctx.cfg, &slot, &direct_items, &bgms).await {
+                    Ok(Some(p)) => {
+                        ctx.log("INFO", &format!("BGM（AI 匹配）：{}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()));
+                        bgm = Some(p);
+                    }
+                    Ok(None) => {
+                        ctx.log("WARN", "BGM AI 匹配失败，按原版回退曲库第一首");
+                        bgm = bgms.first().map(|b| b.path.clone());
+                    }
+                    Err(e) => {
+                        ctx.log("WARN", &format!("BGM AI 匹配失败（{e:#}），按原版回退曲库第一首"));
+                        bgm = bgms.first().map(|b| b.path.clone());
+                    }
+                }
+            }
+        }
+        // 弹出花字 + 花字音效（原版 QuChongZhiChu L2865-2875：LoadHuaziTemplates → 首条带 mp3 的模板当音效，
+        // MatchHuaziAsync(fontMode=0, timeRangeMode=2, endPaddingMs=0)，模型槽位 SearchAudio → search_bg）
+        let mut huazi: Vec<crate::direct::HuaziItem> = Vec::new();
+        let mut huazi_sfx: Option<PathBuf> = None;
+        let mut fonts_dir: Option<PathBuf> = None;
+        if let Some(bag) = ctx.cfg.base_data_dir().map(|d| d.join("JyBag")) {
+            fonts_dir = Some(bag.join("Font"));
+            if direct_task.use_huazi {
+                let templates = crate::huazi::load_templates(&bag);
+                if templates.is_empty() {
+                    ctx.log("WARN", &format!("弹出花字：资源包 [{}] 里没有可用模板（tanchuhuazi.json），跳过花字", bag.display()));
+                } else {
+                    huazi_sfx = crate::huazi::first_sfx(&templates);
+                    let fonts = crate::huazi::load_fonts(&bag);
+                    let slot = job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                    match crate::huazi::match_huazi(ctx.cfg, &slot, &direct_items, &templates, &fonts).await {
+                        Ok(v) if !v.is_empty() => {
+                            ctx.log("INFO", &format!("AI 弹出花字 {} 个：{}", v.len(), v.iter().map(|h| h.text.as_str()).collect::<Vec<_>>().join(" / ")));
+                            huazi = v;
+                        }
+                        Ok(_) => ctx.log("INFO", "AI 花字匹配返回空，本次无弹出花字"),
+                        Err(e) => ctx.log("WARN", &format!("AI 花字匹配失败，本次无弹出花字：{e:#}")),
+                    }
+                }
+            }
+        } else if direct_task.use_huazi {
+            ctx.log("WARN", "弹出花字：未找到资源包目录（BaseData/JyBag），跳过花字");
+        }
+        let req = crate::direct::DirectReq {
+            input,
+            items: &direct_items,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            has_audio: info.has_audio,
+            bitrate_k,
+            task: &direct_task,
+            keywords: &keywords,
+            huazi: &huazi,
+            huazi_sfx: huazi_sfx.as_deref(),
+            fonts_dir: fonts_dir.as_deref(),
+            bgm: bgm.as_deref(),
+            work: &work,
+            ffmpeg: &ctx.tools.ffmpeg,
+            asr_url: ctx.cfg.asr_url(),
+            log: &|m: &str| ctx.log("INFO", m),
+        };
+        let r = crate::direct::render(&req).await;
+        match r {
+            Ok(render_out) => {
+                tokio::fs::copy(&render_out, &out_path).await
+                    .with_context(|| format!("直出版成片复制失败：{} → {}", render_out.display(), out_path.display()))?;
+                ctx.log("INFO", &format!("直出版成片：{}（{} 段 · 码率 {}k · 关键词 {} 个 · 花字 {} 个 · BGM {}）",
+                    out_path.display(), direct_items.len(), bitrate_k, keywords.len(), huazi.len(), if bgm.is_some() { "有" } else { "无" }));
+                used = Encoder::X264;
+                timed("P6 合成", t, &format!("{} · 直出版（原版算法）", used.label()));
+            }
+            Err(e) => return Err(anyhow::anyhow!("直出版渲染失败：{e:#}")),
+        }
+    } else {
+    // 原版剪映版流程：画面只做原片 + 三档变速 + 字幕 + BGM + 配音，不做任何画面扰动/遮挡
+    if jy_like && (task.mask_original || task.dedup_visual() || task.use_pip_mask || task.use_sweep_light) {
+        ctx.log("INFO", "二创去重按原版剪映版参数出片：忽略去重扰动/遮挡原字幕/画中画/扫光开关，画面保持原片");
+    }
+    let fx_on = !jy_like;
+    // 二创去重固定用 libx264 medium crf18（与之前原版成片同一档画质）；
+    // NVENC/QSV/AMF 在低显存机器上画质发糊，且原版草稿的画面质感是按源片原样保留的
+    let enc = if jy_like {
+        Encoder::X264
+    } else {
+        sj_media::Encoder::from_name(&job.encoder).unwrap_or(ctx.tools.encoder)
+    };
+    let pip = if fx_on && task.use_pip_mask {
         let (sel, x, y, pw, ph) = if task.pip_portrait_has_sel {
             (true, task.pip_portrait_x, task.pip_portrait_y, task.pip_portrait_w, task.pip_portrait_h)
         } else {
@@ -1027,7 +1478,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
     } else {
         None
     };
-    let mask = if task.mask_original {
+    let mask = if fx_on && task.mask_original {
         Some(MaskSpec { x: 0, y: (h as f32 * 0.78) as u32, w, h: (h as f32 * 0.22) as u32, blur: task.mask_blur })
     } else {
         None
@@ -1164,6 +1615,30 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             &format!("画面不裁剪：原片 {:.2}s，配音 {:.2}s（配音不短于画面）", info.duration, voice_dur.unwrap_or(0.0)),
         ),
     }
+    // 混音参数：原版剪映草稿里 解说音量 = 1.0、BGM 音量 = 10^(BgmVolumeDb/20)（-14.56dB ≈ 0.187）
+    let (voice_vol, bgm_vol) = if jy_like {
+        (1.0f32, 10f32.powf(job.jianying.bgm_volume_db / 20.0))
+    } else {
+        (task.voice_volume, task.bgm_volume)
+    };
+    // 总开关 use_dedup 必须生效：关掉就一点画面都不动；二创去重按原版剪映版不做去重扰动
+    let dedup_flags = if fx_on && task.dedup_visual() {
+        DedupFlags {
+            scale: task.dedup_scale,
+            rotate: task.dedup_rotate,
+            flip: task.dedup_flip,
+            brightness: task.dedup_brightness,
+            contrast: task.dedup_contrast,
+            sharpen: task.dedup_sharpen,
+        }
+    } else {
+        DedupFlags::default()
+    };
+    let sweep_spec = if fx_on && task.use_sweep_light {
+        Some(SweepSpec { transparency: task.sweep_transparency, speed: task.sweep_speed, width: task.sweep_width })
+    } else {
+        None
+    };
     let plan = ComposePlan {
         input: input.to_path_buf(),
         voice: voice_wav.clone(),
@@ -1174,32 +1649,18 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         width: w,
         height: h,
         decode_gpu: job.decode_gpu,
-        // 总开关 use_dedup 必须生效：关掉就一点画面都不动
-        dedup: {
-            let dv = task.dedup_visual();
-            DedupFlags {
-                scale: dv && task.dedup_scale,
-                rotate: dv && task.dedup_rotate,
-                flip: dv && task.dedup_flip,
-                brightness: dv && task.dedup_brightness,
-                contrast: dv && task.dedup_contrast,
-                sharpen: dv && task.dedup_sharpen,
-            }
-        },
-        sweep: if task.use_sweep_light {
-            Some(SweepSpec { transparency: task.sweep_transparency, speed: task.sweep_speed, width: task.sweep_width })
-        } else {
-            None
-        },
+        dedup: dedup_flags,
+        sweep: sweep_spec,
         pip,
         mask,
-        voice_volume: task.voice_volume,
-        bgm_volume: task.bgm_volume,
+        voice_volume: voice_vol,
+        bgm_volume: bgm_vol,
         duration: info.duration,
         trim_to_audio: voice_wav.is_some() && !task.keep_original,
         cut_at,
         timeline: timeline.clone(),
         fps: info.fps,
+        hq: jy_like,
     };
     let args = sj_media::build_plan_args(&plan);
     let rp = ctx.reporter;
@@ -1212,7 +1673,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         }
     })
     .await;
-    let used = match r {
+    used = match r {
         Ok(()) => enc,
         Err(e) => {
             ctx.log("WARN", &format!("{} 合成失败，回退 x264：{e}", enc.name()));
@@ -1226,20 +1687,18 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 width: w,
                 height: h,
                 decode_gpu: false,
-                dedup: {
-                    let dv = task.dedup_visual();
-                    DedupFlags { scale: dv && task.dedup_scale, rotate: dv && task.dedup_rotate, flip: dv && task.dedup_flip, brightness: dv && task.dedup_brightness, contrast: dv && task.dedup_contrast, sharpen: dv && task.dedup_sharpen }
-                },
-                sweep: if task.use_sweep_light { Some(SweepSpec { transparency: task.sweep_transparency, speed: task.sweep_speed, width: task.sweep_width }) } else { None },
+                dedup: dedup_flags,
+                sweep: sweep_spec,
                 pip,
                 mask,
-                voice_volume: task.voice_volume,
-                bgm_volume: task.bgm_volume,
+                voice_volume: voice_vol,
+                bgm_volume: bgm_vol,
                 duration: info.duration,
                 trim_to_audio: voice_wav.is_some() && !task.keep_original,
                 cut_at,
                 timeline: timeline.clone(),
                 fps: info.fps,
+                hq: jy_like,
             };
             p2.decode_gpu = false;
             let a2 = sj_media::build_plan_args(&p2);
@@ -1248,6 +1707,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         }
     };
     timed("P6 合成", t, &format!("{} · {}", used.label(), if ass.is_some() { "字幕已烧制" } else { "无字幕" }));
+    } // end 剪映版 P6
 
     // ---- P7 标题 + 封面
     let mut covers: Vec<String> = Vec::new();
@@ -1256,7 +1716,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         ctx.check()?;
         let t = Instant::now();
         if task.auto_title && !script.is_empty() {
-            match gen_title(ctx.cfg, &ctx.cfg.llm_model, &script, task.title_from_content).await {
+            let t_model = job.model_for("script").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+            match gen_title(ctx.cfg, &t_model, &script, task.title_from_content).await {
                 Ok(t2) if !t2.is_empty() => title = t2,
                 Ok(_) => {
                     title = script.chars().take(20).collect();
@@ -1339,20 +1800,72 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         timed("P7 标题封面", t, &format!("标题 {} · 封面 {} 张", if title.is_empty() { "无" } else { "已生成" }, covers.len()));
     }
 
-    // ---- P8 剪映草稿
+    // ---- P8 剪映草稿（原版 ExportJianYing.Export：真实剪映草稿，不再是手写伪 JSON）
     let mut draft_path = String::new();
-    if job.export_jianying && !job.dedup_only {
+    if job.export_jianying && !job.dedup_only && !jy_like {
+        ctx.log("INFO", "直出版不导出剪映草稿（原版 QuChongZhiChu 直出成片，草稿只在剪映版导出）");
+    }
+    if job.export_jianying && !job.dedup_only && jy_like {
         ctx.stage("P8 剪映草稿", 0.0);
         ctx.check()?;
         let t = Instant::now();
-        match export_draft(ctx, job, &out_path, &segments, voice_wav.as_deref(), &title, info.duration) {
-            Ok(p) => {
-                draft_path = p.to_string_lossy().to_string();
-                timed("P8 剪映草稿", t, &format!("{}", p.display()))
-            }
-            Err(e) => {
-                ctx.log("WARN", &format!("剪映草稿失败：{e}"));
-                timed("P8 剪映草稿", t, "失败");
+        if draft_items.is_empty() {
+            ctx.log("WARN", "剪映草稿未导出：没有可用的片段（配音/原声装配未成功）");
+            timed("P8 剪映草稿", t, "跳过");
+        } else {
+            let root = if job.jianying.jianying_dir.trim().is_empty() {
+                sj_core::data_dir().join("jianying")
+            } else {
+                PathBuf::from(job.jianying.jianying_dir.trim())
+            };
+            let prefix = if job.profile.contains("jianying") { "QuChongJianYing" } else { "QuChongZhiChu" };
+            let dname = format!("{}_{}_{}", prefix, stem, sj_core::timestamp());
+            let (bgm_arg, bgm_dur) = match bgm_path.as_deref() {
+                Some(b) => match sj_media::probe(&ctx.tools.ffprobe, b) {
+                    Ok(i) if i.duration > 0.0 => (Some(b), i.duration),
+                    _ => {
+                        ctx.log("WARN", &format!("BGM 时长探测失败，草稿不带 BGM：{}", b.display()));
+                        (None, 0.0)
+                    }
+                },
+                None => (None, 0.0),
+            };
+            let dv = crate::jianying_draft::DraftVideo {
+                path: input.to_string_lossy().to_string(),
+                width: info.width,
+                height: info.height,
+                duration: info.duration,
+            };
+            let req = crate::jianying_draft::DraftReq {
+                root: &root,
+                name: &dname,
+                cfg: &job.jianying,
+                items: &draft_items,
+                video: &dv,
+                bgm: bgm_arg,
+                bgm_dur,
+                cover_jpg: None,
+                ffmpeg: &ctx.tools.ffmpeg,
+            };
+            match crate::jianying_draft::export(&req) {
+                Ok(p) => {
+                    draft_path = p.to_string_lossy().to_string();
+                    ctx.log(
+                        "INFO",
+                        &format!(
+                            "剪映草稿已导出：{}（{} 段 · BGM {} · EndPaddingMs {}）",
+                            p.display(),
+                            draft_items.len(),
+                            if bgm_path.is_some() { "有" } else { "无" },
+                            job.jianying.end_padding_ms
+                        ),
+                    );
+                    timed("P8 剪映草稿", t, &format!("{}", p.display()))
+                }
+                Err(e) => {
+                    ctx.log("WARN", &format!("剪映草稿失败：{e:#}"));
+                    timed("P8 剪映草稿", t, "失败");
+                }
             }
         }
     }
@@ -1371,6 +1884,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         encoder: used.label().into(),
         error: String::new(),
         draft: draft_path,
+        srt_json: srt_json_out,
+        gaixie_json: gaixie_json_out,
     })
 }
 
@@ -1397,127 +1912,188 @@ fn pick_bgm(dir: &str) -> Option<PathBuf> {
     })
 }
 
-// ---------------------------------------------------------------- 剪映草稿（真实结构）
-
-fn export_draft(
-    ctx: &Ctx2<'_>,
-    job: &TaskJob,
-    video: &Path,
-    segments: &[Segment],
-    voice: Option<&Path>,
-    title: &str,
-    duration: f64,
-) -> Result<PathBuf> {
-    let root = if job.jianying.jianying_dir.trim().is_empty() {
-        sj_core::data_dir().join("jianying")
-    } else {
-        PathBuf::from(&job.jianying.jianying_dir)
-    };
-    // 草稿名带成片名 + 唯一后缀，批量并发时不会互相覆盖同一目录
-    let tag = job.tag_suffix();
-    let base = if !job.out_name.trim().is_empty() {
-        sj_core::safe_name(job.out_name.trim())
-    } else if !title.trim().is_empty() {
-        sj_core::safe_name(title)
-    } else {
-        "速剪".to_string()
-    };
-    let name = format!("{}_{}{}", base, sj_core::timestamp(), tag);
-    let dir = root.join(&name);
-    std::fs::create_dir_all(&dir).context("创建剪映草稿目录失败")?;
-
-    let us = |s: f64| (s * 1_000_000.0).round() as u64;
-    let dur = us(duration.max(0.1));
-    let uuid_like = |seed: u64| format!("{:08X}-{:04X}-{:04X}-{:04X}-{:012X}", seed & 0xFFFF_FFFF, (seed >> 32) & 0xFFFF, (seed >> 16) & 0xFFFF, seed & 0xFFFF, seed);
-
-    let mut texts = Vec::new();
-    for s in segments {
-        let tid = uuid_like(sj_core::now_ms() as u64 + (s.start * 1000.0) as u64);
-        texts.push(serde_json::json!({
-            "id": tid,
-            "type": "text",
-            "content": s.text,
-            "start": us(s.start),
-            "end": us(s.end),
-        }));
+fn collect_bgm(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 3 {
+        return;
     }
-
-    let draft = serde_json::json!({
-        "draft_id": uuid_like(sj_core::now_ms() as u64),
-        "draft_name": name,
-        "draft_fold_path": dir.to_string_lossy(),
-        "canvas_config": {"width": 1080, "height": 1920, "ratio": "9:16"},
-        "duration": dur,
-        "fps": 30,
-        "version": 360000,
-        "new_version": "6.2.0",
-        "tracks": [
-            {"id": "track-video", "type": "video", "attribute": 0, "segments": [{
-                "id": "seg-video-1",
-                "material_id": "mat-video-1",
-                "target_timerange": {"start": 0, "duration": dur},
-                "source_timerange": {"start": 0, "duration": dur},
-                "speed": 1.0,
-                "volume": 1.0,
-            }]},
-            {"id": "track-audio", "type": "audio", "attribute": 0, "segments":
-                voice.map(|_| vec![serde_json::json!({
-                    "id": "seg-audio-1",
-                    "material_id": "mat-audio-1",
-                    "target_timerange": {"start": 0, "duration": dur},
-                    "source_timerange": {"start": 0, "duration": dur},
-                    "volume": job.task.voice_volume,
-                })]).unwrap_or_default()
-            },
-            {"id": "track-text", "type": "text", "attribute": 0, "segments": texts},
-        ],
-        "materials": {
-            "videos": [{"id": "mat-video-1", "path": video.to_string_lossy(), "type": "video", "duration": dur, "width": 1080, "height": 1920}],
-            "audios": voice.map(|a| vec![serde_json::json!({
-                "id": "mat-audio-1", "path": a.to_string_lossy(), "type": "extract_music", "duration": dur
-            })]).unwrap_or_default(),
-            "texts": segments.iter().map(|s| serde_json::json!({
-                "content": s.text,
-                "font_name": job.jianying.sub_font.clone().unwrap_or_else(|| "默认".into()),
-                "font_size": job.jianying.sub_font_size,
-                "text_color": job.jianying.sub_text_color,
-                "border_color": job.jianying.sub_border_color,
-            })).collect::<Vec<_>>(),
-        },
-        // 草稿包装模板参数（原版「配置剪映导出设置模板」）
-        "sujian_packaging": {
-            "use_packaging": job.jianying.use_packaging,
-            "sub_max_chars": job.jianying.sub_max_chars,
-            "use_bgm": job.jianying.use_bgm,
-            "bgm_volume_db": job.jianying.bgm_volume_db,
-            "use_keyword": job.jianying.use_keyword,
-            "use_huazi": job.jianying.use_huazi,
-        },
-        "generator": "sujian-rust",
-    });
-
-    std::fs::write(dir.join("draft_content.json"), serde_json::to_string_pretty(&draft)?)
-        .context("写入 draft_content.json 失败")?;
-    std::fs::write(
-        dir.join("draft_meta_info.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "draft_name": name,
-            "draft_fold_path": dir.to_string_lossy(),
-            "draft_duration": duration,
-            "draft_timeline_materials_size": std::fs::metadata(video).map(|m| m.len()).unwrap_or(0),
-        }))?,
-    )?;
-    // 素材引用清单，剪映打开时会按此寻址
-    std::fs::write(
-        dir.join("sujian_materials.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "video": video.to_string_lossy(),
-            "voice": voice.map(|v| v.to_string_lossy().to_string()),
-            "subtitle_count": segments.len(),
-        }))?,
-    )?;
-    Ok(dir)
+    let Ok(rd) = std::fs::read_dir(d) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_bgm(&p, out, depth + 1);
+        } else if p
+            .extension()
+            .map(|x| matches!(x.to_string_lossy().to_lowercase().as_str(), "mp3" | "wav" | "m4a" | "aac" | "flac"))
+            .unwrap_or(false)
+        {
+            // 小于约 10 秒的曲子不用（与原版一致）
+            if std::fs::metadata(&p).map(|m| m.len() > 60_000).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
 }
+
+/// 原版剪映版 BGM：曲库为 `BaseData\JyBag\Bgm\<分类>\*.mp3`（递归）。
+/// `bgm_index == 0` 时原版走 AI 匹配；离线等价做法是按文件名哈希 + 当前时间随机挑一首（同类目轮换），
+/// `bgm_index > 0` 时按排序下标固定取。
+// ---------------------------------------------------------------- 直出版辅助（原版 JianyingExportHelper / ComputeBitrate）
+
+/// 原版 ComputeBitrate：ffprobe format=bit_rate → kbps，探测失败/unparse 返回 4000
+async fn probe_bitrate_k(ffprobe: &Path, input: &Path) -> u32 {
+    let out = tokio::process::Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries", "format=bit_rate", "-of", "csv=p=0"])
+        .arg(input)
+        .output()
+        .await;
+    if let Ok(o) = out {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if let Ok(v) = s.parse::<f64>() {
+            let k = (v / 1000.0).round() as u32;
+            if k > 0 {
+                return k;
+            }
+        }
+    }
+    4000
+}
+
+/// 原版 JianyingExportHelper.CleanJson：去掉 ```json 围栏并截取第一个 { 或 [
+fn clean_json(raw: &str) -> String {
+    let mut t = raw.trim().to_string();
+    if t.starts_with("```") {
+        if let Some(p) = t.find('\n') {
+            t = t[p + 1..].to_string();
+        }
+        if let Some(p) = t.rfind("```") {
+            t.truncate(p);
+        }
+    }
+    let t = t.trim();
+    let start = t.find(|c| c == '{' || c == '[');
+    let end = t.rfind(|c| c == '}' || c == ']');
+    match (start, end) {
+        (Some(a), Some(b)) if b >= a => t[a..=b].to_string(),
+        _ => t.to_string(),
+    }
+}
+
+/// 原版 JianyingExportHelper.ExtractKeywordsAsync（模型槽位 SearchAudio → Rust `search_bg`）
+async fn extract_keywords_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direct::DirectItem]) -> Result<Vec<String>> {
+    let narr: Vec<(usize, &str)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
+        .take(30)
+        .map(|(i, it)| (i, it.text.trim()))
+        .collect();
+    if narr.is_empty() {
+        return Ok(Vec::new());
+    }
+    let arr: Vec<serde_json::Value> = narr
+        .iter()
+        .map(|(i, t)| serde_json::json!({"id": i, "text": t}))
+        .collect();
+    let script_json = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
+    let prompt = "你是一个关键词提取工具。从以下解说字幕中识别出关键词（重要的名词、人名、地名、专业术语、数字、关键动作等）。\n提取规则:\n1. 关键词应该是字幕中具有高信息价值的词或短语\n2. 每段字幕提取0-3个关键词\n3. 重复出现的关键词只保留一个\n4. 返回格式为JSON数组: [\"关键词1\", \"关键词2\", ...]\n5. 只返回JSON数组，不要任何其它内容。\n\n解说字幕数据：\n".to_string() + &script_json;
+    let o = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system: "你是一个关键词提取工具。只返回 JSON 数组。".into(),
+        user: prompt,
+        temperature: 0.2,
+    };
+    let raw = sj_ai::chat(&o).await?;
+    let c = clean_json(&raw);
+    let kw: Vec<String> = serde_json::from_str(&c).unwrap_or_default();
+    Ok(kw.into_iter().filter(|s| !s.trim().is_empty()).collect())
+}
+
+/// BGM 曲库条目（原版 BgmExportItem）
+pub struct BgmEntry {
+    pub id: i32,
+    pub kind: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// 枚举 BGM 曲库（目录名当类型/名称，与 pick_bgm_dir 同源）
+fn list_bgm_dir(dir: &str) -> Vec<BgmEntry> {
+    let d = if dir.trim().is_empty() {
+        sj_core::data_dir().join("bgm")
+    } else {
+        PathBuf::from(dir)
+    };
+    let mut list: Vec<PathBuf> = Vec::new();
+    collect_bgm(&d, &mut list, 0);
+    list.sort();
+    list.into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let name = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let kind = p.parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            BgmEntry { id: (i + 1) as i32, kind, name, path: p }
+        })
+        .collect()
+}
+
+/// 原版 JianyingExportHelper.MatchBgmAsync（模型槽位 SearchAudio → Rust `search_bg`）
+async fn match_bgm_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direct::DirectItem], bgms: &[BgmEntry]) -> Result<Option<PathBuf>> {
+    let mut accumulated = 0.0f64;
+    let mut selected: Vec<serde_json::Value> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if it.kind != "narration" || it.text.trim().is_empty() {
+            continue;
+        }
+        if accumulated >= 60.0 {
+            break;
+        }
+        selected.push(serde_json::json!({"id": i, "text": it.text.trim()}));
+        accumulated += it.audio_dur;
+    }
+    let script_json = serde_json::to_string(&selected).unwrap_or_else(|_| "[]".into());
+    let bgm_json = serde_json::to_string(&bgms.iter().map(|b| serde_json::json!({"bgm_id": b.id, "type": b.kind, "name": b.name})).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
+    let prompt = "你是专业的短视频背景音乐(BGM)匹配师。请根据解说脚本的内容与情绪基调，从下方BGM背景音乐列表里挑选最合适的一首作为背景音乐。\n\n选择要求：\n1. 只能从给定列表中选择，返回的 bgm_id 必须与列表里的编号完全一致\n2. 根据解说内容的情绪（如紧张、悬疑、温情、搞笑、激昂、悲伤、中性等）与节奏来匹配\n3. 只返回一个JSON对象，格式为：{\"bgm_id\": 编号}\n4. 不要输出任何解释、注释或多余文字，只要这个JSON对象\n\n【输入数据】\n\n1. 解说脚本数据：\n".to_string() + &script_json + "\n\n2. BGM背景音乐列表：\n" + &bgm_json;
+    let o = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system: "你是专业的短视频背景音乐(BGM)匹配师。只返回 JSON 对象。".into(),
+        user: prompt,
+        temperature: 0.2,
+    };
+    let raw = sj_ai::chat(&o).await?;
+    let c = clean_json(&raw);
+    let v: serde_json::Value = serde_json::from_str(&c)?;
+    let id = v.get("bgm_id").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+    if let Some(b) = bgms.iter().find(|b| b.id == id) {
+        return Ok(Some(b.path.clone()));
+    }
+    Ok(bgms.first().map(|b| b.path.clone()))
+}
+
+fn pick_bgm_dir(dir: &str, bgm_index: u32) -> Option<PathBuf> {
+    let d = if dir.trim().is_empty() {
+        sj_core::data_dir().join("bgm")
+    } else {
+        PathBuf::from(dir)
+    };
+    let mut list: Vec<PathBuf> = Vec::new();
+    collect_bgm(&d, &mut list, 0);
+    if list.is_empty() {
+        return None;
+    }
+    list.sort();
+    let n = list.len();
+    let idx = if bgm_index > 0 {
+        ((bgm_index as usize) - 1) % n
+    } else {
+        (sj_core::now_ms() as usize) % n
+    };
+    Some(list[idx].clone())
+}
+
 
 /// AI 封面：文案模型出「文案包」→ 生图模型出 9:16 与 16:9 两张带设计的封面。
 /// 返回文案包主标题（可能为空），供标题为空时回填。
@@ -1694,7 +2270,7 @@ mod tests {
     fn ass_has_three_styles() {
         let segs = vec![Segment { start: 0.0, end: 1.0, text: "测试一句话".into() }];
         let st = SubStyle {
-            font: "msyh".into(), size: 12, kw_font: String::new(), kw_size: 14,
+            font: "msyh".into(), size: 12, px_size: None, kw_font: String::new(), kw_size: 14,
             text_color: "#FFFFFF".into(),
             border_color: "#000000".into(), kw_color: "#FFD400".into(), kw_border: "#000000".into(),
             play_w: 1080, play_h: 1920,

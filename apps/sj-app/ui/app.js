@@ -473,6 +473,8 @@ function renderCreate(page) {
   const meta = profileMeta(page.profile);
   const isBatch = page.kind === 'batch';
   const rewrite = t.rewrite_deep ? 'deep' : (t.rewrite_no_change ? 'no_change' : 'simple');
+  // 原版直出单页（QuChongZhiChu）没有「是否修改文案」勾选框（该开关属于批量直出页 PiliangZhiChu）
+  const showModify = page.profile !== 'quchong_zhichu';
   $('#view').innerHTML = `
   <!-- 1 导入视频 -->
   <section class="card">
@@ -487,8 +489,8 @@ function renderCreate(page) {
       </div>
       <table class="tbl">
         <thead><tr>
-          <th style="width:34%">文件名</th><th>编码格式</th><th>视频信息</th>
-          <th>字幕信息</th><th>字幕分析</th><th>原字幕位置</th><th>水印遮挡</th><th>操作</th><th>任务状态</th>
+          <th style="width:24%">文件名</th><th>编码格式</th><th>视频信息</th>
+          <th style="width:22%">字幕信息</th><th>字幕分析</th><th style="width:16%">原字幕位置</th><th>Logo 遮罩</th><th>操作</th><th>任务状态</th>
         </tr></thead>
         <tbody id="fileRows"></tbody>
       </table>
@@ -499,10 +501,10 @@ function renderCreate(page) {
   <section class="card">
     <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 任务设置</h3></div>
     <div class="card-body">
-      <div class="row" style="margin-top:4px">
+      ${showModify ? `<div class="row" style="margin-top:4px">
         ${chk('useModifyWenan', '是否修改文案', t.use_modify_wenan, "onTask('use_modify_wenan', this.checked)")}
         <span class="hint" style="margin-left:8px">不勾选则不做配音/字幕/关键词/花字/BGM/标题/遮挡，只做扫光 + 画中画蒙版</span>
-      </div>
+      </div>` : ''}
 
       <div class="row">
         <label class="k">文案改写：</label>
@@ -594,6 +596,24 @@ function renderCreate(page) {
         ${chk('maskOriginal', '是否遮挡原字幕', t.mask_original, "onTask('mask_original', this.checked)")}
         <span class="hint" style="margin-left:8px">在下方素材表格中，逐条视频手动框选原字幕位置（得到 x/y/w/h）</span>
       </div>
+      <div class="row">
+        <label class="k">原字幕位置：</label>
+        <span class="hint" id="maskRegionInfo">${maskRegionText(t)}</span>
+        <button class="btn ghost sm" onclick="openRegionPicker('mask')">设置原字幕位置</button>
+        <button class="btn ghost sm" onclick="clearMaskRegion()">清除</button>
+        <button class="btn ghost sm" onclick="onTask('mask_blur', ${!t.mask_blur})">${t.mask_blur ? '遮挡方式：模糊（点此改纯黑）' : '遮挡方式：纯黑（点此改模糊）'}</button>
+      </div>
+
+      <div class="row">
+        ${chk('logoMask', '是否遮挡 Logo/水印', t.logo_mask, "onTask('logo_mask', this.checked)")}
+        <span class="hint" style="margin-left:8px">多形状（矩形/椭圆）遮罩：底层放大模糊 + 形状区域羽化遮挡</span>
+      </div>
+      <div class="row">
+        <label class="k">Logo 遮罩：</label>
+        <span class="hint" id="logoShapeInfo">${logoShapesText(t)}</span>
+        <button class="btn ghost sm" onclick="openLogoMaskEditor()">设置 Logo 遮罩形状</button>
+        <button class="btn ghost sm" onclick="clearLogoShapes()">清除</button>
+      </div>
 
       <div class="row">
         ${chk('useDedup', '是否需要对单独画面进行去重', t.use_dedup, "onTask('use_dedup', this.checked)")}
@@ -611,11 +631,26 @@ function renderCreate(page) {
       <div class="row" style="margin-top:16px">
         ${chk('useSweep', '是否加扫光去重', t.use_sweep_light, "onTask('use_sweep_light', this.checked)")}
         <span class="hint" style="margin-left:8px">合并成片后对整段视频加一道 45° 斜向扫光（非逐段）</span>
+        <button class="btn ghost sm" onclick="testFx('sweep')">测试扫光</button>
       </div>
 
       <div class="row" style="margin-top:16px">
         ${chk('usePip', '是否需要画中画蒙版', t.use_pip_mask, "onTask('use_pip_mask', this.checked)")}
         <span class="hint" style="margin-left:8px">素材拉伸铺满全屏作背景（黑底）；选中区域显示正片，其它区域显示素材去重</span>
+        <button class="btn ghost sm" onclick="testFx('pip')">测试画中画</button>
+      </div>
+      <div class="row">
+        <label class="k">画中画区域：</label>
+        <span class="hint" id="pipRegionInfo">${pipRegionText(t)}</span>
+        <button class="btn ghost sm" onclick="openRegionPicker('pip_portrait')">设置竖版区域</button>
+        <button class="btn ghost sm" onclick="openRegionPicker('pip_landscape')">设置横版区域</button>
+      </div>
+      <div class="row">
+        <label class="k">画中画素材：</label>
+        <span class="hint" id="pipMatInfo">${pipMatText(t)}</span>
+        <button class="btn ghost sm" onclick="importPipMaterials('video')">导入视频素材</button>
+        <button class="btn ghost sm" onclick="importPipMaterials('image')">导入图片素材</button>
+        <button class="btn ghost sm" onclick="clearPipMaterials()">清空素材</button>
       </div>
 
       <div class="hr"></div>
@@ -695,6 +730,264 @@ function toggleCard(head) {
   if (body) body.style.display = head.classList.contains('collapsed') ? 'none' : '';
 }
 
+// ------------------------------------------------------------------ 原字幕位置 / Logo 遮罩 / 画中画（原版框选交互）
+async function onTaskMany(patch) {
+  const r = await api('/api/settings', { task: patch });
+  if (r.ok) S.settings = r.settings; else toast(r.error || '保存失败', 'err');
+  return r;
+}
+function maskRegionText(t) {
+  return (t.mask_region_w > 0 && t.mask_region_h > 0)
+    ? `x=${t.mask_region_x}, y=${t.mask_region_y}, w=${t.mask_region_w}, h=${t.mask_region_h}`
+    : '未设置';
+}
+function logoShapesText(t) {
+  const n = (t.logo_shapes || []).length;
+  return n ? `${n} 个形状（${(t.logo_shapes || []).map(s => (s.type === 'circle' ? '椭圆' : '矩形')).join('、')}）` : '未设置';
+}
+function pipRegionText(t) {
+  const p = t.pip_portrait_has_sel ? `竖版 ${t.pip_portrait_x},${t.pip_portrait_y},${t.pip_portrait_w},${t.pip_portrait_h}` : '竖版 未设置';
+  const l = t.pip_landscape_has_sel ? `横版 ${t.pip_landscape_x},${t.pip_landscape_y},${t.pip_landscape_w},${t.pip_landscape_h}` : '横版 未设置';
+  return `${p} ｜ ${l}`;
+}
+function pipMatText(t) {
+  const n = (t.pip_materials || []).length;
+  return n ? `${n} 个：${(t.pip_materials || []).map(p => p.split('\\').pop()).slice(0, 3).join('、')}${n > 3 ? ' …' : ''}` : '未导入';
+}
+async function clearMaskRegion() {
+  await onTaskMany({ mask_region_x: 0, mask_region_y: 0, mask_region_w: 0, mask_region_h: 0 });
+  const el = $('#maskRegionInfo'); if (el) el.textContent = maskRegionText(S.settings.task);
+}
+async function clearLogoShapes() {
+  await onTaskMany({ logo_shapes: [] });
+  const el = $('#logoShapeInfo'); if (el) el.textContent = logoShapesText(S.settings.task);
+}
+async function clearPipMaterials() {
+  await onTaskMany({ pip_materials: [] });
+  const el = $('#pipMatInfo'); if (el) el.textContent = pipMatText(S.settings.task);
+}
+function importPipMaterials(kind) {
+  pickerMode = { multi: true, kind: kind === 'image' ? 'image' : 'video', cb: null, target: null, key: null, pip: true };
+  showBrowser(prevDir || '', true);
+}
+const apiFileUrl = p => '/api/file?path=' + encodeURIComponent(p);
+
+// 原字幕位置 / 画中画区域框选：在预览画面上拖框，按目标坐标系（字幕=源像素；画中画=1920×1080 / 1080×1920 基准）保存
+let rpState = null;
+function openRegionPicker(kind, fileIdx) {
+  const files = S.files || [];
+  if (!files.length) { toast('请先导入视频', 'err'); return; }
+  const perFile = (typeof fileIdx === 'number' && files[fileIdx]) ? fileIdx : null;
+  const t = S.settings.task;
+  let cur = null;
+  if (kind === 'mask') {
+    const fm = perFile !== null ? files[perFile].mask : null;
+    cur = fm ? [fm.x, fm.y, fm.w, fm.h] : [t.mask_region_x, t.mask_region_y, t.mask_region_w, t.mask_region_h];
+  } else if (kind === 'pip_portrait') cur = t.pip_portrait_has_sel ? [t.pip_portrait_x, t.pip_portrait_y, t.pip_portrait_w, t.pip_portrait_h] : null;
+  else cur = t.pip_landscape_has_sel ? [t.pip_landscape_x, t.pip_landscape_y, t.pip_landscape_w, t.pip_landscape_h] : null;
+  rpState = {
+    kind, file: files[perFile !== null ? perFile : 0], perFile, vw: 0, vh: 0,
+    rect: cur && cur[2] > 0 ? { x: cur[0], y: cur[1], w: cur[2], h: cur[3] } : null,
+  };
+  const title = (kind === 'mask'
+    ? (perFile !== null ? `设置原字幕位置 · ${files[perFile].name}` : '设置原字幕位置')
+    : (kind === 'pip_portrait' ? '设置竖版画中画蒙版区域' : '设置横版画中画蒙版区域'));
+  const opts = files.map((f, i) => `<option value="${i}" ${i === (perFile !== null ? perFile : 0) ? 'selected' : ''}>${esc(f.name)}</option>`).join('');
+  showModal(title, `
+    <div class="row" style="gap:10px;align-items:center">
+      <span class="hint">预览视频</span>
+      <select class="input" id="rpFile" style="max-width:340px">${opts}</select>
+      <span class="hint" id="rpInfo"></span>
+    </div>
+    <div id="rpWrap" style="position:relative;display:inline-block;max-width:100%;margin-top:8px;user-select:none;cursor:crosshair">
+      <video id="rpVideo" src="${apiFileUrl(files[0].path)}" muted playsinline style="max-width:100%;max-height:56vh;display:block;background:#000"></video>
+      <div id="rpBox" style="position:absolute;border:2px solid #ffd400;background:rgba(255,212,0,.18);display:none;pointer-events:none"></div>
+    </div>
+    <div class="hint" style="margin-top:8px">在画面上按住鼠标左键拖动框选区域（可先拖视频进度条到有字幕/水印的画面再框）。保存后立即生效。</div>
+  `, [
+    { t: '清除选区', cls: 'ghost', fn: () => { if (rpState) { rpState.rect = null; drawRpBox(); } } },
+    { t: '保存', cls: 'primary', fn: saveRegionPicker },
+    { t: '取消', cls: 'ghost', fn: closeModal },
+  ]);
+  const v = $('#rpVideo'), wrap = $('#rpWrap');
+  const basis = () => {
+    if (rpState.kind === 'mask') return [rpState.vw || v.videoWidth, rpState.vh || v.videoHeight];
+    return rpState.kind === 'pip_portrait' ? [1080, 1920] : [1920, 1080];
+  };
+  v.addEventListener('loadedmetadata', () => {
+    rpState.vw = v.videoWidth; rpState.vh = v.videoHeight;
+    $('#rpInfo').textContent = `${v.videoWidth}×${v.videoHeight}`;
+    drawRpBox();
+  });
+  $('#rpFile').onchange = (e) => {
+    const idx = +e.target.value;
+    rpState.file = files[idx];
+    if (rpState.perFile !== null) {
+      rpState.perFile = idx;
+      const fm = rpState.file.mask;
+      rpState.rect = fm ? { ...fm } : null;
+      drawRpBox();
+    }
+    v.src = apiFileUrl(rpState.file.path); v.load();
+  };
+  let drag = null;
+  const pt = ev => {
+    const r = v.getBoundingClientRect();
+    const cx = Math.max(0, Math.min(r.width, ev.clientX - r.left));
+    const cy = Math.max(0, Math.min(r.height, ev.clientY - r.top));
+    const [bw, bh] = basis();
+    return { x: cx / r.width * bw, y: cy / r.height * bh };
+  };
+  const upd = (a, b) => {
+    rpState.rect = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+    drawRpBox();
+  };
+  wrap.onmousedown = ev => { if (ev.target !== v) return; drag = pt(ev); upd(drag, drag); ev.preventDefault(); };
+  wrap.onmousemove = ev => { if (drag) upd(drag, pt(ev)); };
+  window.onmouseup = () => { drag = null; };
+  window.onresize = drawRpBox;
+  drawRpBox();
+}
+function drawRpBox() {
+  const box = $('#rpBox'), v = $('#rpVideo');
+  if (!box || !v || !rpState) return;
+  const r = rpState.rect;
+  const [bw, bh] = rpState.kind === 'mask' ? [rpState.vw || v.videoWidth, rpState.vh || v.videoHeight] : (rpState.kind === 'pip_portrait' ? [1080, 1920] : [1920, 1080]);
+  if (!r || r.w < 1 || r.h < 1 || !bw || !bh) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  box.style.left = (r.x / bw * 100) + '%';
+  box.style.top = (r.y / bh * 100) + '%';
+  box.style.width = (r.w / bw * 100) + '%';
+  box.style.height = (r.h / bh * 100) + '%';
+}
+async function saveRegionPicker() {
+  const st = rpState;
+  if (!st || !st.rect || st.rect.w < 2 || st.rect.h < 2) { toast('请先在画面上框选区域', 'err'); return; }
+  const r = { x: Math.round(st.rect.x), y: Math.round(st.rect.y), w: Math.round(st.rect.w), h: Math.round(st.rect.h) };
+  if (st.kind === 'mask') {
+    const f = (S.files || []).find(x => x.path === st.file.path);
+    if (f) { f.mask = r; }
+    if (st.perFile !== null) {
+      // 批量页逐任务区域（原版 ZhiChuTaskItem.HasRegion）：只改这一条任务，不覆盖全局设置
+      renderFileRows();
+      closeModal();
+      toast('已保存该任务的原字幕位置', 'ok');
+      return;
+    }
+    await onTaskMany({ mask_region_x: r.x, mask_region_y: r.y, mask_region_w: r.w, mask_region_h: r.h, mask_original: true });
+    renderFileRows();
+    const el = $('#maskRegionInfo'); if (el) el.textContent = maskRegionText(S.settings.task);
+  } else if (st.kind === 'pip_portrait') {
+    await onTaskMany({ pip_portrait_has_sel: true, pip_portrait_x: r.x, pip_portrait_y: r.y, pip_portrait_w: r.w, pip_portrait_h: r.h, use_pip_mask: true });
+    const el = $('#pipRegionInfo'); if (el) el.textContent = pipRegionText(S.settings.task);
+  } else {
+    await onTaskMany({ pip_landscape_has_sel: true, pip_landscape_x: r.x, pip_landscape_y: r.y, pip_landscape_w: r.w, pip_landscape_h: r.h, use_pip_mask: true });
+    const el = $('#pipRegionInfo'); if (el) el.textContent = pipRegionText(S.settings.task);
+  }
+  closeModal();
+  toast('区域已保存', 'ok');
+}
+
+// Logo 多形状遮罩编辑（矩形 / 椭圆，可叠加多个）
+let lmState = null;
+function openLogoMaskEditor(fileIdx) {
+  const files = S.files || [];
+  if (!files.length) { toast('请先导入视频', 'err'); return; }
+  const perFile = (typeof fileIdx === 'number' && files[fileIdx]) ? fileIdx : null;
+  const t = S.settings.task;
+  const srcShapes = perFile !== null ? (files[perFile].logoShapes || []) : (t.logo_shapes || []);
+  lmState = {
+    file: files[perFile !== null ? perFile : 0], perFile, vw: 0, vh: 0,
+    shapes: srcShapes.map(s => ({ type: s.type === 'circle' ? 'circle' : 'rect', x: +s.x, y: +s.y, w: +s.w, h: +s.h })),
+  };
+  const opts = files.map((f, i) => `<option value="${i}" ${i === (perFile !== null ? perFile : 0) ? 'selected' : ''}>${esc(f.name)}</option>`).join('');
+  showModal(perFile !== null ? `设置 Logo 遮罩形状 · ${files[perFile].name}` : '设置 Logo 遮罩形状', `
+    <div class="row" style="gap:10px;align-items:center">
+      <span class="hint">预览视频</span>
+      <select class="input" id="lmFile" style="max-width:280px">${opts}</select>
+      <span class="hint">新形状</span>
+      <select class="input" id="lmType" style="width:110px"><option value="rect">矩形</option><option value="circle">椭圆/圆形</option></select>
+      <span class="hint" id="lmInfo"></span>
+    </div>
+    <div id="lmWrap" style="position:relative;display:inline-block;max-width:100%;margin-top:8px;user-select:none;cursor:crosshair">
+      <video id="lmVideo" src="${apiFileUrl(files[0].path)}" muted playsinline style="max-width:100%;max-height:48vh;display:block;background:#000"></video>
+      <div id="lmOverlay" style="position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden"></div>
+    </div>
+    <div class="hint" style="margin-top:6px">在画面上按住鼠标拖动画出遮挡形状（形状类型看上方「新形状」）；已画形状列在下方，可微调坐标或删除。</div>
+    <div id="lmList" style="margin-top:8px;max-height:150px;overflow:auto"></div>
+  `, [
+    { t: '保存', cls: 'primary', fn: saveLogoShapes },
+    { t: '取消', cls: 'ghost', fn: closeModal },
+  ]);
+  const v = $('#lmVideo');
+  v.addEventListener('loadedmetadata', () => { lmState.vw = v.videoWidth; lmState.vh = v.videoHeight; $('#lmInfo').textContent = `${v.videoWidth}×${v.videoHeight}`; drawLogoShapes(); });
+  $('#lmFile').onchange = e => {
+    const idx = +e.target.value;
+    lmState.file = files[idx];
+    if (lmState.perFile !== null) {
+      lmState.perFile = idx;
+      lmState.shapes = (lmState.file.logoShapes || []).map(s => ({ type: s.type === 'circle' ? 'circle' : 'rect', x: +s.x, y: +s.y, w: +s.w, h: +s.h }));
+    } else {
+      lmState.shapes = [];
+    }
+    v.src = apiFileUrl(lmState.file.path); v.load(); drawLogoShapes();
+  };
+  let drag = null;
+  const pt = ev => {
+    const r = v.getBoundingClientRect();
+    return { x: Math.max(0, Math.min(r.width, ev.clientX - r.left)) / r.width * (lmState.vw || 1),
+             y: Math.max(0, Math.min(r.height, ev.clientY - r.top)) / r.height * (lmState.vh || 1) };
+  };
+  $('#lmWrap').onmousedown = ev => { if (ev.target !== v) return; drag = pt(ev); drag.type = $('#lmType').value; ev.preventDefault(); };
+  $('#lmWrap').onmousemove = ev => { if (!drag) return; const p = pt(ev); lmState.preview = { type: drag.type, x: Math.min(drag.x, p.x), y: Math.min(drag.y, p.y), w: Math.abs(drag.x - p.x), h: Math.abs(drag.y - p.y) }; drawLogoShapes(); };
+  window.onmouseup = () => {
+    if (drag && lmState.preview && lmState.preview.w >= 4 && lmState.preview.h >= 4) lmState.shapes.push(lmState.preview);
+    drag = null; lmState.preview = null; drawLogoShapes();
+  };
+  drawLogoShapes();
+}
+function drawLogoShapes() {
+  const ov = $('#lmOverlay'), v = $('#lmVideo');
+  if (!ov || !v || !lmState) return;
+  const vw = lmState.vw || 1, vh = lmState.vh || 1;
+  const list = lmState.shapes.concat(lmState.preview ? [{ ...lmState.preview, _p: true }] : []);
+  ov.innerHTML = list.map((s, i) => {
+    const st = `left:${s.x / vw * 100}%;top:${s.y / vh * 100}%;width:${s.w / vw * 100}%;height:${s.h / vh * 100}%;`
+      + `position:absolute;${s._p ? 'border:1px dashed #4d9cf5;' : 'border:1px solid #ffd400;background:rgba(255,212,0,.15);'}`
+      + (s.type === 'circle' ? 'border-radius:50%;' : '');
+    return `<div style="${st}"></div>`;
+  }).join('');
+  const l = $('#lmList');
+  if (l) l.innerHTML = lmState.shapes.length ? lmState.shapes.map((s, i) => `
+    <div class="row" style="gap:6px;align-items:center;margin:4px 0">
+      <span class="hint" style="width:64px">#${i + 1} ${s.type === 'circle' ? '椭圆' : '矩形'}</span>
+      <span class="hint">x</span><input class="input" type="number" style="width:78px" value="${s.x}" onchange="lmEdit(${i},'x',+this.value)">
+      <span class="hint">y</span><input class="input" type="number" style="width:78px" value="${s.y}" onchange="lmEdit(${i},'y',+this.value)">
+      <span class="hint">w</span><input class="input" type="number" style="width:78px" value="${s.w}" onchange="lmEdit(${i},'w',+this.value)">
+      <span class="hint">h</span><input class="input" type="number" style="width:78px" value="${s.h}" onchange="lmEdit(${i},'h',+this.value)">
+      <span class="link" style="color:#ff6b6b" onclick="lmDel(${i})">删除</span>
+    </div>`).join('') : '<div class="hint">还没有形状：在画面上拖动即可添加。</div>';
+}
+function lmEdit(i, k, v) { const s = lmState.shapes[i]; if (!s) return; s[k] = Math.max(0, Math.round(v)); if (k === 'w' || k === 'h') s[k] = Math.max(1, s[k]); drawLogoShapes(); }
+function lmDel(i) { lmState.shapes.splice(i, 1); drawLogoShapes(); }
+async function saveLogoShapes() {
+  const shapes = (lmState ? lmState.shapes : []).map(s => ({ type: s.type, x: Math.round(s.x), y: Math.round(s.y), w: Math.round(s.w), h: Math.round(s.h) }));
+  if (lmState && lmState.perFile !== null) {
+    // 批量页逐任务 Logo 形状：只挂在这条任务上，不覆盖全局设置
+    const f = (S.files || []).find(x => x.path === lmState.file.path);
+    if (f) { f.logoShapes = shapes; f.logoMask = shapes.length > 0; }
+    renderFileRows();
+    closeModal();
+    toast(shapes.length ? `该任务已保存 ${shapes.length} 个 Logo 遮罩形状` : '该任务已清空 Logo 遮罩形状', 'ok');
+    return;
+  }
+  await onTaskMany({ logo_shapes: shapes, logo_mask: shapes.length > 0 });
+  const el = $('#logoShapeInfo'); if (el) el.textContent = logoShapesText(S.settings.task);
+  const cb = $('#logoMask'); if (cb) cb.checked = shapes.length > 0;
+  closeModal();
+  toast(shapes.length ? `已保存 ${shapes.length} 个 Logo 遮罩形状` : '已清空 Logo 遮罩形状', 'ok');
+}
+
 function renderFileRows() {
   const tb = $('#fileRows');
   if (!tb) return;
@@ -702,18 +995,82 @@ function renderFileRows() {
     tb.innerHTML = `<tr><td colspan="9" class="empty">暂无文件，点「导入视频」选择，或直接选一个文件夹批量导入</td></tr>`;
     return;
   }
-  tb.innerHTML = S.files.map((f, i) => `<tr>
+  tb.innerHTML = S.files.map((f, i) => {
+    // 字幕信息：逐任务「识别字幕」（原版 TaskRecognizeSubtitle_Click）+ SRT JSON 查看
+    const srtCell = `${f.srtPath ? `已识别${f.srtCount ? `（${f.srtCount} 段）` : ''}` : '未识别'}
+      · <span class="link" title="识别该视频的字幕（批量页逐任务识别，原版同）" onclick="recognizeFile(${i})">识别字幕</span>
+      ${(f.outSrt || f.srtPath) ? `· <span class="link" title="查看 SRT JSON" onclick="showFileJson(${i},'srt')">SRT JSON</span>` : ''}`;
+    // 字幕分析：任务跑完后的 gaixie_video.json（原版 RunAnalysisAsync 落盘）
+    const anCell = f.outGaixie
+      ? `<span class="link" title="查看改写分析 JSON（gaixie_video.json）" onclick="showFileJson(${i},'gaixie')">改写 JSON</span>`
+      : '待分析';
+    const maskCell = `${f.mask ? `${f.mask.x},${f.mask.y},${f.mask.w},${f.mask.h}` : '未设置'}
+      · <span class="link" title="为该任务框选原字幕位置（逐任务独立）" onclick="openRegionPicker('mask', ${i})">框选</span>`;
+    const logoN = (f.logoShapes || []).length;
+    const logoCell = `${logoN ? `${logoN} 个形状` : '未设置'}
+      · <span class="link" title="为该任务设置 Logo 遮罩形状（逐任务独立）" onclick="openLogoMaskEditor(${i})">形状</span>`;
+    return `<tr>
     <td title="${esc(f.path)}">${esc(f.name)}</td>
     <td>${esc(f.codec || '-')}</td>
     <td>${esc(f.brief || '-')}</td>
-    <td>${f.subs || '-'}</td>
-    <td>${f.subs ? '已分析' : '待分析'}</td>
-    <td>${f.mask ? `${f.mask.x},${f.mask.y},${f.mask.w},${f.mask.h}` : '未设置'}</td>
-    <td>${f.maskBlur ? '模糊' : '无'}</td>
+    <td>${srtCell}</td>
+    <td>${anCell}</td>
+    <td>${maskCell}</td>
+    <td>${logoCell}</td>
     <td><span class="link" onclick="probeFile(${i})">探测</span> ·
         <span class="link" onclick="removeFile(${i})">移除</span></td>
     <td>${esc(f.status || '待处理')}</td>
-  </tr>`).join('');
+  </tr>`;
+  }).join('');
+}
+
+// 逐任务「识别字幕」：调 /api/recognize 写入字幕缓存，返回 srt.json 路径挂到该任务（提交时作为 per_input.srt_json）
+async function recognizeFile(i, silent) {
+  const f = S.files[i];
+  if (!f) return false;
+  if (!silent) { f.status = '识别字幕中…'; renderFileRows(); }
+  const r = await api('/api/recognize', { path: f.path });
+  if (r && r.ok) {
+    f.srtPath = r.srt_path;
+    f.srtCount = r.count;
+    f.status = r.cached ? `已识别（缓存 ${r.count} 段）` : `已识别（${r.count} 段）`;
+    if (!silent) { renderFileRows(); toast(`字幕识别完成：${r.count} 段${r.engine ? ' · ' + r.engine : ''}`, 'ok'); }
+    return true;
+  }
+  f.status = '识别失败';
+  f.srtPath = '';
+  if (!silent) { renderFileRows(); toast((r && r.error) || '字幕识别失败', 'err'); }
+  return false;
+}
+
+// 查看 srt.json / gaixie_video.json（原版 DialogHelper.ShowJsonViewer 的等价实现）
+async function showFileJson(i, which) {
+  const f = S.files[i];
+  if (!f) return;
+  const p = which === 'gaixie' ? f.outGaixie : (f.outSrt || f.srtPath);
+  if (!p) { toast('还没有可查看的 JSON（任务跑完后才会生成改写 JSON）', 'err'); return; }
+  try {
+    const res = await fetch('/api/file?path=' + encodeURIComponent(p));
+    const text = await res.text();
+    if (!res.ok) { toast('读取失败：' + text.slice(0, 80), 'err'); return; }
+    showModal(which === 'gaixie' ? `改写分析 JSON · ${f.name}` : `字幕 SRT JSON · ${f.name}`,
+      `<div class="hint" style="margin-bottom:6px;word-break:break-all">${esc(p)}</div>
+       <pre style="max-height:58vh;overflow:auto;white-space:pre-wrap;word-break:break-all;background:#111;border:1px solid #2b2b2b;border-radius:6px;padding:10px;font-size:12px;line-height:1.5;margin:0">${esc(text)}</pre>`,
+      [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
+  } catch (e) { toast('读取失败', 'err'); }
+}
+
+// 测试扫光 / 测试画中画（原版批量页 TestSweepBtn_Click / TestPipMaskBtn_Click）
+async function testFx(kind) {
+  const files = S.files || [];
+  if (!files.length) { toast('请先导入视频', 'err'); return; }
+  showModal(kind === 'sweep' ? '测试扫光' : '测试画中画', '<div class="hint">正在用第一个视频的前 5 秒生成预览…</div>', [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
+  const r = await api('/api/test_fx', { path: files[0].path, kind, seconds: 5 });
+  if (!r || !r.ok) { closeModal(); toast((r && r.error) || '生成预览失败', 'err'); return; }
+  showModal(kind === 'sweep' ? `扫光效果预览（前 5 秒）· ${files[0].name}` : `画中画效果预览（前 5 秒）· ${files[0].name}`,
+    `<video src="${r.url}" controls autoplay playsinline style="max-width:100%;max-height:62vh;display:block;background:#000;border-radius:6px"></video>
+     <div class="hint" style="margin-top:6px">按当前设置生成：${kind === 'sweep' ? '扫光' : '画中画蒙版（素材 + 羽化区域）'}；仅预览，不影响正式成片。</div>`,
+    [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
 }
 
 // ------------------------------------------------------------------ 常用工具
@@ -1118,8 +1475,8 @@ function renderZimu() {
     <div class="setting-panel">
       <div class="row"><label class="k" style="width:74px">提取方式</label>
         <div class="grow" style="display:flex;gap:26px">
-          ${rad('subSrc', 'local', '本机电脑提取', s.subtitle_source === 'local' ? 'local' : 'x', "onTask('subtitle_source','local')")}
-          ${rad('subSrc', 'volcano', '火山字幕提取', s.subtitle_source === 'volcano' ? 'volcano' : 'x', "onTask('subtitle_source','volcano')")}
+          ${rad('subSrc', 'local', '本机电脑提取', s.subtitle_source === 'local' ? 'local' : 'x', "onTop('subtitle_source','local')")}
+          ${rad('subSrc', 'volcano', '火山字幕提取', s.subtitle_source === 'volcano' ? 'volcano' : 'x', "onTop('subtitle_source','volcano')")}
         </div>
       </div>
       <div class="row"><label class="k" style="width:74px">本机引擎</label>
@@ -1134,14 +1491,21 @@ function renderZimu() {
         <button class="btn ghost" onclick="testService('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}')">测试</button>
         <button class="btn blue" onclick="startSvc('${(s.asr_engine === 'sensevoice') ? 'sensevoice' : 'whisper'}','本机字幕识别')">启动</button>
       </div>
-      <div class="hint" style="margin-left:74px">两个引擎可同时装有、随时切换；同一时间只跑选中的那个，避免抢 CPU。${s.subtitle_source === 'volcano' ? ' 注意：当前「提取方式」选的火山 ASR 还没接通，识别实际走上面的本机引擎。' : ''}</div>
+      <div class="hint" style="margin-left:74px">两个引擎可同时装有、随时切换；同一时间只跑选中的那个，避免抢 CPU。选「火山字幕提取」且填了火山 ApiKey 时，字幕识别走火山 openspeech bigmodel（原版流程：抽 mp3 → 上传 → 提交 → 轮询），否则自动回退本机引擎。</div>
+      <div class="row"><label class="k">火山 ApiKey</label>
+        <input class="input grow" type="password" value="${esc(s.zimu_api_key || '')}" onchange="onTop('zimu_api_key', this.value)">
+      </div>
+      <div class="row"><label class="k">ResourceId</label>
+        <input class="input grow" value="${esc(s.zimu_resource_id || 'volc.seedasr.auc')}" onchange="onTop('zimu_resource_id', this.value)">
+      </div>
+      <div class="hint" style="margin-left:74px">ApiKey / ResourceId 对应火山「录音文件识别大模型」凭据（默认 ResourceId：volc.seedasr.auc）。上传音频用首页的接口地址与 API Key。</div>
       <div class="row"><label class="k">火山 AppID</label>
-        <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTask('volcano_app_id', this.value)">
+        <input class="input grow" value="${esc(s.volcano_app_id)}" onchange="onTop('volcano_app_id', this.value)">
       </div>
       <div class="row"><label class="k">火山 Token</label>
-        <input class="input grow" value="${esc(s.volcano_token)}" onchange="onTask('volcano_token', this.value)">
+        <input class="input grow" value="${esc(s.volcano_token)}" onchange="onTop('volcano_token', this.value)">
       </div>
-      <div class="hint" style="margin-left:74px">未配置火山凭据时，识别会自动回退到「本机电脑提取」。</div>
+      <div class="hint" style="margin-left:74px">AppID / Token 用于火山配音（TTS）。未配置火山字幕 ApiKey 时，字幕识别自动回退到「本机电脑提取」。</div>
       <div class="hr"></div>
       <div class="row">
         <label class="k">基础数据目录</label>
@@ -1176,6 +1540,11 @@ async function refreshSvcState() {
 // ------------------------------------------------------------------ 设置写回
 async function onTask(key, val) {
   const r = await api('/api/settings', { task: { [key]: val } });
+  if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
+}
+// 顶层设置（不在 task 下的字段：subtitle_source / 火山字幕凭据 / api_key 等）
+async function onTop(key, val) {
+  const r = await api('/api/settings', { [key]: val });
   if (r.ok) S.settings = r.settings; else toast(r.error, 'err');
 }
 async function onJy(key, val) {
@@ -1221,7 +1590,9 @@ async function saveZimu() {
     subtitle_source: S.settings.subtitle_source,
     asr_engine: S.settings.asr_engine || 'whisper',
     sensevoice_url: S.settings.sensevoice_url,
-    whisper_url: S.settings.whisper_url
+    whisper_url: S.settings.whisper_url,
+    zimu_api_key: S.settings.zimu_api_key || '',
+    zimu_resource_id: S.settings.zimu_resource_id || 'volc.seedasr.auc'
   });
   const bd = $('#baseData') ? $('#baseData').value.trim() : '';
   const r2 = await api('/api/config', { base_data: bd, asr_engine: S.settings.asr_engine || 'whisper' });
@@ -1399,6 +1770,18 @@ function choosePath(p, multi) {
     addFolderFiles(p);
     return;
   }
+  // 画中画素材导入：累加进 task.pip_materials（原版 _pipMaterials 列表）
+  if (pickerMode.pip) {
+    const cur = (S.settings.task.pip_materials || []).slice();
+    if (!cur.includes(p)) cur.push(p);
+    onTaskMany({ pip_materials: cur }).then(() => {
+      const el = document.getElementById('pipMatInfo');
+      if (el) el.textContent = pipMatText(S.settings.task);
+      toast(`已加入画中画素材（共 ${cur.length} 个）`, 'ok');
+    });
+    if (!pickerMode.multi) closePicker();
+    return;
+  }
   if (pickerMode.target) {
     const el = document.getElementById(pickerMode.target);
     if (el) el.value = p;
@@ -1465,12 +1848,69 @@ function batchRename() {
 // ------------------------------------------------------------------ 开始任务
 async function startTask(profile) {
   if (!S.files.length) { toast('请先导入视频', 'err'); return; }
-  const jianying = profileMeta(profile).jianying;
+  const meta = profileMeta(profile);
+  const jianying = meta.jianying;
+  const isBatch = meta.batch;
+  const t = S.settings.task;
+  const modifyWenan = t.use_modify_wenan !== false;
+  if (!jianying) {
+    const batchDirect = isBatch;
+    if (batchDirect && modifyWenan) {
+      // 原版 PiliangZhiChu：开始前对还没识别字幕的任务逐条识别（missingSrtTasks）
+      const missing = S.files.map((f, i) => i).filter(i => !S.files[i].srtPath);
+      for (const i of missing) {
+        S.files[i].status = '识别字幕中…';
+        renderFileRows();
+        const ok = await recognizeFile(i, true);
+        renderFileRows();
+        if (!ok) {
+          syncFileStatus();
+          toast(`「${S.files[i].name}」字幕识别失败，已中止（请检查火山/本机字幕识别配置）`, 'err');
+          return;
+        }
+      }
+    }
+    // 原版开始前门禁：直出版必须配齐「原字幕位置 / Logo 遮罩 / 画中画」，批量页逐任务校验
+    if (t.mask_original && modifyWenan) {
+      const hasGlobal = (t.mask_region_w > 0 && t.mask_region_h > 0) || S.files.some(f => f.mask && f.mask.w > 0 && f.mask.h > 0);
+      if (batchDirect) {
+        const noRegion = S.files.filter(f => !(f.mask && f.mask.w > 0 && f.mask.h > 0));
+        if (!hasGlobal && noRegion.length) {
+          toast(`以下任务尚未设置原字幕位置（请在任务行点「框选」）：${noRegion.map(f => f.name).join('、')}`, 'err');
+          return;
+        }
+      } else if (!hasGlobal) {
+        toast('已勾选「遮挡原字幕」但未设置原字幕位置，请先点「设置原字幕位置」框选', 'err');
+        return;
+      }
+    }
+    if (t.logo_mask && modifyWenan) {
+      // Logo 遮罩只在「修改文案」链路生效（不修改文案时走 RenderVideoNoRewrite，不做遮挡）
+      const hasGlobalLogo = (t.logo_shapes || []).length > 0 || S.files.some(f => (f.logoShapes || []).length > 0);
+      const hasAnyFileLogo = S.files.some(f => (f.logoShapes || []).length > 0);
+      if (batchDirect) {
+        if (!hasGlobalLogo && !hasAnyFileLogo) { toast('已勾选「遮挡 Logo/水印」但未设置形状，请在任务行点「形状」框选', 'err'); return; }
+      } else if (!hasGlobalLogo) {
+        toast('已勾选「遮挡 Logo/水印」但未设置形状，请先点「设置 Logo 遮罩形状」', 'err');
+        return;
+      }
+    }
+    if (t.use_pip_mask && !(t.pip_materials || []).length) { toast('已勾选「画中画蒙版」但未导入素材，请先导入画中画素材', 'err'); return; }
+  }
+  // 逐任务覆盖（原版每条任务的独立 区域 / Logo 形状 / 已识别字幕）
+  const per_input = S.files.map(f => {
+    const o = {};
+    if (f.mask && f.mask.w > 0 && f.mask.h > 0) { o.mask_x = f.mask.x; o.mask_y = f.mask.y; o.mask_w = f.mask.w; o.mask_h = f.mask.h; }
+    if (Array.isArray(f.logoShapes)) o.logo_shapes = f.logoShapes;
+    if (f.srtPath) o.srt_json = f.srtPath;
+    return o;
+  });
   const r = await api('/api/task', {
     inputs: S.files.map(f => f.path),
     names: S.files.map(f => (f.name || '').replace(/\.[^.]+$/, '')),
     profile,
-    export_jianying: jianying
+    export_jianying: jianying,
+    per_input
   });
   if (!r.ok) { toast(r.error, 'err'); return; }
   toast(`已提交 ${r.count} 个任务`, 'ok');
@@ -1508,6 +1948,9 @@ function syncFileStatus() {
       : j.status === 'done' ? '完成' : j.status === 'error' ? `失败：${(j.error || '').slice(0, 50)}`
       : j.status;
     if (f.status !== st) { f.status = st; changed = true; }
+    // 任务跑完把工作目录里的 srt.json / gaixie_video.json 挂回文件行，点「SRT JSON / 改写 JSON」即可查看
+    if (j.srt_json && f.outSrt !== j.srt_json) { f.outSrt = j.srt_json; changed = true; }
+    if (j.gaixie_json && f.outGaixie !== j.gaixie_json) { f.outGaixie = j.gaixie_json; changed = true; }
   });
   if (changed && $('#fileRows')) renderFileRows();
 }

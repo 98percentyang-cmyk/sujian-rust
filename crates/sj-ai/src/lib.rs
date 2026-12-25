@@ -1498,3 +1498,222 @@ mod tests {
         assert_eq!(content_text(&serde_json::Value::Null), "");
     }
 }
+
+// ---------------------------------------------------------------- 火山 ASR（原版 VolcanoAsrHelper）
+
+/// 火山录音文件识别配置：ApiKey / ResourceId 来自「字幕提取配置」，upload_key 为算力平台 Key（原版 Tools.GetAIKey）
+#[derive(Debug, Clone, Default)]
+pub struct VolcanoAsrCfg {
+    pub api_key: String,
+    pub resource_id: String,
+    pub upload_key: String,
+    /// 上传接口，空则用原版默认 https://api.xinruiai.cn/JikeUpload/Upload
+    pub upload_url: String,
+}
+
+const VOLCANO_SUBMIT_URL: &str = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit";
+const VOLCANO_QUERY_URL: &str = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/query";
+const JIKE_UPLOAD_URL: &str = "https://api.xinruiai.cn/JikeUpload/Upload";
+
+fn new_request_id() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:032x}", n ^ ((std::process::id() as u128) << 96))
+}
+
+fn audio_format_of(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).map(|x| x.to_ascii_lowercase()).as_deref() {
+        Some("wav") => "wav",
+        Some("m4a") => "m4a",
+        Some("ogg") => "ogg",
+        Some("flac") => "flac",
+        Some("aac") => "aac",
+        _ => "mp3",
+    }
+}
+
+fn header_str(h: &reqwest::header::HeaderMap, name: &str) -> String {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// 原版 Api.JikeUploadFile：multipart 上传音频到中转站，拿公网 URL 给火山提交任务用
+async fn jike_upload_audio(cfg: &VolcanoAsrCfg, audio: &Path) -> Result<String> {
+    if cfg.upload_key.trim().is_empty() {
+        bail!("请先在首页配置 API Key（火山字幕识别上传音频需要）");
+    }
+    let url = if cfg.upload_url.trim().is_empty() { JIKE_UPLOAD_URL } else { cfg.upload_url.trim() };
+    let bytes = std::fs::read(audio).with_context(|| format!("读取音频失败：{}", audio.display()))?;
+    let fname = audio.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "audio.mp3".into());
+    let mime = if fname.ends_with(".mp3") { "audio/mpeg" } else { "application/octet-stream" };
+    let boundary = format!("----sujian{}", new_request_id());
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 1024);
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfile-url\r\n").as_bytes());
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{}\r\n", cfg.upload_key.trim()).as_bytes());
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+    body.extend(&bytes);
+    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let c = client(1800)?;
+    let r = c
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .with_context(|| format!("上传音频到 {url} 失败"))?;
+    let status = r.status();
+    let text = r.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("上传音频失败 HTTP {}：{}", status.as_u16(), text.chars().take(300).collect::<String>());
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).context("上传接口返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let file_url = v.pointer("/data/url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || file_url.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("未知错误");
+        bail!("上传失败：{msg}");
+    }
+    Ok(file_url)
+}
+
+fn volcano_body_error(resp: &str, prefix: &str) -> Result<()> {
+    if resp.trim().is_empty() {
+        return Ok(());
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(resp) {
+        let code = v
+            .get("code")
+            .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_i64().map(|n| n.to_string())))
+            .or_else(|| v.pointer("/resp/code").and_then(|x| x.as_str().map(|s| s.to_string())))
+            .unwrap_or_default();
+        if code.is_empty() || code == "1000" || code == "20000000" || code == "0" {
+            return Ok(());
+        }
+        let msg = v
+            .get("message")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.pointer("/resp/message").and_then(|x| x.as_str()))
+            .unwrap_or("未知错误");
+        bail!("{prefix}(code={code}): {msg}");
+    }
+    Ok(())
+}
+
+/// 原版 VolcanoAsrHelper.RecognizeFileToSrtItemsAsync：上传 → submit → 轮询 query → utterances 转时间段
+pub async fn volcano_asr(cfg: &VolcanoAsrCfg, audio: &Path) -> Result<AsrOut> {
+    if cfg.api_key.trim().is_empty() {
+        bail!("火山字幕识别未配置 ApiKey");
+    }
+    let resource_id = if cfg.resource_id.trim().is_empty() { "volc.seedasr.auc" } else { cfg.resource_id.trim() };
+    let file_url = jike_upload_audio(cfg, audio).await?;
+    let request_id = new_request_id();
+    let fmt = audio_format_of(audio);
+    let c = client(120)?;
+    // 1) submit
+    let submit_body = serde_json::json!({
+        "user": { "uid": "xinrui_zimu_test" },
+        "audio": { "format": fmt, "url": file_url },
+        "request": {
+            "model_name": "bigmodel",
+            "enable_itn": true,
+            "enable_punc": true,
+            "enable_ddc": true,
+            "enable_vad_seg": true,
+            "show_utterances": true
+        }
+    });
+    let r = c
+        .post(VOLCANO_SUBMIT_URL)
+        .header("X-Api-Key", cfg.api_key.trim())
+        .header("X-Api-Resource-Id", resource_id)
+        .header("X-Api-Request-Id", &request_id)
+        .header("X-Api-Sequence", "-1")
+        .json(&submit_body)
+        .send()
+        .await
+        .context("请求火山提交接口失败")?;
+    let status_code = header_str(r.headers(), "X-Api-Status-Code");
+    let message = header_str(r.headers(), "X-Api-Message");
+    let http = r.status();
+    let resp_text = r.text().await.unwrap_or_default();
+    if !status_code.is_empty() && status_code != "20000000" {
+        bail!("提交识别任务失败(code={status_code}): {}", if message.is_empty() { "未知错误" } else { message.as_str() });
+    }
+    if !http.is_success() {
+        bail!("提交识别任务失败(HTTP {}): {}", http.as_u16(), resp_text.chars().take(300).collect::<String>());
+    }
+    volcano_body_error(&resp_text, "提交识别任务失败")?;
+    // 2) query 轮询
+    let c2 = client(60)?;
+    let mut result_obj: Option<serde_json::Value> = None;
+    for _ in 0..120 {
+        let r = c2
+            .post(VOLCANO_QUERY_URL)
+            .header("X-Api-Key", cfg.api_key.trim())
+            .header("X-Api-Resource-Id", resource_id)
+            .header("X-Api-Request-Id", &request_id)
+            .header("X-Api-Sequence", "-1")
+            .json(&serde_json::json!({ "id": request_id }))
+            .send()
+            .await
+            .context("请求火山查询接口失败")?;
+        let status_code = header_str(r.headers(), "X-Api-Status-Code");
+        let message = header_str(r.headers(), "X-Api-Message");
+        let resp_text = r.text().await.unwrap_or_default();
+        if status_code == "20000003" {
+            bail!("未检测到人声（静音或无效音频）。");
+        }
+        if !status_code.is_empty()
+            && status_code != "20000000"
+            && status_code != "20000001"
+            && status_code != "20000002"
+        {
+            bail!("识别失败(code={status_code}): {}", if message.is_empty() { "未知错误" } else { message.as_str() });
+        }
+        volcano_body_error(&resp_text, "识别失败")?;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp_text) {
+            let has_text = v
+                .pointer("/result/text")
+                .and_then(|x| x.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let has_utt = v
+                .pointer("/result/utterances")
+                .and_then(|x| x.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+                || v.get("utterances").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            if has_text || has_utt {
+                result_obj = Some(v);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let obj = result_obj.ok_or_else(|| anyhow::anyhow!("识别超时，请稍后重试。"))?;
+    let utts = obj
+        .pointer("/result/utterances")
+        .and_then(|x| x.as_array())
+        .or_else(|| obj.get("utterances").and_then(|x| x.as_array()));
+    let mut segments: Vec<sj_media::Segment> = Vec::new();
+    if let Some(arr) = utts {
+        for it in arr {
+            let text = it.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let sta = it.get("start_time").and_then(|x| x.as_f64()).unwrap_or(0.0) / 1000.0;
+            let end = it.get("end_time").and_then(|x| x.as_f64()).unwrap_or(0.0) / 1000.0;
+            segments.push(sj_media::Segment { start: sta, end: end.max(sta + 0.05), text });
+        }
+    }
+    if segments.is_empty() {
+        if let Some(t) = obj.pointer("/result/text").and_then(|x| x.as_str()) {
+            if !t.trim().is_empty() {
+                segments.push(sj_media::Segment { start: 0.0, end: 0.05, text: t.trim().to_string() });
+            }
+        }
+    }
+    Ok(AsrOut { language: "zh".into(), segments })
+}

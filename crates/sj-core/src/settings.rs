@@ -35,6 +35,22 @@ impl Default for CoverLine {
 
 // ---------------------------------------------------------------- 创作页参数
 
+/// 原版 `LogoMaskShape`：Logo 遮挡形状（Type="rect"|"circle"，像素坐标）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct LogoShape {
+    #[serde(rename = "Type", alias = "type")]
+    pub kind: String,
+    #[serde(alias = "x")]
+    pub x: f64,
+    #[serde(alias = "y")]
+    pub y: f64,
+    #[serde(alias = "w")]
+    pub w: f64,
+    #[serde(alias = "h")]
+    pub h: f64,
+}
+
 /// 对应原版 `zc_settings.txt`。默认值取自原版出厂配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -60,8 +76,26 @@ pub struct TaskSettings {
 
     pub use_huazi: bool,
     pub use_bgm: bool,
+    /// 原版 Config.trim_center：直出版解说段「居中裁 min(配音,原段) 不变速」（批量直出页置 true，单页直出为 false）
+    #[serde(default)]
+    pub trim_center: bool,
     pub mask_original: bool,
     pub mask_blur: bool,
+    /// 原字幕遮挡区域（原版界面上框选的区域，像素坐标；宽或高为 0 表示未设置 → 直出版跳过遮挡）
+    #[serde(default)]
+    pub mask_region_x: i32,
+    #[serde(default)]
+    pub mask_region_y: i32,
+    #[serde(default)]
+    pub mask_region_w: i32,
+    #[serde(default)]
+    pub mask_region_h: i32,
+    /// Logo 多形状遮罩开关（形状数据见 `logo_shapes`）
+    #[serde(default)]
+    pub logo_mask: bool,
+    /// Logo 遮挡形状（原版 `LogoMaskShape`：Type="rect"|"circle"，像素坐标，相对源视频分辨率）
+    #[serde(default)]
+    pub logo_shapes: Vec<LogoShape>,
 
     pub use_dedup: bool,
     pub dedup_scale: bool,
@@ -140,8 +174,15 @@ impl Default for TaskSettings {
 
             use_huazi: false,
             use_bgm: true,
+            trim_center: false,
             mask_original: false,
             mask_blur: false,
+            mask_region_x: 0,
+            mask_region_y: 0,
+            mask_region_w: 0,
+            mask_region_h: 0,
+            logo_mask: false,
+            logo_shapes: Vec::new(),
 
             use_dedup: true,
             dedup_scale: true,
@@ -452,6 +493,11 @@ pub struct SettingsFile {
     pub volcano_app_id: String,
     pub volcano_token: String,
     pub volcano_cluster: String,
+    /// 火山字幕识别（原版 ZimuPeizhiConfig：ApiKey + ResourceId，默认 volc.seedasr.auc）
+    #[serde(default)]
+    pub zimu_api_key: String,
+    #[serde(default = "default_zimu_resource_id")]
+    pub zimu_resource_id: String,
     /// 火山 TTS 凭据
     pub volcano_tts_app_id: String,
     pub volcano_tts_token: String,
@@ -481,6 +527,8 @@ impl Default for SettingsFile {
             volcano_app_id: String::new(),
             volcano_token: String::new(),
             volcano_cluster: "volcengine_im".into(),
+            zimu_api_key: String::new(),
+            zimu_resource_id: default_zimu_resource_id(),
             volcano_tts_app_id: String::new(),
             volcano_tts_token: String::new(),
             api_base: String::new(),
@@ -501,6 +549,10 @@ pub fn settings_path() -> PathBuf {
 
 fn default_asr_engine() -> String {
     "whisper".into()
+}
+
+fn default_zimu_resource_id() -> String {
+    "volc.seedasr.auc".into()
 }
 
 fn default_sensevoice_url() -> String {
@@ -673,5 +725,18 @@ mod tests {
         assert!(m.set("script", "x-1"));
         assert_eq!(m.script.model, "x-1");
         assert!(!m.set("nope", "y"));
+    }
+
+    /// LogoShape 同时接受界面小写键（/api/task per_input 直接反序列化）与设置桥 PascalCase 键
+    #[test]
+    fn logo_shape_accepts_both_key_cases() {
+        let lower: LogoShape =
+            serde_json::from_str(r#"{"type":"circle","x":10,"y":20,"w":30,"h":40}"#).unwrap();
+        assert_eq!(lower.kind, "circle");
+        assert_eq!((lower.x, lower.y, lower.w, lower.h), (10.0, 20.0, 30.0, 40.0));
+        let upper: LogoShape =
+            serde_json::from_str(r#"{"Type":"rect","X":1,"Y":2,"W":3,"H":4}"#).unwrap();
+        assert_eq!(upper.kind, "rect");
+        assert_eq!((upper.x, upper.y, upper.w, upper.h), (1.0, 2.0, 3.0, 4.0));
     }
 }

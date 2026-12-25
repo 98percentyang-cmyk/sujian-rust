@@ -50,6 +50,12 @@ struct JobView {
     error: String,
     #[serde(default)]
     draft: String,
+    /// 本任务工作目录里的 srt.json（批量页「另存 SRT JSON」）
+    #[serde(default)]
+    srt_json: String,
+    /// 本任务工作目录里的 gaixie_video.json（批量页「另存改写 JSON」）
+    #[serde(default)]
+    gaixie_json: String,
 }
 
 impl Default for JobView {
@@ -71,6 +77,8 @@ impl Default for JobView {
             stages: Vec::new(),
             error: String::new(),
             draft: String::new(),
+            srt_json: String::new(),
+            gaixie_json: String::new(),
         }
     }
 }
@@ -841,6 +849,27 @@ struct JobReq {
     /// 覆盖设置里的「是否修改文案」（批量页的快捷开关）
     #[serde(default)]
     dedup_only: Option<bool>,
+    /// 批量页逐任务设置（原版 ZhiChuTaskItem：每条任务独立的原字幕区域 / Logo 形状 / 已识别字幕 JSON）
+    #[serde(default)]
+    per_input: Vec<InputOverride>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct InputOverride {
+    #[serde(default)]
+    mask_x: Option<i32>,
+    #[serde(default)]
+    mask_y: Option<i32>,
+    #[serde(default)]
+    mask_w: Option<i32>,
+    #[serde(default)]
+    mask_h: Option<i32>,
+    /// None = 沿用全局 logo_shapes；Some(vec![]) = 该任务不遮挡 Logo
+    #[serde(default)]
+    logo_shapes: Option<Vec<sj_core::settings::LogoShape>>,
+    /// 该任务已识别/导入的字幕 JSON（原版 task.SrtPath）
+    #[serde(default)]
+    srt_json: Option<String>,
 }
 
 /// 方案 id 白名单（与前端 PAGES / profileMeta 对齐），非法值回退 quchong_zhichu
@@ -857,13 +886,26 @@ fn normalize_profile(p: &str) -> &'static str {
 }
 
 async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl IntoResponse {
-    let mut inputs: Vec<PathBuf> = req.inputs.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+    // per_input 与 req.inputs 按下标一一对应：过滤掉不存在的文件时一起带上覆盖项，避免错位
+    let mut inputs: Vec<(PathBuf, Option<InputOverride>)> = req
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let p = PathBuf::from(s);
+            if p.is_file() {
+                Some((p, req.per_input.get(i).cloned()))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut names: Vec<String> = req.names.clone();
     names.truncate(inputs.len());
     if !req.input_dir.trim().is_empty() {
         let found = scan_videos(Path::new(req.input_dir.trim()), req.recursive);
         let offset = names.len();
-        inputs.extend(found);
+        inputs.extend(found.into_iter().map(|p| (p, None)));
         names.resize(offset, String::new());
         names.resize(inputs.len(), String::new());
     }
@@ -883,6 +925,11 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
     job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
     job.volcano_tts_token = s.volcano_tts_token.clone();
     job.volcano_cluster = s.volcano_cluster.clone();
+    job.models = s.models.clone();
+    job.subtitle_source = s.subtitle_source.clone();
+    job.zimu_api_key = s.zimu_api_key.clone();
+    job.zimu_resource_id = s.zimu_resource_id.clone();
+    job.upload_key = s.api_key.clone();
     if let Some(d) = req.dedup_only {
         job.dedup_only = d;
         task.use_modify_wenan = !d;
@@ -894,7 +941,7 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
     job.task = task;
 
     let mut ids = Vec::new();
-    for (idx, input) in inputs.iter().enumerate() {
+    for (idx, (input, ov)) in inputs.iter().enumerate() {
         let id = format!("{}-{}", sj_core::now_ms(), idx);
         let view = JobView {
             id: id.clone(),
@@ -923,6 +970,8 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
             stages: Vec::new(),
             error: String::new(),
             draft: String::new(),
+            srt_json: String::new(),
+            gaixie_json: String::new(),
         };
         app.jobs.lock().unwrap().insert(id.clone(), view);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -933,6 +982,26 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
         let input2 = input.clone();
         let tag = id.rsplit('-').next().unwrap_or("0").to_string();
         let mut job2 = job.clone();
+        // 逐任务覆盖（原版批量页每条任务的独立设置）
+        if let Some(ov) = ov.as_ref() {
+            if let (Some(x), Some(y), Some(w), Some(h)) = (ov.mask_x, ov.mask_y, ov.mask_w, ov.mask_h) {
+                if w > 0 && h > 0 {
+                    job2.task.mask_region_x = x;
+                    job2.task.mask_region_y = y;
+                    job2.task.mask_region_w = w;
+                    job2.task.mask_region_h = h;
+                }
+            }
+            if let Some(shapes) = &ov.logo_shapes {
+                job2.task.logo_shapes = shapes.clone();
+                job2.task.logo_mask = !shapes.is_empty();
+            }
+            if let Some(sj) = &ov.srt_json {
+                if !sj.trim().is_empty() {
+                    job2.srt_json = sj.clone();
+                }
+            }
+        }
         // 每条任务独立的唯一标记与成片名，批量并发不会撞目录/撞文件名
         job2.tag = tag;
         job2.out_name = names.get(idx).cloned().unwrap_or_default();
@@ -1002,6 +1071,8 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
                     j.covers = r.covers;
                     j.title = r.title;
                     j.draft = r.draft.clone();
+                    j.srt_json = r.srt_json.clone();
+                    j.gaixie_json = r.gaixie_json.clone();
                     j.logs.push("[WARN] 任务已取消".into());
                 } else {
                     j.status = if r.ok { "done".into() } else { "error".into() };
@@ -1013,6 +1084,8 @@ async fn run_task_job(app: Arc<App>, id: String, input: PathBuf, job: sj_pipelin
                     j.total_ms = r.total_ms;
                     j.stages = r.stages;
                     j.draft = r.draft.clone();
+                    j.srt_json = r.srt_json.clone();
+                    j.gaixie_json = r.gaixie_json.clone();
                 }
             }
             Err(e) => {
@@ -1261,25 +1334,95 @@ async fn api_asr(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
     };
     let work = sj_core::work_dir().join(format!("asr-{}", sj_core::timestamp()));
     let _ = std::fs::create_dir_all(&work);
-    let wav = work.join("audio.wav");
-    if let Err(e) = sj_media::extract_audio(&tools.ffmpeg, Path::new(&path), &wav).await {
-        return Json(json!({"ok": false, "error": format!("抽音失败: {e:#}")}));
-    }
-    match sj_ai::transcribe(cfg.asr_url(), &wav).await {
-        Ok(asr) => {
-            let text = asr.full_text();
-            // 顺手落一份 SRT / TXT，工具页可直接用
+    let acfg = sj_pipeline::asr_rec::AsrCfg {
+        subtitle_source: &s.subtitle_source,
+        zimu_api_key: &s.zimu_api_key,
+        zimu_resource_id: &s.zimu_resource_id,
+        upload_key: &s.api_key,
+        local_url: cfg.asr_url(),
+        engine: &cfg.asr_engine,
+    };
+    match sj_pipeline::asr_rec::recognize_file(&tools.ffmpeg, Path::new(&path), &acfg, &work).await {
+        Ok((segs, engine)) => {
+            let text = segs.iter().map(|x| x.text.trim()).collect::<Vec<_>>().join("");
+            // 顺手落一份 SRT / TXT / 字幕 JSON，工具页可直接用
             let srt = work.join("out.srt");
-            let _ = sj_media::write_srt(&asr.segments, &srt);
+            let _ = sj_media::write_srt(&segs, &srt);
             let txt = work.join("out.txt");
             let _ = std::fs::write(&txt, &text);
-            Json(json!({"ok": true, "text": text, "segments": asr.segments, "language": asr.language,
+            let sjp = work.join("srt.json");
+            let _ = sj_pipeline::asr_rec::write_srt_json(&sjp, &segs);
+            Json(json!({"ok": true, "text": text, "segments": segs, "language": "zh",
                 "srt": srt.to_string_lossy(), "txt": txt.to_string_lossy(),
                 "srt_url": format!("/api/file?path={}", urlenc(&srt.to_string_lossy())),
                 "txt_url": format!("/api/file?path={}", urlenc(&txt.to_string_lossy())),
-                "source": s.subtitle_source, "engine": cfg.asr_engine}))
+                "source": s.subtitle_source, "engine": engine}))
         }
         Err(e) => Json(json!({"ok": false, "error": format!("字幕识别失败: {e:#}")})),
+    }
+}
+
+/// POST /api/recognize {path} —— 批量页逐任务「识别字幕」（原版 TaskRecognizeSubtitle_Click / SubtitleModal）
+/// 结果写入逐视频字幕缓存并返回 srt.json 路径，任务提交时作为 per_input.srt_json 传回，任务不再重复识别。
+async fn api_recognize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg = app.cfg();
+    let s = app.settings();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if path.trim().is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    let p = Path::new(&path);
+    if let Some(segs) = sj_pipeline::asr_rec::read_cache(p) {
+        let cp = sj_pipeline::asr_rec::cache_path(p);
+        return Json(json!({"ok": true, "cached": true, "count": segs.len(),
+            "srt_path": cp.to_string_lossy(),
+            "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let work = sj_core::work_dir().join(format!("recog-{}", sj_core::timestamp()));
+    let acfg = sj_pipeline::asr_rec::AsrCfg {
+        subtitle_source: &s.subtitle_source,
+        zimu_api_key: &s.zimu_api_key,
+        zimu_resource_id: &s.zimu_resource_id,
+        upload_key: &s.api_key,
+        local_url: cfg.asr_url(),
+        engine: &cfg.asr_engine,
+    };
+    match sj_pipeline::asr_rec::recognize_file(&tools.ffmpeg, p, &acfg, &work).await {
+        Ok((segs, engine)) => {
+            let cp = sj_pipeline::asr_rec::write_cache(p, &segs).unwrap_or_else(|| work.join("srt.json"));
+            if !cp.is_file() {
+                let _ = sj_pipeline::asr_rec::write_srt_json(&cp, &segs);
+            }
+            Json(json!({"ok": true, "cached": false, "count": segs.len(), "engine": engine,
+                "srt_path": cp.to_string_lossy(),
+                "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+/// POST /api/test_fx {path, kind: "sweep"|"pip", seconds?} —— 批量页「测试扫光 / 测试画中画」预览
+async fn api_test_fx(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if path.trim().is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "请先导入视频"}));
+    }
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("sweep").to_string();
+    let secs = body.get("seconds").and_then(|v| v.as_f64()).unwrap_or(5.0);
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let s = app.settings();
+    let work = sj_core::work_dir().join(format!("fx-{}-{}", kind, sj_core::timestamp()));
+    match sj_pipeline::direct::preview_sweep_pip(&tools.ffmpeg, Path::new(&path), &s.task, &kind, &work, secs).await {
+        Ok(out) => Json(json!({"ok": true, "path": out.to_string_lossy(),
+            "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
     }
 }
 
@@ -1467,6 +1610,7 @@ async fn api_file(Query(q): Query<FileQ>, headers: HeaderMap) -> Response {
         "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "srt" | "txt" | "ass" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
         _ => return (StatusCode::FORBIDDEN, "该类型不允许预览").into_response(),
     };
     // 视频要能拖动进度，必须支持 Range；只读请求的那一段，避免整片读进内存
@@ -1588,6 +1732,8 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/jobs/clear", post(api_jobs_clear))
         .route("/api/tts", post(api_tts))
         .route("/api/asr", post(api_asr))
+        .route("/api/recognize", post(api_recognize))
+        .route("/api/test_fx", post(api_test_fx))
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/models", post(api_ai_models))
         .route("/api/tool", post(api_tool))
@@ -1699,6 +1845,7 @@ async fn main() -> Result<()> {
             job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
             job.volcano_tts_token = s.volcano_tts_token.clone();
             job.volcano_cluster = s.volcano_cluster.clone();
+            job.models = s.models.clone();
             job.export_jianying = args.iter().any(|a| a == "--jianying");
             if args.iter().any(|a| a == "--dedup-only") {
                 job.dedup_only = true;

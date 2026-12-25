@@ -98,6 +98,9 @@ pub struct ComposePlan {
     /// 源帧率。时间轴被重排后需要 `fps` 滤镜把时间戳重采样回恒定帧率，
     /// 否则 pptx 之外的播放器按可变帧率解析会出现顿挫。
     pub fps: f64,
+    /// 高画质编码档（原版剪映版出片口径：libx264 `-preset medium -crf 18`），
+    /// 关时保留直出页的 `veryfast/crf20` 快速档
+    pub hq: bool,
 }
 
 fn even(v: u32, dft: u32) -> u32 {
@@ -278,18 +281,19 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
     match (voice_idx, bgm_idx) {
         (Some(v), Some(b)) => {
             g.push_str(&format!(
-                ";[{v}:a]volume={:.2}[vo];[{b}:a]volume={:.2}[bg];[vo][bg]amix=inputs=2:duration=first:dropout_transition=0[a]",
+                ";[{v}:a]aresample=48000,aformat=channel_layouts=stereo,volume={:.4}[vo];[{b}:a]aresample=48000,aformat=channel_layouts=stereo,volume={:.4}[bg];[vo][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
                 p.voice_volume.max(0.01),
                 p.bgm_volume.max(0.0)
             ));
             audio_out = Some("[a]".into());
         }
         (Some(v), None) => {
-            g.push_str(&format!(";[{v}:a]volume={:.2}[a]", p.voice_volume.max(0.01)));
+            // 原版剪映成片音轨为 48k 立体声；配音单声道不能直接出，否则音轨变 mono
+            g.push_str(&format!(";[{v}:a]aresample=48000,aformat=channel_layouts=stereo,volume={:.2}[a]", p.voice_volume.max(0.01)));
             audio_out = Some("[a]".into());
         }
         (None, Some(b)) => {
-            g.push_str(&format!(";[{b}:a]volume={:.2}[a]", p.bgm_volume.max(0.0)));
+            g.push_str(&format!(";[{b}:a]aresample=48000,aformat=channel_layouts=stereo,volume={:.2}[a]", p.bgm_volume.max(0.0)));
             audio_out = Some("[a]".into());
         }
         (None, None) => {}
@@ -322,11 +326,17 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
             "-qp_i".into(), "22".into(),
             "-qp_p".into(), "22".into(),
         ]),
-        Encoder::X264 => a.extend([
-            "-c:v".into(), "libx264".into(),
-            "-preset".into(), "veryfast".into(),
-            "-crf".into(), "20".into(),
-        ]),
+        Encoder::X264 => {
+            let (preset, crf) = if p.hq { ("medium", "18") } else { ("veryfast", "20") };
+            a.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                preset.into(),
+                "-crf".into(),
+                crf.into(),
+            ]);
+        }
     }
 
     a.extend([
@@ -631,6 +641,7 @@ mod tests {
             cut_at: None,
             timeline: None,
             fps: 30.0,
+            hq: false,
         }
     }
 

@@ -244,6 +244,17 @@ pub async fn classify_clips(
             }
         }
     }
+    // 原版「二创去重·剪映版」的分段来自 Whisper 逐句区间，**首尾天然相接**（本段 end = 下一段 sta），
+    // 所以逐段取源区间时画面是连续的一条，只靠 0.8~1.2 变速消化空口。
+    // 我们这边的分段来自逐行 ASR，行与行之间有 0.06~1.5s 的短气口；不补齐就会在每条接缝处
+    // 产生一次源画面跳切（实测 16 个接缝里 11 个有断口）。这里按原版口径把短气口并进前一段，
+    // 让源区间重新首尾相接；> GAP_HUA 的空档已由上面的画面段（hua）填满，同样是连续的。
+    for i in 0..clips.len().saturating_sub(1) {
+        let next_sta = clips[i + 1].sta;
+        if next_sta > clips[i].end + 0.0005 {
+            clips[i].end = round2(next_sta);
+        }
+    }
 
     let narr = clips.iter().filter(|c| c.kind == ClipKind::Narration).count();
     let dlg = clips.iter().filter(|c| c.kind == ClipKind::Dialogue).count();
@@ -556,26 +567,53 @@ pub async fn audit_clips(
     note
 }
 
-/// 字幕分块：按标点切到每块 ≤ max_chars 字（对齐原版 `SplitTextByPunctuation(text, false, SubMaxChars)`），
-/// 再按字符数占比分配到该片段的时长上（对齐原版 `BuildDraftContent` 的等比切分）。
+/// 原版 `ExportJianYing.PunctRegex`：`[，。！？；：、"''【】《》（）…—,\.!\?;:]+`
+fn is_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '！' | '？' | '；' | '：' | '、' | '"' | '\'' | '【' | '】' | '《' | '》' | '（' | '）' | '…' | '—'
+            | ',' | '.' | '!' | '?' | ';' | ':'
+    )
+}
+
+/// 字幕分块（对齐原版 `ExportJianYing.SplitTextByPunctuation(text, keepPunctuation=false, maxChars)`）：
+///   1. **每遇到一个标点就切一刀**（短语气词也单独成块，原版就是这么切的）；
+///   2. 去掉全部标点（原版字幕不带标点）；
+///   3. 单块超过 max_chars 时再按 max_chars 硬切（AddSplit）；
+/// 时间仍按字符数占比分配到该片段时长上（对齐原版 `BuildDraftContent` 的等比切分）。
 pub fn subtitle_segments(text: &str, start: f64, dur: f64, max_chars: usize) -> Vec<Segment> {
     let maxc = max_chars.max(4);
-    let mut chunks: Vec<String> = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
-        cur.push(ch);
-        let hard = matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '，' | ',' | '、' | '…');
-        if (hard && cur.chars().count() >= 4) || cur.chars().count() >= maxc {
-            let t = cur.trim().trim_end_matches(|c: char| "，,、；;。！？!?…".contains(c)).trim().to_string();
+        if is_punct(ch) {
+            let t = cur.trim().to_string();
             if !t.is_empty() {
-                chunks.push(t);
+                clauses.push(t);
             }
             cur.clear();
+        } else {
+            cur.push(ch);
         }
     }
-    let rest = cur.trim().trim_end_matches(|c: char| "，,、；;。！？!?…".contains(c)).trim().to_string();
-    if !rest.is_empty() {
-        chunks.push(rest);
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        clauses.push(t);
+    }
+    // AddSplit：超过 maxChars 的块按 maxChars 硬切
+    let mut chunks: Vec<String> = Vec::new();
+    for c in clauses {
+        let chars: Vec<char> = c.chars().collect();
+        if chars.len() <= maxc {
+            chunks.push(c);
+        } else {
+            for part in chars.chunks(maxc) {
+                let s: String = part.iter().collect();
+                if !s.trim().is_empty() {
+                    chunks.push(s);
+                }
+            }
+        }
     }
     if chunks.is_empty() {
         return Vec::new();
