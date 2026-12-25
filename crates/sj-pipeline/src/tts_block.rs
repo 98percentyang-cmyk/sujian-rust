@@ -71,8 +71,8 @@ fn wav_pcm(buf: &[u8]) -> Result<Vec<u8>> {
     bail!("wav 缺少 data 段");
 }
 
-/// 写 24kHz / 单声道 / 16bit 的 wav
-fn write_wav_24k(path: &Path, pcm: &[u8]) -> Result<()> {
+/// 写 24kHz / 单声道 / 16bit 的 wav（串行回退路径也用它生成句间留白）
+pub fn write_wav_24k(path: &Path, pcm: &[u8]) -> Result<()> {
     let data_len = pcm.len() as u32;
     let mut h = Vec::with_capacity(44);
     h.extend_from_slice(b"RIFF");
@@ -423,7 +423,42 @@ pub async fn synth_oneshot(
 /// 为什么不用整段分块：整段合成后必须按词边界硬切 PCM 再拼回句子，切点落在波形
 /// 非零点会咔哒、尾音被截断，对齐失败的句子只能补纯静音，听起来就是「一卡一卡」。
 /// 原版之所以连贯，是因为每句都是独立合成、自带自然的头尾静音。
-pub async fn synth_parallel(edge: &EdgeTts, lines: &[String], work: &Path, ffmpeg: &Path) -> Result<BlockOutcome> {
+/// 裁掉一段 PCM（16bit/24k/单声道）首尾的静音，保留 `KEEP` 余量避免削掉气口。
+///
+/// 逐句请求微软时，每句返回的音频都自带前导和尾随静音（实测平均每句约 1.3s，
+/// 41 句就是 53s）。这些静音既会把配音拉长、又会被算进画面变速比里逼出极端慢放，
+/// 所以必须先裁掉，再按原版 `endPaddingMs` 统一补留白。
+pub fn trim_pcm_silence(pcm: &[u8], thresh: i16) -> &[u8] {
+    const KEEP: usize = 2400; // 100ms，够保住呼吸声和句末尾音
+    let n = pcm.len() / 2;
+    if n == 0 {
+        return pcm;
+    }
+    let at = |i: usize| -> i16 { i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]) };
+    let mut a = 0usize;
+    while a < n && at(a).abs() <= thresh {
+        a += 1;
+    }
+    if a >= n {
+        return pcm; // 整段都是静音，原样返回，交给上层补预估时长
+    }
+    let mut b = n;
+    while b > a && at(b - 1).abs() <= thresh {
+        b -= 1;
+    }
+    let a2 = a.saturating_sub(KEEP);
+    let b2 = (b + KEEP).min(n);
+    &pcm[a2 * 2..b2 * 2]
+}
+
+/// 逐句配音：12 路并发，每句独立请求。
+pub async fn synth_parallel(
+    edge: &EdgeTts,
+    lines: &[String],
+    work: &Path,
+    ffmpeg: &Path,
+    pad_ms: u32,
+) -> Result<BlockOutcome> {
     /// 并发路数：实测 12 路时服务端无明显限流，再高收益递减
     const CONCURRENCY: usize = 12;
     /// 单句失败重试次数（并发偶尔会被服务端掐断）
@@ -488,28 +523,45 @@ pub async fn synth_parallel(edge: &EdgeTts, lines: &[String], work: &Path, ffmpe
         bail!("{} 句配音失败，首个是第 {} 句：{}", fails.len(), i + 1, e);
     }
 
-    // 按原句序拼接 PCM。原版 pad=0 时就是每句原样拼接，靠每句自带的头尾静音形成停顿。
+    // 按原句序拼接 PCM。`pad_ms` 对应原版 `endPaddingMs`：每句说完后再补一段静音，
+    // 让这句话在成片里占到「配音+留白」那么长，画面就有余量按接近原速走，不用数倍速划过。
+    // 每句是独立合成的完整波形，接点落在句末自然衰减处，补静音不会产生咔哒声。
+    let pad_sec = pad_ms as f64 / 1000.0;
+    let silence = vec![0u8; ((pad_sec * 24000.0).round() as usize) * 2];
     let mut out: Vec<u8> = Vec::new();
     let mut segments: Vec<Segment> = Vec::with_capacity(lines.len());
     let mut cur_sec = 0.0f64;
     for (i, pcm) in got.iter().enumerate() {
         let pcm = pcm.as_ref().expect("已检查");
+        // 先裁掉这句自带的头尾静音，让「句长」等于真正的说话长度；留白只由 pad_ms 统一给
+        let pcm = trim_pcm_silence(pcm, 350);
         let dur = pcm.len() as f64 / 2.0 / 24000.0;
         out.extend_from_slice(pcm);
         segments.push(Segment { start: cur_sec, end: cur_sec + dur, text: lines[i].clone() });
         cur_sec += dur;
+        if !silence.is_empty() {
+            out.extend_from_slice(&silence);
+            cur_sec += pad_sec;
+        }
     }
     let voice = work.join("voice.wav");
     write_wav_24k(&voice, &out)?;
     Ok(BlockOutcome {
         voice_wav: voice,
         segments,
-        note: format!("{} 句 · 并发 {} 路 · 逐句合成 · 配音 {:.1}s", lines.len(), CONCURRENCY, cur_sec),
+        note: format!(
+            "{} 句 · 并发 {} 路 · 逐句合成 · 留白 {}ms · 配音 {:.1}s",
+            lines.len(),
+            CONCURRENCY,
+            pad_ms,
+            cur_sec
+        ),
         detail: vec![format!(
-            "逐句并发 · {} 句 · 接点 {} · 音频 {:.1}s · 并发 {} 路 · 每句含约 0.7s 尾音",
+            "逐句并发 · {} 句 · 接点 {} · 音频 {:.1}s · 每句后留白 {}ms · 并发 {} 路",
             lines.len(),
             lines.len().saturating_sub(1),
             cur_sec,
+            pad_ms,
             CONCURRENCY
         )],
     })

@@ -239,6 +239,192 @@ pub async fn rewrite_script(
     sj_ai::chat(&o).await
 }
 
+/// 原版配额：每秒 4 字（`DuanjuPrompts.cs`「按每秒约 4 字换算」）。
+///
+/// 这个数字是原版流畅度的算术根源，不是随手取的：配音语速快于 4 字/秒时，
+/// 同样的画面时长里能塞进更多字，于是「配音时长」天然短于「画面时长」，
+/// `rawSpeed = 画面 / (配音 + 0.5)` 落在 1.0~1.2 —— 画面基本按原速走，
+/// 只在段首尾小幅居中裁切（原版 `CalculateSubSegments` 第二档），观感与原片一致。
+/// 反过来按配音语速配额，配音会顶满画面，一动就必须慢放，才会一卡一卡。
+pub const QUOTA_CPS: f64 = 4.0;
+
+/// 每段目标字数：配额 × 段时长，保底 5 字，上限 90 字（片段时间异常时兜住）
+pub fn quota_chars(dur: f64) -> usize {
+    ((dur * QUOTA_CPS).round() as usize).clamp(5, 90)
+}
+
+/// 可读字数：排除空白与标点，和配音实际"念出来"的长度对齐
+fn spoken_len(s: &str) -> usize {
+    const PUNCT: &str = "、。，！？；：“”‘’（）《》…—·,.!?;:\"'()[]{}<>~～";
+    s.chars().filter(|c| !c.is_whitespace() && !PUNCT.contains(*c)).count()
+}
+
+/// 从 LLM 输出里抠出 `[{id,text}]`，容忍前后的解释文字与代码块标记
+fn parse_seg_json(txt: &str) -> Option<Vec<(usize, String)>> {
+    let a = txt.find('[')?;
+    let b = txt.rfind(']')?;
+    if b <= a {
+        return None;
+    }
+    let body = &txt[a..=b];
+    if let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(body) {
+        let out: Vec<(usize, String)> = v
+            .iter()
+            .filter_map(|it| {
+                let id = it.get("id")?.as_u64()? as usize;
+                let t = it.get("text")?.as_str()?.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some((id, t))
+                }
+            })
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// 段级文案改写：**一句对一段**，字数按原版配额给。
+///
+/// 这是原版流畅度的真正来源。返回长度与 `segs` 一致的句子列表，顺序一一对应，
+/// 供 P4 逐句合成、P6 逐句映射画面。任何一段失败都退回该段原文，不静默丢句。
+pub async fn rewrite_segmentwise(
+    cfg: &sj_core::Config,
+    model: &str,
+    segs: &[Segment],
+    mode: &str,
+    style: &str,
+    lang: &str,
+) -> Result<Vec<String>> {
+    let style_hint = match style {
+        "短剧解说" => "本次是短剧解说：人物多、反转密，句子里要说清谁在做什么。",
+        "影视解说" => "本次是影视解说：按镜头顺序讲清剧情与人物动机，允许适度情绪渲染。",
+        _ => "本次是口播解说：口语化、有信息增量，别绕弯子。",
+    };
+    let lang_hint = match lang {
+        "en" => "\nLanguage: English.",
+        "ja" => "\nLanguage: 日本語。",
+        _ => "",
+    };
+    let mode_hint = match mode {
+        "no_change" => "只做断句与顺滑处理，不改变原意、不增删信息点；字数超标时优先精简修饰语。",
+        "deep" => "允许重构表达、增强钩子与节奏，但人物、动作、因果不能错。",
+        _ => "把原台词改写成通顺、口语化、有钩子的解说旁白，保留原有信息点与人物关系。",
+    };
+
+    let mut items = Vec::with_capacity(segs.len());
+    for (i, s) in segs.iter().enumerate() {
+        let dur = (s.end - s.start).max(0.1);
+        items.push(serde_json::json!({
+            "id": i + 1,
+            "dur": (dur * 10.0).round() / 10.0,
+            "need": quota_chars(dur),
+            "text": s.text.trim(),
+        }));
+    }
+    let list = serde_json::Value::Array(items).to_string();
+
+    let system = format!(
+        "你是短视频口播解说编剧。输入是待解说的子片段列表（JSON 数组），每项含：\
+id（片段号）、dur（该片段画面时长，秒）、need（这句解说的目标字数）、text（原片台词，可能为空）。\n\
+{mode_hint}\n\
+硬性要求：\n\
+1. 每句字数必须等于该项的 need（按汉字/字母/数字计，标点不计），允许 ±1；\n\
+2. 每项只写一句话，不分句，不加引号、序号、注释；\n\
+3. 顺序与输入一致，每项一条，不得遗漏、不得多出；\n\
+4. 只输出 JSON 数组，元素形如 {{\"id\":3,\"text\":\"……\"}}，前后不要任何其他文字。"
+    );
+    let user = format!("{style_hint}{lang_hint}\n子片段列表：\n{list}");
+
+    let opts = sj_ai::ChatOpts {
+        base: cfg.llm_base.clone(),
+        key: cfg.llm_key.clone(),
+        model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+        system,
+        user,
+        temperature: 0.6,
+    };
+    let raw = sj_ai::chat(&opts).await?;
+    let got = parse_seg_json(&raw).ok_or_else(|| anyhow::anyhow!("段级文案不是合法 JSON 数组：{}", raw.chars().take(200).collect::<String>()))?;
+
+    let mut out: Vec<Option<String>> = vec![None; segs.len()];
+    for (id, text) in got {
+        if id >= 1 && id <= segs.len() {
+            out[id - 1] = Some(text);
+        }
+    }
+
+    // 二审：字数偏离配额的段，按原版「文案审核」再压一次。原版这一步是独立提示词
+    // （DuanjuShenheWenan），专门把字数拉回区间，否则配音时长与画面时长对不上。
+    let bad: Vec<usize> = (0..segs.len())
+        .filter(|&i| match &out[i] {
+            None => true,
+            Some(t) => {
+                let need = quota_chars((segs[i].end - segs[i].start).max(0.1));
+                let n = spoken_len(t);
+                n + 2 < need || n > need + 2
+            }
+        })
+        .collect();
+    if !bad.is_empty() {
+        let mut fix_items = Vec::with_capacity(bad.len());
+        for &i in &bad {
+            let dur = (segs[i].end - segs[i].start).max(0.1);
+            fix_items.push(serde_json::json!({
+                "id": i + 1,
+                "dur": (dur * 10.0).round() / 10.0,
+                "need": quota_chars(dur),
+                "text": segs[i].text.trim(),
+                "current": out[i].clone().unwrap_or_default(),
+            }));
+        }
+        let fix_list = serde_json::Value::Array(fix_items).to_string();
+        let system2 = "你是短视频解说文案审核员。输入是字数不达标的片段（JSON 数组），每项含 \
+id、dur（画面时长，秒）、need（目标字数）、text（原片台词）、current（当前文案）。\n\
+对每项重写一句解说旁白，要求：\n\
+1. 字数严格等于 need（按汉字/字母/数字计，标点不计），必须数清楚；\n\
+2. 只写一句话，保留原片该段的核心信息，不编造画面里没有的内容；\n\
+3. 顺序与输入一致，不得遗漏、不得多出；\n\
+4. 只输出 JSON 数组，元素形如 {\"id\":3,\"text\":\"……\"}。";
+        let opts2 = sj_ai::ChatOpts {
+            base: cfg.llm_base.clone(),
+            key: cfg.llm_key.clone(),
+            model: if model.trim().is_empty() { cfg.llm_model.clone() } else { model.to_string() },
+            system: system2.to_string(),
+            user: format!("{style_hint}{lang_hint}\n待修片段：\n{fix_list}"),
+            temperature: 0.35,
+        };
+        if let Ok(raw2) = sj_ai::chat(&opts2).await {
+            if let Some(got2) = parse_seg_json(&raw2) {
+                for (id, text) in got2 {
+                    if id >= 1 && id <= segs.len() {
+                        // 只接受更接近配额的版本，别把合格的改坏
+                        let need = quota_chars((segs[id - 1].end - segs[id - 1].start).max(0.1));
+                        let new_d = (spoken_len(&text) as i64 - need as i64).abs();
+                        let old_d = out[id - 1]
+                            .as_ref()
+                            .map(|t| (spoken_len(t) as i64 - need as i64).abs())
+                            .unwrap_or(i64::MAX);
+                        if new_d <= old_d {
+                            out[id - 1] = Some(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底：仍缺失的段用原文，绝不丢句（丢句会让逐句映射整段错位）
+    let mut lines = Vec::with_capacity(segs.len());
+    for (i, o) in out.into_iter().enumerate() {
+        lines.push(o.unwrap_or_else(|| segs[i].text.trim().to_string()));
+    }
+    Ok(lines)
+}
+
 /// 生成标题（改写文案模式的产物：短、带钩子）
 pub async fn gen_title(cfg: &sj_core::Config, model: &str, script: &str, from_content: bool) -> Result<String> {
     let system = "你是短视频标题编辑。根据给的解说文案，输出一个 14~22 字的中文标题，必须有悬念或冲突，不要引号、不要标点结尾、不要解释。";
@@ -481,13 +667,57 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         let t = Instant::now();
         let mode = task.rewrite_mode();
         let mut note3 = "沿用原文本".to_string();
-        if mode != "off" && !script.is_empty() {
+        // 段级文案：一句对一段，长度与 `asr_segs` 一致。这是原版的做法——文案按片段配额生成，
+        // 「配音时长 / 画面时长」在进画面阶段之前就被限定在 0.8~1.2，画面只需要微调。
+        let mut seg_lines: Vec<String> = Vec::new();
+        if !script.is_empty() && asr_segs.len() >= 2 {
+            ctx.stage("P3 文案", 0.0);
+            ctx.check()?;
+            if mode == "off" {
+                // 不改写时也保持一段一句，否则句数与段数不一致，逐句映射只能靠字符比例猜位置
+                seg_lines = asr_segs.iter().map(|s| s.text.trim().to_string()).collect();
+                note3 = format!("不改写 · 一段一句沿用原字幕（{} 段）", seg_lines.len());
+            } else {
+                let model = ctx.cfg.llm_model.clone();
+                match rewrite_segmentwise(ctx.cfg, &model, &asr_segs, mode, job.style(), &task.language_code).await {
+                    Ok(v) => {
+                        let total: usize = v.iter().map(|s| spoken_len(s)).sum();
+                        let want: usize = asr_segs.iter().map(|s| quota_chars((s.end - s.start).max(0.1))).sum();
+                        note3 = format!(
+                            "{}·段级配额 · {} 段 / {} 字（配额 {} 字，每秒 {:.0} 字，一句对一段）",
+                            mode,
+                            v.len(),
+                            total,
+                            want,
+                            QUOTA_CPS
+                        );
+                        seg_lines = v;
+                    }
+                    Err(e) => {
+                        ctx.log("WARN", &format!("段级配额改写失败，回退整篇改写：{e:#}"));
+                        match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style()).await {
+                            Ok(txt) => {
+                                note3 = format!("{}·整篇回退：{} 字 → {} 字", mode, script.chars().count(), txt.chars().count());
+                                script = txt;
+                            }
+                            Err(e2) => {
+                                if mode == "deep" {
+                                    return Err(e2.context("深度改写失败（该模式要求文案必须生成成功）"));
+                                }
+                                ctx.log("WARN", &format!("整篇改写也失败，沿用原文本：{e2:#}"));
+                            }
+                        }
+                    }
+                }
+                if !seg_lines.is_empty() {
+                    script = seg_lines.join("");
+                }
+            }
+        } else if mode != "off" && !script.is_empty() {
             ctx.stage("P3 文案", 0.0);
             ctx.check()?;
             let model = ctx.cfg.llm_model.clone();
-            match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style())
-                .await
-            {
+            match rewrite_script(ctx.cfg, &model, &script, mode, task.deep_think, &task.language_code, job.style()).await {
                 Ok(txt) => {
                     note3 = format!("{}：{} 字 → {} 字", mode, script.chars().count(), txt.chars().count());
                     script = txt;
@@ -509,7 +739,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         ctx.check()?;
         let t = Instant::now();
         let max_chars = job.jianying.max_chars();
-        let lines = split_lines(&script, max_chars);
+        // 段级文案就按段切句（一句对一段）；只有整篇回退时才按标点切
+        let lines = if !seg_lines.is_empty() { seg_lines.clone() } else { split_lines(&script, max_chars) };
         let mut note4 = "跳过（无文案或未配置配音）".to_string();
         let kind = job.voice_kind();
         let tts_ready = if lines.is_empty() {
@@ -541,19 +772,37 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             // 因此这里是首选而非回退。失败依次回退「逐句并发」→「逐句串行」。
             let mut block_done = false;
             if kind == "edge" {
-                // 句间停顿：不再用 SSML <break> 硬塞（readaloud 端点会直接拒绝该 SSML，
-                // 返回空音频），改由微软按标点自身的韵律断句，段内停顿天然连贯；
-                // 段与段之间只有 7 个接点，落在句末自然停顿处，听不出拼接。
-                let gap_ms = if job.jianying.end_padding_ms > 0 { job.jianying.end_padding_ms } else { 0 };
-                let mut got = match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, gap_ms, 300).await {
-                    Ok(o) => Some(o),
-                    Err(e) => {
-                        ctx.log("WARN", &format!("分段配音失败，回退逐句并发：{e:#}"));
-                        match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg).await {
-                            Ok(o) => Some(o),
-                            Err(e2) => {
-                                ctx.log("WARN", &format!("逐句并发失败，回退逐句串行：{e2:#}"));
-                                None
+                // 原版 `endPaddingMs`（默认 500）= 每句说完后再留一段空白，画面因此有余量按接近
+                // 原速走、不用数倍速扫过。要精确插到句末，只能逐句合成：分段合成的段内是连续波形，
+                // 中途切一刀会咔哒（已实测）。所以有留白时走逐句并发，没留白时走分段并行（握手更少）。
+                // 句间停顿不靠 SSML <break>（readaloud 端点会拒绝该 SSML、返回空音频），
+                // 而是直接往 PCM 里补等长静音，时间轴与音频同源推进。
+                let pad_ms = job.jianying.end_padding_ms;
+                let mut got = if pad_ms > 0 {
+                    match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg, pad_ms).await {
+                        Ok(o) => Some(o),
+                        Err(e) => {
+                            ctx.log("WARN", &format!("逐句并发(含留白)失败，回退分段并行：{e:#}"));
+                            match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, 0, 300).await {
+                                Ok(o) => Some(o),
+                                Err(e2) => {
+                                    ctx.log("WARN", &format!("分段并行失败，回退逐句串行：{e2:#}"));
+                                    None
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match crate::tts_block::synth_segmented(&edge, &lines, &work, &ctx.tools.ffmpeg, 0, 300).await {
+                        Ok(o) => Some(o),
+                        Err(e) => {
+                            ctx.log("WARN", &format!("分段并行失败，回退逐句并发：{e:#}"));
+                            match crate::tts_block::synth_parallel(&edge, &lines, &work, &ctx.tools.ffmpeg, 0).await {
+                                Ok(o) => Some(o),
+                                Err(e2) => {
+                                    ctx.log("WARN", &format!("逐句并发失败，回退逐句串行：{e2:#}"));
+                                    None
+                                }
                             }
                         }
                     }
@@ -645,15 +894,25 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 // 整段路径已产出 voice.wav 与 segments
             } else if !parts.is_empty() {
                 let list = work.join("voice_list.txt");
+                let pad = job.jianying.end_padding_ms as f64 / 1000.0;
+                // 留白必须真的进到音频里：只推进时间轴不补静音，后面每句都会越错越远
+                let silence_p = work.join("silence.wav");
+                let mut has_silence = false;
+                if pad > 0.001 {
+                    let samples = ((pad * 24000.0).round() as usize) * 2;
+                    has_silence = crate::tts_block::write_wav_24k(&silence_p, &vec![0u8; samples]).is_ok();
+                }
                 let mut c = String::new();
                 for (_, p, _) in &parts {
                     c.push_str(&format!("file '{}'\n", p.to_string_lossy().replace('\\', "/")));
+                    if has_silence {
+                        c.push_str(&format!("file '{}'\n", silence_p.to_string_lossy().replace('\\', "/")));
+                    }
                 }
                 tokio::fs::write(&list, c).await.ok();
                 let out = work.join("voice.wav");
                 if sj_media::concat_videos(&ctx.tools.ffmpeg, &list, &out).await.is_ok() {
                     // 用真实时长重建时间轴（不再平均分配）
-                    let pad = job.jianying.end_padding_ms as f64 / 1000.0;
                     let mut cur = 0.0f64;
                     let mut segs = Vec::new();
                     for (li, _p, d) in parts.iter() {
@@ -746,25 +1005,40 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         }
         None
     } else if voice_wav.is_some() && asr_segs.len() >= 2 && segments.len() >= 2 {
-        match crate::timeline::build_expr(&asr_segs, &segments, info.duration) {
-            Some((expr, n, avg)) => {
+        match crate::timeline::build(&asr_segs, &segments, info.duration) {
+            Some(tl) => {
+                let (smin, p50, smax, slow, fast) = tl.speed_stats();
                 ctx.log(
                     "INFO",
                     &format!(
                         "画面逐句映射：{} 句配音 ↔ {} 段原片字幕 → {} 个变速块，平均 {:.3} 倍速（原片 {:.2}s → 成片 {:.2}s）",
                         segments.len(),
                         asr_segs.len(),
-                        n,
-                        avg,
+                        tl.blocks.len(),
+                        tl.avg,
                         info.duration,
                         voice_dur.unwrap_or(0.0)
                     ),
                 );
+                // 变速分布是流畅度的直接指标：>1.5 的画面过多才居中裁（裁会让段间断开），
+                // 其余以 1.0~1.5 连续加速走完，画面不断档；<0.8 只能放慢，越多重复帧越顿
                 ctx.log(
                     "INFO",
-                    &format!("映射表达式 {} 字符（ffmpeg 解析上限实测 90 块，超了会退化成聚类后的大段）", expr.len()),
+                    &format!(
+                        "变速分布：最慢 {:.3} / 中位 {:.3} / 最快 {:.3}；画面不足需放慢(<0.8)的块 {} 个，画面过多需居中裁(>1.5){} 个",
+                        smin, p50, smax, slow, fast
+                    ),
                 );
-                Some(expr)
+                ctx.log(
+                    "INFO",
+                    &format!("映射表达式 {} 字符（ffmpeg 解析上限实测 90 块，超了会退化成聚类后的大段）", tl.expr.len()),
+                );
+                // 落盘对齐表，方便拿具体数字核验画面切点对不对
+                let tsv = work.join("align.tsv");
+                if std::fs::write(&tsv, tl.to_tsv(&asr_segs, &segments)).is_ok() {
+                    ctx.log("INFO", &format!("对齐表已写：{}", tsv.display()));
+                }
+                Some(tl.expr)
             }
             None => {
                 ctx.log("WARN", "画面逐句映射不可用（对齐块不足 2 个），本片退回整片铺");

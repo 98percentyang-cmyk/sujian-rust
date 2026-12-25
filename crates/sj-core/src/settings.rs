@@ -333,7 +333,9 @@ impl Default for JianyingCfg {
             use_packaging: true,
             use_keyword: false,
             use_bgm: true,
-            end_padding_ms: 0,
+            // 与原版 ExportJianYing 的 endPaddingMs 默认值一致：每句说完后再留 0.5s 空白，
+            // 画面因此有余量按接近原速走，不必数倍速扫过（留白=0 时短句会被逼出极端变速）
+            end_padding_ms: 500,
             sub_max_chars: 16,
             speed_method: 1,
             keywords: Vec::new(),

@@ -49,6 +49,16 @@ impl Block {
 /// ffmpeg eval 的 token 预算下实测可用的最大段数（90 可用 / 100 报错，留 15 余量）
 pub const MAX_BLOCKS: usize = 75;
 
+/// 允许的变速区间（源时长 / 目标时长）。
+/// ±10% 以内重复帧不超过 10%（30fps 下约每 10 帧 1 帧），肉眼基本察觉不到；
+/// 超出的部分不再靠变速消化，改成裁画面（画面多）或定格（画面不够）。
+pub const SPEED_LO: f64 = 0.9;
+pub const SPEED_HI: f64 = 1.1;
+
+/// 超过这个倍数才允许裁画面（原版 1.2）。放宽的原因见 [`plan_blocks`]：
+/// 裁切会让段与段之间断开，实测断档比"略快"更伤观感。
+pub const CUT_ABOVE: f64 = 1.5;
+
 fn char_count(s: &str) -> usize {
     s.chars().filter(|c| !c.is_whitespace()).count()
 }
@@ -63,6 +73,49 @@ pub fn align(asr: &[Segment], dubbed: &[Segment], src_dur: f64) -> Vec<Block> {
     if asr.is_empty() || dubbed.is_empty() || src_dur <= 0.1 {
         return Vec::new();
     }
+
+    // 首选路径：一段一句（原版的数据模型就是 1:1）。此时配对是确定的，不需要任何估算，
+    // 画面切点 = 原片段边界，零误差。
+    // 注意 dst 必须首尾相接：块与块之间若留空，那段时间没有帧，fps 只能重复上一帧，
+    // 看起来就是每 0.5s 卡一下。所以 dst 取到「下一句开口」为止，留白由本段画面走完
+    // （原版 target = 配音 + endPadding 也是这个意思）。
+    if asr.len() == dubbed.len() && asr.len() >= 2 {
+        let n = asr.len();
+        let mut out = Vec::with_capacity(n);
+        // 源区间必须**首尾相接连续覆盖**：段尾延伸到下一句开口处（含原片停顿），
+        // 不能只取有声段 `asr[j].start..asr[j].end`。
+        //
+        // 这是原版的做法：`CalculateSubSegments` 第三档把 `num4` 借到 `nextSta - 0.1`，
+        // 原版 srt 段还先按 maxGapSeconds 合并，段长本就覆盖停顿。丢掉停顿的后果是
+        // 每个句末画面硬跳一次——逐帧运动量检测实测 38 个拼接点里 13 处帧差 32~83
+        // （邻域仅 1~2），观感就是"一卡一卡、像拼凑"。
+        //
+        // 连续覆盖之后块内没有空洞，停顿画面按同一斜率匀速走完，句与句之间只剩下
+        // 变速档位（与原版一致的居中裁 / 原速 / 轻变速），不再有整块画面瞬间消失。
+        let mut cur = 0.0_f64.max(asr[0].start.min(src_dur));
+        for j in 0..n {
+            let d0 = dubbed[j].start;
+            let d1 = if j + 1 < n { dubbed[j + 1].start } else { dubbed[n - 1].end };
+            let a = cur;
+            // 段尾 = 下一句开口（吃掉停顿）；最后一段到本句台词结束，残留片尾不用
+            let b = if j + 1 < n {
+                asr[j + 1].start.min(src_dur)
+            } else {
+                (asr[j].end + 0.5).min(src_dur)
+            };
+            let b = b.max(a + 1e-3);
+            if d1 - d0 <= 1e-3 {
+                continue;
+            }
+            out.push(Block { src_start: a, src_end: b, dst_start: d0, dst_end: d1 });
+            cur = b;
+        }
+        if out.len() >= 2 {
+            return out;
+        }
+    }
+
+    // 回退路径：句数与段数不一致（整篇改写回退），按字符比例定位。
 
     // 原文字幕段的字符累计边界
     let mut cum_src: Vec<usize> = Vec::with_capacity(asr.len() + 1);
@@ -140,6 +193,157 @@ pub fn align(asr: &[Segment], dubbed: &[Segment], src_dur: f64) -> Vec<Block> {
     out
 }
 
+fn merge2(a: &Block, b: &Block) -> Block {
+    Block {
+        src_start: a.src_start.min(b.src_start),
+        src_end: a.src_end.max(b.src_end),
+        dst_start: a.dst_start.min(b.dst_start),
+        dst_end: a.dst_end.max(b.dst_end),
+    }
+}
+
+/// 剔除块内的「无人声空档」。
+///
+/// 原片的字幕段之间天然有停顿（说话人换气、镜头切换时没人说话），这些空档在原片里
+/// 本来就不占语音时间。如果把它们一并算进画面区间，短句就会被逼着用数倍速扫过一大段
+/// 空画面——实测出现过 6.2 倍（0.5s 配音吞 3.1s 画面，其中 2.25s 是没人说话的空白），
+/// 表现就是"画面飞快划过、和语音不同步"。这里把块收缩到有声部分，空档直接跳过
+/// （视觉效果等同于原片自己的剪辑点），块与块之间因此允许源区间不连续——setpts 每块
+/// 独立映射，本来就支持跳跃。
+pub fn trim_gaps(blocks: &[Block], asr: &[Segment]) -> Vec<Block> {
+    let voiced: Vec<(f64, f64)> = asr.iter().map(|s| (s.start, s.end)).collect();
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        let (mut a, mut e) = (b.src_start, b.src_end);
+        let mut segs: Vec<(f64, f64)> = voiced
+            .iter()
+            .filter_map(|(s, t)| {
+                let x = a.max(*s);
+                let y = e.min(*t);
+                if y - x > 0.05 {
+                    Some((x, y))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let covered: f64 = segs.iter().map(|(s, t)| t - s).sum();
+        // 有声覆盖率不足 90% 说明块里夹着明显空档
+        if !segs.is_empty() && covered < (e - a) * 0.9 {
+            segs.sort_by(|x, y| {
+                (y.1 - y.0)
+                    .partial_cmp(&(x.1 - x.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let (s, t) = segs[0];
+            // 保留下来的那段要够长，否则宁可不动（避免把画面切成碎渣）
+            if t - s > (e - a) * 0.2 {
+                a = s;
+                e = t;
+            }
+        }
+        out.push(Block { src_start: a, src_end: e, dst_start: b.dst_start, dst_end: b.dst_end });
+    }
+    out
+}
+
+/// 把变速比压回 `[lo, hi]`：速度越界的块与相邻块合并，合并后整体速度自然趋中。
+///
+/// 空档剔除能消掉大部分极端值，但"一句话被改写得特别短/特别长"这类差异还在，
+/// 单块无论怎么取画面都会偏离。把它和邻块合成一块，等于让两句话共用一段画面区间，
+/// 局部节奏平均掉，肉眼反而更顺。块数有下限（不许合成整片铺），剩下的极值交给裁切兜底。
+pub fn smooth(blocks: &[Block], lo: f64, hi: f64, min_blocks: usize) -> Vec<Block> {
+    let mut v = blocks.to_vec();
+    if v.len() < 3 {
+        return v;
+    }
+    let floor = min_blocks.max(2).min(v.len());
+    let mut guard = v.len() * 3;
+    while guard > 0 {
+        guard -= 1;
+        if v.len() <= floor {
+            break;
+        }
+        // 找偏离最远的块
+        let mut worst: Option<usize> = None;
+        let mut worst_dev = 0.0f64;
+        for (i, b) in v.iter().enumerate() {
+            let s = b.speed();
+            let dev = if s < lo {
+                (lo - s) / lo
+            } else if s > hi {
+                (s - hi) / hi
+            } else {
+                0.0
+            };
+            if dev > worst_dev {
+                worst_dev = dev;
+                worst = Some(i);
+            }
+        }
+        let Some(i) = worst else { break };
+        let (j, k) = if i == 0 {
+            (0, 1)
+        } else if i == v.len() - 1 {
+            (v.len() - 2, v.len() - 1)
+        } else {
+            let dl = (merge2(&v[i - 1], &v[i]).speed() - 1.0).abs();
+            let dr = (merge2(&v[i], &v[i + 1]).speed() - 1.0).abs();
+            if dl <= dr {
+                (i - 1, i)
+            } else {
+                (i, i + 1)
+            }
+        };
+        let m = merge2(&v[j], &v[k]);
+        v.splice(j..=k, [m]);
+    }
+    v
+}
+
+/// 逐段变速（照 `ExportJianYing.CalculateSubSegments` 三档，上限放宽到 1.5）。
+///
+/// 原版对每个片段这样处理（`rawSpeed = 原画面时长 / 配音时长`）：
+///   * `0.8 ≤ rawSpeed ≤ 1.2` → 直接按 rawSpeed 变速，画面区间不变
+///   * `rawSpeed > 1.2`（画面明显过多）→ **速度锁 1.0，从原段居中裁**到配音时长
+///   * `rawSpeed < 0.8`（画面不足）→ 先延到下一句画面起点前 0.1s 借停顿，再按新比例放慢
+///
+/// 这里的块区间本来就是「首尾相接、把原片停顿也含在内」，等价于原版第三档已经借满了间隙，
+/// 所以 <0.8 只剩放慢。
+///
+/// 裁切上限从原版的 1.2 放宽到 [`CUT_ABOVE`]：居中裁会把该段画面的首尾丢掉，段与段之间
+/// 因此**断开**，观众看到的就是"画面一跳"。实测 1.2 时本片 39 段里有 13 段要裁、
+/// 21 处拼接点断开（最大缺口 2.2s），逐帧运动量检测出的异常跳变有 9 处；
+/// 放宽到 1.5 后只剩 3 段要裁，其余段以 1.0~1.5 连续加速播完，画面不断档。
+pub fn plan_blocks(blocks: &[Block], src_dur: f64) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        let sl = b.src_len();
+        let dl = b.dst_len();
+        if sl <= 1e-4 || dl <= 1e-4 {
+            continue;
+        }
+        if sl / dl > CUT_ABOVE {
+            // 居中裁到配音长度，速度锁 1.0：丢的是这段画面的首尾，节奏与看原片时一致
+            let center = (b.src_start + b.src_end) / 2.0;
+            let mut a = center - dl / 2.0;
+            let mut e = a + dl;
+            if a < 0.0 {
+                a = 0.0;
+                e = dl.min(src_dur);
+            }
+            if e > src_dur {
+                e = src_dur;
+                a = (src_dur - dl).max(0.0);
+            }
+            out.push(Block { src_start: a, src_end: e, dst_start: b.dst_start, dst_end: b.dst_end });
+        } else {
+            out.push(*b);
+        }
+    }
+    out
+}
+
 /// 把块聚类到 `max_blocks` 以内：每次合并「速度差最小」的相邻两块。
 ///
 /// 合并只会让块内的变速比取加权平均，块内个别句子会偏离理想速度几十毫秒，
@@ -172,52 +376,131 @@ pub fn cluster(blocks: &[Block], max_blocks: usize) -> Vec<Block> {
     v
 }
 
-/// 生成 setpts 表达式（不含外层引号）。返回的同时给出实际参与运算的块数。
+/// 生成 setpts 表达式（不含外层引号）。
 ///
-/// 写法是**嵌套 if 链**，不是"累积和"。累积和 `T + Σ(r-1)·clip(T-s,0,len)` 在数学上等价，
-/// 但实测 ffmpeg 的 `clip()` 在这种表达式里结果不可靠：38 段累积和只输出 0.13s 画面，
-/// 同一组数据换成嵌套 if 则输出 83.43s（期望 83.45s，误差来自帧对齐），故一律用嵌套。
+/// 语义：`T` 是**输入（原片）时间**，表达式返回**新 PTS（成片时间）**，
+/// 所以区间判断用源片区间 `[src_start, src_end)`，返回值从 `dst_start` 起算
+/// （早期有一版把区间写成成片时间，离线实测直接输出 14s，已纠正）。
 ///
-/// 也不要试图跳过"速度≈1"的块来省 token：被跳过的区间会落到 else 分支（= 片尾时刻），
-/// 那一段画面会直接跳到结尾，除非该块恰好满足 dst_start == src_start。
+/// 写法必须是**嵌套 if 链**，不能用"累积和 + clip()"：那套数学上等价，但实测 ffmpeg 的
+/// `clip()` 在这种表达式里不可靠（38 段只输出 0.13s 画面），嵌套 if 同数据输出 83.43s（期望 83.45s）。
+///
+/// 变速比 `r = dst_len / src_len` 夹在 `[lo, hi]`：
+///   * 原需求超出上限（要慢放太多）→ `sl·r` 填不满这段，块尾到下一块之间没有帧，
+///     `fps` 滤镜会自动重复上一帧补满，视觉上就是短暂定格，不会黑屏
+///   * 原需求低于下限（要快放太多）→ `min()` 把值截在 `dst_start + dst_len`，
+///     多出来的画面直接跳过，落在块边界上等同剪辑点
+/// 两条都不会产生 PTS 回退。
+///
 /// 深度上限实测 90 段可用 / 100 段报错，由调用方通过 [`cluster`] 压到 [`MAX_BLOCKS`] 以内。
-pub fn setpts_expr(blocks: &[Block], dst_total: f64) -> String {
-    // 从末段往外包：最内层的 else 是片尾时刻，未被任何区间命中的帧落到这里即结束
+pub fn setpts_expr(blocks: &[Block], dst_total: f64, src_dur: f64, lo: f64, hi: f64) -> String {
     let mut e = format!("{dst_total:.3}");
-    for b in blocks.iter().rev() {
+    for (i, b) in blocks.iter().enumerate().rev() {
         let sl = b.src_len();
         let dl = b.dst_len();
         if sl <= 1e-4 || dl <= 1e-4 {
             continue;
         }
-        let r = dl / sl;
+        let r = (dl / sl).clamp(lo, hi);
+        // 判断区间右端要延伸到下一块的源起点，不能只到本块 src_end。
+        // 块之间是原片的停顿（没人说话），这些帧若落到 else 分支、PTS 被跳到片尾，
+        // 就构成 PTS 回退，fps 只能缓冲重排整个流——实测表现是画面整体错位、
+        // ffmpeg 报 "100 buffers queued in out_#0:0"。延伸到下一块起点后，停顿帧
+        // 被 min() 钳在本块末尾，PTS 与下一块首帧重合，fps 直接吃掉，等价于原版跳过停顿。
+        let right = blocks.get(i + 1).map(|n| n.src_start).unwrap_or(src_dur).max(b.src_end);
         e = format!(
-            "if(between(T,{:.3},{:.3}),{:.3}+(T-{:.3})*{:.6},{})",
-            b.src_start, b.src_end, b.dst_start, b.src_start, r, e
+            "if(between(T,{:.3},{:.3}),{:.3}+min((T-{:.3})*{:.6},{:.3}),{})",
+            b.src_start, right, b.dst_start, b.src_start, r, dl, e
         );
     }
     format!("{e}/TB")
 }
 
-/// 对齐 + 聚类 + 生成表达式的一步到位版本，供 task.rs 直接调用。
+/// 对齐 + 聚类 + 生成表达式的一步到位结果
+pub struct Timeline {
+    pub expr: String,
+    pub blocks: Vec<Block>,
+    /// 平均变速比（源时长 / 目标时长，>1 = 整体加快，<1 = 整体放慢）
+    pub avg: f64,
+}
+
+/// 速度统计：变速比越界说明画面节奏被强行改得多，越少越好
+impl Timeline {
+    /// 变速比分布摘要，用来判断流畅度是否被个别段落拖累
+    pub fn speed_stats(&self) -> (f64, f64, f64, usize, usize) {
+        let mut v: Vec<f64> = self.blocks.iter().map(|b| b.speed()).collect();
+        if v.is_empty() {
+            return (1.0, 1.0, 1.0, 0, 0);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min = v[0];
+        let max = v[v.len() - 1];
+        let p50 = v[v.len() / 2];
+        // 统计口径跟着 plan_blocks 走：>CUT_ABOVE 的画面过多已被居中裁成原速，
+        // 剩下来的问题只有"画面不够长"（<0.8 只能放慢，30fps 下越慢重复帧越多，肉眼越顿）
+        // 和"被加速得过头"（>CUT_ABOVE 之外的连续加速段虽然不断档，但太快也会显得赶）
+        let slow = v.iter().filter(|x| **x < 0.8).count();
+        let fast = v.iter().filter(|x| **x > CUT_ABOVE).count();
+        (min, p50, max, slow, fast)
+    }
+
+    /// 把逐块映射写成 TSV，供人工核验画面切点
+    pub fn to_tsv(&self, asr: &[Segment], dubbed: &[Segment]) -> String {
+        let mut s = String::from("idx\tsrc_start\tsrc_end\tsrc_len\tdst_start\tdst_end\tdst_len\tspeed\n");
+        for (i, b) in self.blocks.iter().enumerate() {
+            s.push_str(&format!(
+                "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\n",
+                i,
+                b.src_start,
+                b.src_end,
+                b.src_len(),
+                b.dst_start,
+                b.dst_end,
+                b.dst_len(),
+                b.speed()
+            ));
+        }
+        s.push_str("\n# 原片字幕段\nidx\tstart\tend\ttext\n");
+        for (i, g) in asr.iter().enumerate() {
+            s.push_str(&format!("{}\t{:.3}\t{:.3}\t{}\n", i, g.start, g.end, g.text.replace('\t', " ")));
+        }
+        s.push_str("\n# 配音句\nidx\tstart\tend\ttext\n");
+        for (i, g) in dubbed.iter().enumerate() {
+            s.push_str(&format!("{}\t{:.3}\t{:.3}\t{}\n", i, g.start, g.end, g.text.replace('\t', " ")));
+        }
+        s
+    }
+}
+
+/// 对齐 + 原版三档 + 生成表达式的一步到位版本，供 task.rs 直接调用。
 ///
-/// 返回 `(表达式, 块数, 平均变速比)`；对齐失败返回 None。
-pub fn build_expr(asr: &[Segment], dubbed: &[Segment], src_dur: f64) -> Option<(String, usize, f64)> {
+/// 刻意**不做**这两件事，之前试过、效果反而更差：
+///   * `trim_gaps`：把原片停顿从画面里剔掉，会让可用画面变少，逼出大量定格补足（实测 18/28 块）
+///   * `smooth`：强行合并极端块会把逐句跟踪抹平，且合并后仍可能越界
+/// 原版是靠「居中裁」消化画面过多，靠「借间隙」消化画面不足，这里照它来。
+pub fn build(asr: &[Segment], dubbed: &[Segment], src_dur: f64) -> Option<Timeline> {
     let blocks = align(asr, dubbed, src_dur);
     if blocks.len() < 2 {
         return None;
     }
-    let picked = if blocks.len() > MAX_BLOCKS {
-        cluster(&blocks, MAX_BLOCKS)
+    // 原版三档：>1.2 居中裁到原速，其余按比例变速
+    let planned = plan_blocks(&blocks, src_dur);
+    // 块数超过 ffmpeg 表达式上限时再聚一层（209 句这种长片会走到这里）
+    let picked = if planned.len() > MAX_BLOCKS {
+        cluster(&planned, MAX_BLOCKS)
     } else {
-        blocks
+        planned
     };
     let dst_total = picked.last()?.dst_end;
-    let expr = setpts_expr(&picked, dst_total);
+    // 变速比已在 plan_blocks 里按档位处理过，这里的夹取必须与它同口径：
+    // 上限 1.0/CUT_ABOVE 对应"最快 CUT_ABOVE 倍"（再快就该裁画面，而不是把帧压死），
+    // 否则 plan 放行的 1.2~1.5 倍会被表达式重新夹回 1.2，段尾填不满、fps 只能重复帧，
+    // 又把连续加速变回一顿一顿。慢放一侧给 3 倍兜底，再慢原版也没有。
+    let expr = setpts_expr(&picked, dst_total, src_dur, 1.0 / CUT_ABOVE, 3.0);
     let src_sum: f64 = picked.iter().map(|b| b.src_len()).sum();
     let dst_sum: f64 = picked.iter().map(|b| b.dst_len()).sum();
     let avg = if dst_sum > 1e-6 { src_sum / dst_sum } else { 1.0 };
-    Some((expr, picked.len(), avg))
+    Some(Timeline { expr, blocks: picked, avg })
 }
 
 #[cfg(test)]
@@ -252,6 +535,18 @@ mod tests {
         assert!((f(15.0) - 14.0).abs() < 1e-9, "后半段 1.2 倍速");
     }
 
+    /// 块之间的原片停顿必须由本块的判断区间吃掉，不能落到 else 分支
+    /// （落到 else 会把 PTS 跳到片尾，造成回退，fps 只能缓冲重排，画面整体错位）
+    #[test]
+    fn expr_covers_gap_between_blocks() {
+        let blocks = vec![
+            Block { src_start: 0.0, src_end: 2.0, dst_start: 0.0, dst_end: 1.8 },
+            Block { src_start: 3.0, src_end: 5.0, dst_start: 1.8, dst_end: 3.6 },
+        ];
+        let e = setpts_expr(&blocks, 3.6, 5.0, 0.833, 3.0);
+        assert!(e.contains("between(T,0.000,3.000)"), "首块右端应延伸到下一块起点，实际: {e}");
+    }
+
     #[test]
     fn align_covers_whole_clip() {
         let asr = vec![seg(0.0, 2.0, "第一句话"), seg(2.0, 4.0, "第二句话"), seg(4.0, 6.0, "第三句话")];
@@ -268,9 +563,60 @@ mod tests {
         }
     }
 
+    /// 板块内的无人声空档必须被剔掉，否则短句要吃下一大段空画面（6 倍速的元凶）
     #[test]
-    fn cluster_respects_limit() {
-        let mut v = Vec::new();
+    fn trim_gaps_drops_silence() {
+        let asr = vec![seg(0.0, 2.0, "第一句话"), seg(4.0, 6.0, "第二句话")];
+        let dubbed = vec![seg(0.0, 1.0, "第一句话"), seg(1.0, 1.5, "第二句话")];
+        let blocks = align(&asr, &dubbed, 6.0);
+        let t = trim_gaps(&blocks, &asr);
+        for b in &t {
+            let silence = (b.src_end.min(4.0) - b.src_start.max(2.0)).max(0.0);
+            assert!(silence < 0.6, "块 {:.2}-{:.2} 仍含 {:.2}s 空档", b.src_start, b.src_end, silence);
+        }
+    }
+
+    /// 一段一句时按段配对：源区间连续覆盖（段尾吃掉停顿），成片区间首尾相接
+    #[test]
+    fn align_one_to_one_uses_segment_bounds() {
+        let asr = vec![
+            Segment { start: 0.0, end: 2.0, text: "一".into() },
+            Segment { start: 2.5, end: 4.0, text: "二".into() },
+            Segment { start: 4.2, end: 6.0, text: "三".into() },
+        ];
+        let dubbed = vec![
+            Segment { start: 0.0, end: 1.5, text: "x".into() },
+            Segment { start: 2.0, end: 3.2, text: "y".into() },
+            Segment { start: 3.7, end: 5.4, text: "z".into() },
+        ];
+        let b = align(&asr, &dubbed, 6.0);
+        assert_eq!(b.len(), 3);
+        assert!((b[0].src_start - 0.0).abs() < 1e-6, "首块从片头起");
+        // 段尾借到下一句开口，把原片停顿吃进本段，否则句末画面会硬跳
+        assert!((b[0].src_end - 2.5).abs() < 1e-6, "首块尾应吃到第二段开口 2.5，实际 {}", b[0].src_end);
+        assert!((b[1].src_end - 4.2).abs() < 1e-6, "次块尾应吃到第三段开口 4.2，实际 {}", b[1].src_end);
+        assert!((b[2].src_end - 6.0).abs() < 1e-6);
+        for i in 1..b.len() {
+            assert!((b[i].src_start - b[i - 1].src_end).abs() < 1e-6, "源区间必须首尾相接，否则跳帧");
+            assert!((b[i].dst_start - b[i - 1].dst_end).abs() < 1e-6, "成片区间必须连续，否则会定格");
+        }
+    }
+
+    /// 原版三档：画面明显过多（rawSpeed>1.2）必须居中裁到原速，不能数倍速划过
+    #[test]
+    fn plan_blocks_trims_oversupply() {
+        let blocks = vec![
+            Block { src_start: 0.0, src_end: 3.2, dst_start: 0.0, dst_end: 0.5 },
+            Block { src_start: 3.2, src_end: 5.2, dst_start: 0.5, dst_end: 2.5 },
+        ];
+        let p = plan_blocks(&blocks, 10.0);
+        assert!((p[0].src_len() - 0.5).abs() < 1e-6, "过量画面应收敛到配音长度，实际 {}", p[0].src_len());
+        assert!((p[0].speed() - 1.0).abs() < 1e-6, "裁完必须是原速");
+        assert!((p[1].src_len() - 2.0).abs() < 1e-6, "1.0 倍速的块不该被动");
+    }
+
+    #[test]
+    fn cluster_respects_limit() {        let mut v = Vec::new();
         let mut s = 0.0;
         let mut d = 0.0;
         for i in 0..209 {
