@@ -25,6 +25,7 @@ pub mod jianying_draft;
 pub mod prompts;
 pub mod task;
 pub mod timeline;
+pub mod tools_extra;
 pub mod tts_block;
 pub mod yingshi;
 pub use task::{

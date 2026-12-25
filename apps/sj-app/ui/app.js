@@ -1120,10 +1120,14 @@ const TOOLS = [
     { n: '批量提取视频字幕', d: '导入视频，批量识别语音并生成 SRT 字幕或 TXT 文本', c: 'cyan', ic: '▣', k: 'sub' },
     { n: '批量无痕处理移动水印', d: '导入视频，AI 无痕去除画面中的移动水印及字幕', c: 'yellow', ic: '⌗', k: 'wm' },
     { n: '三联图封面制作', d: '导入 16:9 封面图，一键裁剪为三张 3:4 抖音封面', c: 'purple', ic: '▥', k: 'triple' },
-    { n: '批量对视频进行画质增强', d: '导入多个视频，AI 批量进行画质增强处理', c: 'purple', ic: '◈', k: 'qual' }
+    { n: '批量对视频进行画质增强', d: '导入多个视频，AI 批量进行画质增强处理', c: 'purple', ic: '◈', k: 'qual' },
+    { n: '批量压缩视频', d: '短边压到 480p、AAC 96k，硬件编码优先，体积大幅缩小', c: 'cyan', ic: '⤵', k: 'compress' },
+    { n: '批量视频转码', d: '统一转成 H.264（音频原样保留），解决播放器不兼容', c: 'blue', ic: '⇄', k: 'transcode' },
+    { n: '批量重命名文件', d: '清理文件名（去话题串、空格、特殊符号），可选 AI 改标题', c: 'yellow', ic: '✍', k: 'rename' }
   ]},
   { g: '短剧相关', items: [
-    { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'merge' },
+    { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'mergebatch' },
+    { n: '视频信息提取', d: '检查识别缓存，把视频与字幕/画面/剧情缓存一起导出', c: 'green', ic: 'ⓘ', k: 'vinfo' },
     { n: '短剧生成开头', d: '导入正片，AI 生成狗血开头解说剧本并拼接导出剪映', c: 'blue', ic: '❝', k: 'opening' },
     { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' }
   ]},
@@ -1845,6 +1849,7 @@ function choosePath(p, multi) {
       const el = document.getElementById('toolPath');
       if (el) el.value = p;
       closePicker();
+      if (document.getElementById('vinfoBox')) loadVinfo();
     }
     return;
   }
@@ -2050,6 +2055,11 @@ function useTool(kind, name) {
     qual: { input: true, hint: '选择视频，按 2 倍超分增强画质' },
     wm: { input: true, hint: '选择视频并给出水印区域（像素）' },
     merge: { multi: true, hint: '按顺序选择要合并的视频（多选）' },
+    mergebatch: { dirs: true, hint: '加入多个短剧文件夹（每个文件夹一部剧），每部按「第N集」自动排序合并' },
+    vinfo: { input: true, hint: '选择视频，检查已识别的字幕/画面/剧情缓存，并与视频一起导出' },
+    compress: { input: true, dir: true, hint: '选择视频，短边压到 480p（硬件编码优先，失败自动回退 CPU）' },
+    transcode: { input: true, dir: true, hint: '选择视频，统一转成 H.264；音频直接复制不重编码' },
+    rename: { multi: true, hint: '导入要重命名的文件（可多次选择，也可添加整个文件夹）' },
     rewrite: { text: true, hint: '粘贴原始台词，选改写强度' },
     title: { text: true, hint: '粘贴文案，生成标题' },
     split: { text: true, hint: '粘贴长文案，按字数分行' },
@@ -2078,6 +2088,44 @@ function useTool(kind, name) {
       </div>
       <div id="multiList" class="hint"></div>${need.multi ? `<div class="hint" style="margin-top:4px"><span class="link" onclick="clearToolFiles()">清空已选</span></div>` : ''}` : ''}
     ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>` : ''}
+    ${need.dirs ? `
+      <div class="row"><label class="k">文件夹</label>
+        <button class="btn ghost" onclick="toolPickDirs()">添加文件夹</button>
+        <button class="btn ghost" onclick="toolClearDirs()">清空</button>
+      </div>
+      <div id="dirList" class="hint"></div>
+      <div class="row" style="margin-top:8px"><label class="k">输出目录</label>
+        <input class="input grow" id="toolDir" placeholder="留空则输出到任务输出目录">
+        <button class="btn ghost" onclick="pickDir('toolDir')">选择</button>
+      </div>
+      <div class="hint" style="margin-top:4px">也可以不选文件夹，只选几个视频文件，按点击顺序直接合并。</div>` : ''}
+    ${need.dir ? `
+      <div class="row"><label class="k">导出目录</label>
+        <input class="input grow" id="toolDir" placeholder="留空则输出到任务输出目录">
+        <button class="btn ghost" onclick="pickDir('toolDir')">选择</button>
+      </div>
+      <div class="row"><label class="k">文件名</label>
+        <input class="input grow" id="toolName" placeholder="留空自动命名"></div>` : ''}
+    ${kind === 'rename' ? `
+      <div class="hint" style="margin-top:6px">规则：去掉 #话题 串、去空格，只保留汉字/字母数字/-/_</div>
+      <div class="row" style="margin-top:6px">
+        <label class="k"><input type="checkbox" id="renameTitle" onchange="$('#titleLenRow').style.display=this.checked?'':'none'"> AI 改标题</label>
+        <span id="titleLenRow" style="display:none">标题字数
+          <input class="input" id="titleLen" type="number" min="5" max="60" value="30" style="width:80px"></span>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button class="btn ghost sm" onclick="toolPickFolderFiles()">导入整个文件夹</button>
+        <button class="btn ghost sm" onclick="renamePreview()">预览新文件名</button>
+      </div>
+      <div id="renamePreview"></div>` : ''}
+    ${kind === 'vinfo' ? `
+      <div class="row"><label class="k">保存目录</label>
+        <input class="input grow" id="toolDir" placeholder="留空则输出到任务输出目录">
+        <button class="btn ghost" onclick="pickDir('toolDir')">选择</button>
+      </div>
+      <div class="row"><label class="k">文件名</label>
+        <input class="input grow" id="toolName" placeholder="默认用视频原名"></div>
+      <div id="vinfoBox" style="margin-top:8px"></div>` : ''}
     ${kind === 'rewrite' || kind === 'title' ? `<div class="row"><label class="k">${kind === 'title' ? '标题风格' : '改写强度'}</label>
         <select class="input" id="toolMode" style="width:200px">
           <option value="simple">简单修改</option><option value="deep">深度修改</option><option value="no_change">不改写</option>
@@ -2111,6 +2159,72 @@ function clearToolFiles() {
   const list = document.getElementById('multiList');
   if (list) list.innerHTML = '';
 }
+
+// 批量合并：选文件夹（每个文件夹一部剧）
+let toolDirs = [];
+function toolPickDirs() {
+  pickerMode = { multi: false, kind: 'video', cb: p => {
+    if (toolDirs.includes(p)) { toast('该文件夹已加入', 'err'); return; }
+    toolDirs.push(p);
+    renderToolDirs();
+  }, target: null, key: null };
+  folderMode = false;
+  showBrowser(prevDir || '', false, true);
+}
+function toolClearDirs() { toolDirs = []; renderToolDirs(); }
+function renderToolDirs() {
+  const el = document.getElementById('dirList');
+  if (el) el.innerHTML = toolDirs.length
+    ? toolDirs.map((d, i) => `${i + 1}. ${esc(d)}`).join('<br>')
+    : '';
+}
+// 重命名：导入整个文件夹里的文件（原版 Directory.GetFiles，不递归）
+async function toolPickFolderFiles() {
+  pickerMode = { multi: false, kind: 'video', cb: async p => {
+    const r = await api('/api/tool', { tool: 'list_files', dir: p });
+    if (!r.ok) { toast(r.error, 'err'); return; }
+    let added = 0;
+    (r.files || []).forEach(f => { if (!toolFiles.includes(f)) { toolFiles.push(f); added++; } });
+    const list = document.getElementById('multiList');
+    if (list) list.innerHTML = toolFiles.map((x, i) => `${i + 1}. ${esc(x.split('\\').pop())}`).join('<br>');
+    toast(`已加入 ${added} 个文件（共 ${toolFiles.length} 个）`, 'ok');
+  }, target: null, key: null };
+  folderMode = false;
+  showBrowser(prevDir || '', false, true);
+}
+async function renamePreview() {
+  const box = document.getElementById('renamePreview');
+  if (!toolFiles.length) { box.innerHTML = '<div class="hint red">请先导入要重命名的文件</div>'; return; }
+  box.innerHTML = '<div class="hint">预览中…</div>';
+  const r = await api('/api/tool', { tool: 'rename_preview', files: toolFiles });
+  if (!r.ok) { box.innerHTML = `<div class="hint red">${esc(r.error)}</div>`; return; }
+  const rows = r.items.map(it => {
+    const same = it.old === it.new;
+    return `<tr><td style="padding:3px 6px">${esc(it.old)}</td><td style="padding:3px 6px">→</td>
+      <td style="padding:3px 6px;color:${same ? '#777' : '#3ddc84'}">${esc(it.new)}</td></tr>`;
+  }).join('');
+  box.innerHTML = `<div class="hint" style="margin:8px 0 4px">共 ${r.count} 个文件</div>
+    <div style="max-height:220px;overflow:auto"><table style="font-size:12px;width:100%">${rows}</table></div>`;
+}
+async function loadVinfo() {
+  const box = document.getElementById('vinfoBox');
+  const path = document.getElementById('toolPath') ? document.getElementById('toolPath').value.trim() : '';
+  if (!box || !path) return;
+  box.innerHTML = '<div class="hint">检查中…</div>';
+  const r = await api('/api/tool', { tool: 'vinfo', input: path });
+  if (!r.ok) { box.innerHTML = `<div class="hint red">${esc(r.error)}</div>`; return; }
+  const badge = (ok, label) => `<span style="display:inline-block;padding:2px 8px;border-radius:10px;margin-right:6px;font-size:12px;
+      background:${ok ? '#13291c' : '#2a2a2a'};color:${ok ? '#3ddc84' : '#999'}">${label}${ok ? ' 已识别 ✓' : ' 未识别'}</span>`;
+  const nameEl = document.getElementById('toolName');
+  if (nameEl && !nameEl.value) nameEl.value = r.default_name || '';
+  box.innerHTML = `<div class="hint" style="margin-bottom:6px">${esc(r.name)} · ${fmtDur(r.duration)} · ${r.width}×${r.height} · ${fmtSize(r.size)}</div>
+    <div>${badge(r.has_subtitle, '字幕')}${badge(r.has_hua, '画面')}${badge(r.has_juqing, '剧情')}</div>`;
+}
+function fmtDur(s) {
+  s = Math.max(0, Math.round(s || 0));
+  const m = Math.floor(s / 60), ss = s % 60;
+  return `${m}:${String(ss).padStart(2, '0')}`;
+}
 async function runTool(kind) {
   const MAP = { triple: 'triple_cover', qual: 'quality', wm: 'watermark', split: 'split_lines' };
   if (MAP[kind]) kind = MAP[kind];
@@ -2118,7 +2232,67 @@ async function runTool(kind) {
   out.innerHTML = '<span class="hint">处理中…</span>';
   const path = $('#toolPath') ? $('#toolPath').value.trim() : '';
   const text = $('#toolText') ? $('#toolText').value : '';
+
+  // 视频信息：把视频与已识别缓存一起导出
+  if (kind === 'vinfo') {
+    if (!path) { out.innerHTML = '<span class="hint red">请先选择视频</span>'; return; }
+    const body = { tool: 'vinfo_extract', input: path, dir: $('#toolDir') ? $('#toolDir').value.trim() : '', name: $('#toolName') ? $('#toolName').value.trim() : '' };
+    const r = await api('/api/tool', body);
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const miss = (r.skipped || []).length ? `<div class="hint" style="margin-top:4px">未识别（已跳过）：${esc(r.skipped.join('、'))}</div>` : '';
+    out.innerHTML = `<div class="hint green">提取完成，共 ${r.count} 个文件</div>
+      <div class="hint" style="margin-top:4px">${esc(r.dir)}</div>${miss}
+      <div class="row" style="margin-top:6px"><span class="link" onclick="openPath('${esc(r.dir)}')">打开目录</span></div>`;
+    return;
+  }
+
+  // 批量重命名
+  if (kind === 'rename') {
+    if (!toolFiles.length) { out.innerHTML = '<span class="hint red">请先导入文件</span>'; return; }
+    const body = {
+      tool: 'rename_run', files: toolFiles,
+      rename_title: !!($('#renameTitle') && $('#renameTitle').checked),
+      max_len: $('#titleLen') ? +$('#titleLen').value || 30 : 30
+    };
+    const r = await api('/api/tool', body);
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const rows = (r.items || []).map(it => `<tr><td style="padding:2px 6px">${esc(it.old)}</td><td style="padding:2px 6px">→</td>
+      <td style="padding:2px 6px">${esc(it.new || '')}</td><td style="padding:2px 6px;color:#888">${esc(it.status)}</td></tr>`).join('');
+    out.innerHTML = `<div class="hint green">成功 ${r.done}，跳过 ${r.skipped}，失败 ${r.failed}</div>
+      <div style="max-height:240px;overflow:auto;margin-top:6px"><table style="font-size:12px;width:100%">${rows}</table></div>`;
+    toolFiles = [];
+    const list = $('#multiList'); if (list) list.innerHTML = '';
+    return;
+  }
+
+  // 批量合并（文件夹模式）
+  if (kind === 'mergebatch') {
+    if (toolDirs.length) {
+      const body = { tool: 'merge_batch', dirs: toolDirs, dir: $('#toolDir') ? $('#toolDir').value.trim() : '' };
+      const r = await api('/api/tool', body);
+      if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+      const ok = (r.files || []).map((f, i) => `<div class="row"><span class="hint">${esc(f.split('\\').pop())}</span>
+        <span class="link" onclick="window.open('${r.urls[i]}')">打开</span></div>`).join('');
+      const bad = (r.failed || []).map(x => `<div class="hint red">${esc(x.name)}：${esc(x.error)}</div>`).join('');
+      out.innerHTML = `${ok || '<div class="hint">没有生成任何文件</div>'}${bad}`;
+      return;
+    }
+    kind = 'merge';
+  }
+
   let body = { tool: kind, input: path, text };
+  if (kind === 'compress' || kind === 'transcode') {
+    body.dir = $('#toolDir') ? $('#toolDir').value.trim() : '';
+    body.name = $('#toolName') ? $('#toolName').value.trim() : '';
+    if (!path) { out.innerHTML = '<span class="hint red">请先选择视频</span>'; return; }
+    const r = await api('/api/tool', body);
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    out.innerHTML = `<div class="hint green">完成（${esc(r.mode || '')}）</div>
+      <div class="row"><span class="link" onclick="openPath('${esc(r.file)}')">打开</span>
+      <span class="link" onclick="window.open('${r.url}')">播放</span></div>
+      <video src="${r.url}" controls style="max-width:100%;border-radius:6px;margin-top:8px"></video>`;
+    return;
+  }
   if (kind === 'watermark') {
     body.regions = [{
       x: +$('#wmX').value || 0, y: +$('#wmY').value || 0,

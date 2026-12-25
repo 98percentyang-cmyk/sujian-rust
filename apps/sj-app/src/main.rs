@@ -1424,6 +1424,59 @@ fn urlenc(s: &str) -> String {
     o
 }
 
+// ---------------------------------------------------------------- 工具页小工具
+
+/// 取 body 里的字符串数组（工具页多选/文件夹列表用）
+fn str_list(body: &Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn file_name_of(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string())
+}
+
+/// 工具页的导出目录：body.dir 优先，否则用任务输出目录
+fn pick_dir(body: &Value, out_dir: &PathBuf) -> PathBuf {
+    let d = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if d.is_empty() {
+        out_dir.clone()
+    } else {
+        PathBuf::from(d)
+    }
+}
+
+/// 输出路径：body.name 优先（强制 .mp4），否则 `<原名>_<后缀>.mp4`
+fn out_for(dir: &PathBuf, body: &Value, input: &str, suffix: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).ok();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let file = if name.is_empty() {
+        let stem = Path::new(input)
+            .file_stem()
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_else(|| "输出".into());
+        format!("{}_{}.mp4", sj_core::safe_name(&stem), suffix)
+    } else {
+        let stem = Path::new(&name)
+            .file_stem()
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        format!("{stem}.mp4")
+    };
+    dir.join(file)
+}
+
 /// 读取 `pipei`：可以是 JSON 数组，也可以是 pipei.json 的路径（前端「生成 → 审核修改 → 导出」复用的就是数组）
 fn parse_pipei_arg(v: &Value) -> Result<Vec<sj_pipeline::duanju::PipeiItem>, String> {
     if let Some(p) = v.as_str() {
@@ -2166,6 +2219,216 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
             match sj_media::remove_watermark(&tools.ffmpeg, Path::new(&input), &out, &regions, info.duration, tools.encoder).await {
                 Ok(()) => Json(json!({"ok": true, "file": out.to_string_lossy(),
                     "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "vinfo" => {
+            // 视频信息：探明规格 + 检查三份识别缓存
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !Path::new(&input).is_file() {
+                return Json(json!({"ok": false, "error": "请先选择一个有效的视频文件"}));
+            }
+            let info = match sj_media::probe(&tools.ffprobe, Path::new(&input)) {
+                Ok(i) => i,
+                Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+            };
+            let c = sj_pipeline::tools_extra::read_caches(Path::new(&input));
+            let stem = Path::new(&input)
+                .file_stem()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "name": Path::new(&input).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                "duration": info.duration,
+                "width": info.width,
+                "height": info.height,
+                "size": std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0),
+                "default_name": sj_pipeline::tools_extra::sanitize_file_name(&stem),
+                "has_subtitle": c.has_subtitle(),
+                "has_hua": c.has_hua(),
+                "has_juqing": c.has_juqing(),
+            }))
+        }
+        "vinfo_extract" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let dir = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let dir = if dir.trim().is_empty() { out_dir.clone() } else { PathBuf::from(dir) };
+            let name = if name.trim().is_empty() {
+                Path::new(&input)
+                    .file_stem()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "视频".into())
+            } else {
+                name
+            };
+            match sj_pipeline::tools_extra::extract_bundle(Path::new(&input), &dir, &name) {
+                Ok((sub, n, skipped)) => Json(json!({
+                    "ok": true,
+                    "dir": sub.to_string_lossy(),
+                    "count": n,
+                    "skipped": skipped,
+                })),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "list_files" => {
+            // 批量重命名用：列文件夹里的文件（原版 Directory.GetFiles，不递归）
+            let dir = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut files: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        files.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+            files.sort();
+            Json(json!({"ok": true, "files": files, "count": files.len()}))
+        }
+        "rename_preview" => {
+            let files = str_list(&body, "files");
+            let items: Vec<Value> = files
+                .iter()
+                .filter(|p| Path::new(p).is_file())
+                .map(|p| {
+                    let old = file_name_of(p);
+                    json!({
+                        "path": p,
+                        "old": old,
+                        "new": sj_pipeline::tools_extra::compute_new_name(&old),
+                    })
+                })
+                .collect();
+            Json(json!({"ok": true, "items": items, "count": items.len()}))
+        }
+        "rename_run" => {
+            let files = str_list(&body, "files");
+            let rename_title = body.get("rename_title").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut max_len = body.get("max_len").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+            if max_len < 5 {
+                max_len = 5;
+            }
+            let cfg = app.cfg();
+            let model = if s.models.script.model.trim().is_empty() {
+                cfg.llm_model.clone()
+            } else {
+                s.models.script.model.clone()
+            };
+            if rename_title && (cfg.llm_key.trim().is_empty() || model.trim().is_empty()) {
+                return Json(json!({"ok": false, "error": "自动修改标题需要先在设置里配置文案模型与 API Key"}));
+            }
+            let mut occupied: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut done = 0usize;
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+            let mut detail: Vec<Value> = Vec::new();
+            for p in &files {
+                let src = PathBuf::from(p);
+                if !src.is_file() {
+                    failed += 1;
+                    detail.push(json!({"old": file_name_of(p), "status": "不存在"}));
+                    continue;
+                }
+                let dir = src.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                let ext = src
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                let old_name = file_name_of(p);
+                let new_name = if rename_title {
+                    let cur = Path::new(&old_name)
+                        .file_stem()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    match sj_pipeline::tools_extra::ai_title(&cfg, &model, &cur, max_len).await {
+                        Ok(t) => format!("{t}{ext}"),
+                        Err(_) => {
+                            failed += 1;
+                            detail.push(json!({"old": old_name, "status": "生成标题失败"}));
+                            continue;
+                        }
+                    }
+                } else {
+                    sj_pipeline::tools_extra::compute_new_name(&old_name)
+                };
+                if new_name.to_lowercase() == old_name.to_lowercase() {
+                    skipped += 1;
+                    detail.push(json!({"old": old_name, "new": old_name, "status": "无需处理"}));
+                    continue;
+                }
+                let target = sj_pipeline::tools_extra::unique_target(&dir, &new_name, &occupied);
+                occupied.insert(target.to_string_lossy().to_lowercase());
+                match std::fs::rename(&src, &target) {
+                    Ok(()) => {
+                        done += 1;
+                        detail.push(json!({
+                            "old": old_name,
+                            "new": target.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                            "status": "已处理"
+                        }));
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        detail.push(json!({"old": old_name, "status": "失败"}));
+                    }
+                }
+            }
+            Json(json!({"ok": true, "done": done, "skipped": skipped, "failed": failed, "items": detail}))
+        }
+        "compress" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !Path::new(&input).is_file() {
+                return Json(json!({"ok": false, "error": "请先选择一个有效的视频文件"}));
+            }
+            let info = match sj_media::probe(&tools.ffprobe, Path::new(&input)) {
+                Ok(i) => i,
+                Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+            };
+            let dir = pick_dir(&body, &out_dir);
+            let out = out_for(&dir, &body, &input, "压缩");
+            match sj_pipeline::tools_extra::compress(&tools.ffmpeg, Path::new(&input), &out, info.duration, tools.encoder).await {
+                Ok(mode) => Json(json!({"ok": true, "file": out.to_string_lossy(), "mode": mode,
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "transcode" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !Path::new(&input).is_file() {
+                return Json(json!({"ok": false, "error": "请先选择一个有效的视频文件"}));
+            }
+            let info = match sj_media::probe(&tools.ffprobe, Path::new(&input)) {
+                Ok(i) => i,
+                Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+            };
+            let dir = pick_dir(&body, &out_dir);
+            let out = out_for(&dir, &body, &input, "h264");
+            match sj_pipeline::tools_extra::transcode(&tools.ffmpeg, Path::new(&input), &out, info.duration, tools.encoder).await {
+                Ok(mode) => Json(json!({"ok": true, "file": out.to_string_lossy(), "mode": mode,
+                    "url": format!("/api/file?path={}", urlenc(&out.to_string_lossy()))})),
+                Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        "merge_batch" => {
+            // 文件夹模式：每个文件夹一部剧，按「第N集」排序后无损拼接
+            let dirs: Vec<PathBuf> = str_list(&body, "dirs").into_iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+            if dirs.is_empty() {
+                return Json(json!({"ok": false, "error": "请先选择至少一个包含视频的文件夹"}));
+            }
+            let out_to = pick_dir(&body, &out_dir);
+            match sj_pipeline::tools_extra::merge_batch(&tools.ffmpeg, &dirs, &out_to, &work).await {
+                Ok((done, failed)) => {
+                    let mut urls: Vec<String> = Vec::new();
+                    for p in done.iter() {
+                        urls.push(format!("/api/file?path={}", urlenc(&p.to_string_lossy())));
+                    }
+                    let files: Vec<String> = done.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    Json(json!({"ok": true, "files": files, "urls": urls,
+                        "failed": failed.iter().map(|(n, e)| json!({"name": n, "error": e})).collect::<Vec<_>>()}))
+                }
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
         }
