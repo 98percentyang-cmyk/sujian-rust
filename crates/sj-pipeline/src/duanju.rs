@@ -1403,3 +1403,118 @@ pub async fn render_base_video(
     }
     Ok(out_mp4)
 }
+
+// ──────────────────────────── 导出：配音（微软 TTS）+ 分段音轨 + 合成成片 ────────────────────────────
+
+async fn ff_run(ffmpeg: &Path, args: &[String], what: &str) -> Result<(), String> {
+    let out = tokio::process::Command::new(ffmpeg)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("启动 ffmpeg 失败（{what}）: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{what} 失败: {}", err.lines().rev().take(6).collect::<Vec<_>>().join(" | ")));
+    }
+    Ok(())
+}
+
+/// 每段生成的音轨都统一为 44100Hz 立体声 16bit wav，时长严格等于片段时长（不足补静音、超出截断）。
+async fn make_silence_wav(ffmpeg: &Path, dur: f64, out: &Path) -> Result<(), String> {
+    let args = vec![
+        "-y".into(), "-f".into(), "lavfi".into(), "-i".into(), "anullsrc=r=44100:cl=stereo".into(),
+        "-t".into(), format!("{:.3}", dur.max(0.01)),
+        "-c:a".into(), "pcm_s16le".into(), out.to_string_lossy().to_string(),
+    ];
+    ff_run(ffmpeg, &args, "生成静音段").await
+}
+
+async fn fit_audio_to_dur(ffmpeg: &Path, input: &Path, dur: f64, out: &Path) -> Result<(), String> {
+    let args = vec![
+        "-y".into(), "-i".into(), input.to_string_lossy().to_string(),
+        "-af".into(), format!("aresample=44100,apad,atrim=0:{:.3}", dur.max(0.01)),
+        "-ac".into(), "2".into(), "-ar".into(), "44100".into(), "-c:a".into(), "pcm_s16le".into(),
+        out.to_string_lossy().to_string(),
+    ];
+    ff_run(ffmpeg, &args, "对齐段落音频时长").await
+}
+
+/// 为短剧 PipeiItem 列表生成整条成片：
+///   * `narration`：微软 TTS（EdgeTts）逐段合成 → 裁首尾静音（tts_block::finalize_clip_wav）→ 对齐段时长
+///   * `srt`/`hua`：取对应源视频片段原声（无音轨则补静音）→ 对齐段时长
+///   * 逐段音频 concat → 与 `base_video.mp4` 合流（视频流直接拷贝，音频 AAC）
+pub async fn dub_and_mux(
+    ffmpeg: &Path,
+    items: &[PipeiItem],
+    default_video: &str,
+    edge: &sj_ai::EdgeTts,
+    base_video: &Path,
+    work: &Path,
+    out_mp4: &Path,
+) -> Result<PathBuf, String> {
+    let mut list_txt = String::new();
+    let mut n = 0usize;
+    for it in items {
+        let dur = it.end - it.sta;
+        if dur <= 0.01 {
+            continue;
+        }
+        n += 1;
+        let out_wav = work.join(format!("aud_{:04}.wav", n));
+        if it.kind == "narration" && !it.text.trim().is_empty() {
+            let bytes = sj_ai::edge_tts(edge, it.text.trim()).await.map_err(|e| format!("微软配音失败（#{}）: {e:#}", it.id))?;
+            let src = work.join(format!("tts_{:04}.src", n));
+            tokio::fs::write(&src, &bytes).await.map_err(|e| format!("写配音缓存失败: {e}"))?;
+            let clip_wav = work.join(format!("tts_{:04}.wav", n));
+            let d = crate::tts_block::finalize_clip_wav(ffmpeg, &src, &clip_wav)
+                .await
+                .map_err(|e| format!("配音后处理失败（#{}）: {e:#}", it.id))?;
+            let _ = tokio::fs::remove_file(&src).await;
+            if d <= 0.0 {
+                make_silence_wav(ffmpeg, dur, &out_wav).await?;
+            } else {
+                fit_audio_to_dur(ffmpeg, &clip_wav, dur, &out_wav).await?;
+            }
+        } else {
+            let src = if it.video_path.trim().is_empty() { default_video } else { it.video_path.as_str() };
+            // 先尝试抽原声，失败（源无音轨）则补静音
+            let extract = vec![
+                "-y".into(),
+                "-ss".into(), format!("{:.3}", it.sta.max(0.0)),
+                "-t".into(), format!("{:.3}", dur),
+                "-i".into(), src.to_string(),
+                "-vn".into(), "-af".into(), format!("aresample=44100,apad,atrim=0:{:.3}", dur.max(0.01)),
+                "-ac".into(), "2".into(), "-ar".into(), "44100".into(), "-c:a".into(), "pcm_s16le".into(),
+                out_wav.to_string_lossy().to_string(),
+            ];
+            if ff_run(ffmpeg, &extract, "抽取原声").await.is_err() {
+                make_silence_wav(ffmpeg, dur, &out_wav).await?;
+            }
+        }
+        list_txt.push_str(&format!("file '{}'\n", out_wav.to_string_lossy().replace('\'', "'\\''")));
+    }
+    if n == 0 {
+        return Err("没有可导出的片段。".into());
+    }
+    let list_file = work.join("audio_concat.txt");
+    tokio::fs::write(&list_file, list_txt).await.map_err(|e| format!("写音频列表失败: {e}"))?;
+    let full_wav = work.join("full_audio.wav");
+    let concat_args = vec![
+        "-y".into(), "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+        "-i".into(), list_file.to_string_lossy().to_string(),
+        "-c:a".into(), "pcm_s16le".into(), full_wav.to_string_lossy().to_string(),
+    ];
+    ff_run(ffmpeg, &concat_args, "拼接整条音轨").await?;
+    let _ = tokio::fs::create_dir_all(out_mp4.parent().unwrap_or(work)).await;
+    let mux_args = vec![
+        "-y".into(),
+        "-i".into(), base_video.to_string_lossy().to_string(),
+        "-i".into(), full_wav.to_string_lossy().to_string(),
+        "-c:v".into(), "copy".into(),
+        "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
+        "-shortest".into(),
+        out_mp4.to_string_lossy().to_string(),
+    ];
+    ff_run(ffmpeg, &mux_args, "视频音频合流").await?;
+    Ok(out_mp4.to_path_buf())
+}
