@@ -10,21 +10,26 @@
 //!   * 文本轨：解说段文案按标点/最大字数切块（去标点），字数占比分配时间，
 //!             剪映文本材料（微软雅黑、字号按索引解析、白字黑边 0.06、关键词高亮）
 //!   * 每段附属素材：canvas / speed / sticker_animation / sound_channel_mapping / vocal_separation / beats
+//!   * 包装：字体按 cfg.SubFontIndex/KwFontIndex 从资源包 font.json 解析并同步到 LocalAppData；
+//!           字幕入场/出场动画按索引从资源包 ruchang_donghua.json / chuchang_donghua.json 解析
+//!   * 花字：模板来自资源包 tanchuhuazi.json（in_chang/out_chang 动画、font_size/font_color/shadow_color/
+//!           position_x/y、mp3 音效）→ 文本材料（type=text）+ sticker 动画 + 文本段 + 音效素材/音效段
+//!   * BGM：按原版 DetectAudioSilences(silencedetect=n=-35dB:d=4) 裁首尾静音后循环铺满
+//!   * 封面视频轨：coverVideoPath 插在 videos[0] + 主视频轨开头一段静音段，全片时序整体后移
 //!   * draft_meta_info.json：draft_materials 列表、创建/修改时间、总素材体积
 //!   * 占位文件：draft_settings / draft_biz_config.json / draft_agency_config.json / draft_cover.jpg
 //!
-//! 未移植项（记录在 docs/功能对齐审计_20261225.md，后续 P1 补）：
-//!   * 花字（BuildHuaziTextMaterial / BuildHuaziAnimationEntry / 花字音效轨）
-//!   * 入场/出场动画（依赖原版资源包里的动画库 id，cfg 里只有索引）
-//!   * 封面视频轨（原版 GenerateCoverVideoAsync）
+//! 未移植项：
 //!   * 草稿加密（原版依赖本机剪映目录里的 lvve dll，取不到时原版本身也是写明文）
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::clips;
+use crate::huazi::{HuaziAnimItem, HuaziFontItem, HuaziMatched};
 use sj_core::settings::JianyingCfg;
 
 /// 草稿里的一个时间轴条目（对齐原版 Config.PipeiListModel）
@@ -67,6 +72,201 @@ pub struct DraftReq<'a> {
     /// 草稿封面图（jpg）；为空时按原版逻辑用 ffmpeg 抽首帧
     pub cover_jpg: Option<&'a Path>,
     pub ffmpeg: &'a Path,
+    /// ffprobe（花字音效/封面视频时长探测用）
+    pub ffprobe: &'a Path,
+    /// 剪映工程包目录（原版 FindResourcePackPath → BaseData/JyBag）：字体库 font.json、动画库 json
+    pub bag: Option<&'a Path>,
+    /// 剪映版弹出花字（原版 MatchHuaziFromConfigAsync → HuaziResultItem 列表）
+    pub huazi: &'a [HuaziMatched],
+    /// 封面视频（原版 GenerateCoverVideoAsync 产出的 cover.mp4 → 主视频轨最前面一段）
+    pub cover_video: Option<&'a Path>,
+    /// 封面视频时长（秒）
+    pub cover_dur: f64,
+}
+
+/// 原版 `ExportJianYingAnimItem`（资源包 `ruchang_donghua.json` / `chuchang_donghua.json` 的条目）
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct JyAnimItem {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub category_id: String,
+    #[serde(default)]
+    pub category_name: String,
+    #[serde(default)]
+    pub duration_ms: f64,
+    #[serde(default)]
+    pub resource_id: String,
+    #[serde(default)]
+    pub anim_id: String,
+}
+
+/// 原版 `JianyingExportHelper.LoadAnimations`：读入场/出场动画库
+pub fn load_jy_animations(bag: &Path) -> (Vec<JyAnimItem>, Vec<JyAnimItem>) {
+    let read = |name: &str| -> Vec<JyAnimItem> {
+        std::fs::read_to_string(bag.join(name))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<JyAnimItem>>(&t).ok())
+            .unwrap_or_default()
+    };
+    (read("ruchang_donghua.json"), read("chuchang_donghua.json"))
+}
+
+fn next_rand(state: &mut u64) -> u64 {
+    if *state == 0 {
+        *state = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
+    }
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// 原版 `ResolveAnimByIndex`：index==1 → 不加动画（None）；index<=0 随机；index>=2 取 anims[index-2]；否则第一个
+pub fn resolve_anim_by_index(anims: &[JyAnimItem], index: i32, rnd: &mut u64) -> Option<JyAnimItem> {
+    if index == 1 {
+        return None;
+    }
+    if index <= 0 && !anims.is_empty() {
+        return Some(anims[(next_rand(rnd) as usize) % anims.len()].clone());
+    }
+    if index >= 2 && ((index - 2) as usize) < anims.len() {
+        return Some(anims[(index - 2) as usize].clone());
+    }
+    anims.first().cloned()
+}
+
+/// 原版 `JianyingExportHelper.SyncFonts`：把资源包里的字体复制到 LocalAppData 下的 target_path（剪映按该路径找字体）
+pub fn sync_fonts(bag: &Path) -> Vec<HuaziFontItem> {
+    let mut fonts = crate::huazi::load_font_items(bag);
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return fonts };
+    let local = PathBuf::from(local);
+    for font in fonts.iter_mut() {
+        if font.target_path.is_empty() {
+            continue;
+        }
+        let dst = local.join(font.target_path.replace('/', "\\"));
+        if dst.is_file() {
+            font.synced = 1;
+            continue;
+        }
+        let fname = dst.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let mut src = bag.join("Font").join(&fname);
+        if !src.is_file() && !font.local_path.is_empty() {
+            let rel = font.local_path.replace("剪映工程包/", "").replace('/', "\\");
+            let cand = bag.join("..").join(rel);
+            if cand.is_file() {
+                src = cand;
+            }
+        }
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::copy(&src, &dst) {
+                Ok(_) => font.synced = 1,
+                Err(_) => font.synced = 2,
+            }
+        } else {
+            font.synced = 2;
+        }
+    }
+    // 原版同步完把 synced 状态回写 font.json（失败忽略）
+    if let Ok(s) = serde_json::to_string_pretty(&fonts) {
+        let _ = std::fs::write(bag.join("font.json"), s);
+    }
+    fonts
+}
+
+/// 原版 `BuildTextAnimationEntry` 用的字体路径：LocalAppData/<target_path>，不存在则 msyh
+fn font_use_path(font: Option<&HuaziFontItem>) -> String {
+    if let Some(f) = font {
+        if !f.target_path.is_empty() {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let p = PathBuf::from(local).join(f.target_path.replace('/', "\\"));
+                if p.is_file() {
+                    return p.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    "C:/Windows/Fonts/msyh.ttc".to_string()
+}
+
+/// 原版 `Tools.DetectAudioSilences` + `BuildDraftContent` BGM 首尾静音裁剪：
+/// 用 `ffmpeg -i <bgm> -af silencedetect=n=-35dB:d=4 -f null -` 找首尾静音，返回 (裁掉的开头秒, 裁剪后时长)
+/// 首尾都判不出来/异常 → None（按整曲铺）
+pub fn detect_bgm_trim(ffmpeg: &Path, bgm: &Path, full_dur: f64) -> Option<(f64, f64)> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(bgm)
+        .args(["-af", "silencedetect=n=-35dB:d=4", "-f", "null", "-"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let mut starts: Vec<f64> = Vec::new();
+    let mut ends: Vec<f64> = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(p) = rest.find("silence_start:") {
+        rest = &rest[p + "silence_start:".len()..];
+        let r = rest.trim_start();
+        let num: String = r.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(v) = num.parse::<f64>() {
+            starts.push(v);
+        }
+    }
+    let mut rest = text.as_ref();
+    while let Some(p) = rest.find("silence_end:") {
+        rest = &rest[p + "silence_end:".len()..];
+        let r = rest.trim_start();
+        let num: String = r.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(v) = num.parse::<f64>() {
+            ends.push(v);
+        }
+    }
+    if starts.is_empty() {
+        // 原版：没有任何静音 → 返回 [(0, audioDuration)]，等同等整曲
+        return None;
+    }
+    // 原版 DetectAudioSilences 生成的是「有声区间」列表
+    let mut audible: Vec<(f64, f64)> = Vec::new();
+    if starts[0] > 0.05 {
+        audible.push((0.0, starts[0]));
+    }
+    let n = starts.len().min(ends.len());
+    for i in 0..n.saturating_sub(1) {
+        let seg_end = ends[i];
+        let next_start = starts[i + 1];
+        if next_start - seg_end > 0.1 {
+            audible.push((seg_end, next_start));
+        }
+    }
+    if let Some(&last_end) = ends.last() {
+        if full_dur > 0.0 && full_dur - last_end > 0.1 {
+            audible.push((last_end, full_dur));
+        }
+    }
+    if audible.is_empty() {
+        return None;
+    }
+    let start = audible[0].0;
+    let end = audible[audible.len() - 1].1;
+    let dur = end - start;
+    if dur <= 0.0 {
+        None
+    } else {
+        Some((start, dur))
+    }
 }
 
 // ---------------------------------------------------------------- id / 时间工具
@@ -119,19 +319,22 @@ fn path_fwd(p: &str) -> String {
 
 /// 原版 `JianyingExportHelper.ResolveFontSizeByIndex`：index>0 时字号 = index+4（5..=20），否则 12
 pub fn resolve_jy_font_size(cfg: &JianyingCfg) -> u32 {
-    let idx = cfg.sub_font_size_index;
+    resolve_size_index(cfg.sub_font_size_index)
+}
+
+/// 关键词字号：原版 `ResolveFontSizeByIndex(saved.KwFontSizeIndex)`
+pub fn resolve_kw_font_size(cfg: &JianyingCfg) -> u32 {
+    resolve_size_index(cfg.kw_font_size_index)
+}
+
+fn resolve_size_index(idx: u32) -> u32 {
     if idx > 0 {
         let n = idx + 4;
         if (5..=20).contains(&n) {
-            n
-        } else {
-            12
+            return n;
         }
-    } else if cfg.sub_font_size > 0 {
-        cfg.sub_font_size
-    } else {
-        12
     }
+    12
 }
 
 fn hex_rgb(hex: &str) -> [f64; 3] {
@@ -338,14 +541,24 @@ fn find_keyword_segments(text: &str, keywords: &[String]) -> Vec<(usize, usize, 
 }
 
 /// 原版 `BuildTextMaterial`：剪映文本材料（含 content JSON 的 styles 分段）
-fn build_text_material(id: &str, text: &str, cfg: &JianyingCfg, keywords: &[String]) -> Value {
-    let jy_size = resolve_jy_font_size(cfg);
-    let sub_font = "C:/Windows/Fonts/msyh.ttc";
-    let sub_color = if cfg.sub_text_color.trim().is_empty() { "#FFFFFF" } else { cfg.sub_text_color.as_str() };
-    let sub_border = if cfg.sub_border_color.trim().is_empty() { "#000000" } else { cfg.sub_border_color.as_str() };
-    let kw_color = if cfg.kw_text_color.trim().is_empty() { "#FFFF00" } else { cfg.kw_text_color.as_str() };
-    let kw_border = if cfg.kw_border_color.trim().is_empty() { "#000000" } else { cfg.kw_border_color.as_str() };
-    let kw_size = if cfg.kw_font_size > 0 { cfg.kw_font_size } else { 12 };
+/// 原版字体/字号/颜色：
+///   * UsePackaging=false → 字号 15、字体 msyh、白字黑边 / 关键词黄字黑边
+///   * UsePackaging=true  → 字体 = cfg.SubFont/KwFont（LocalAppData 下的 target_path，缺失回落 msyh），
+///                          字号 = ResolveFontSizeByIndex（index+4，否则 12），颜色取 cfg
+fn build_text_material(
+    id: &str,
+    text: &str,
+    cfg: &JianyingCfg,
+    keywords: &[String],
+    sub_font: &str,
+    kw_font: &str,
+    sub_size: u32,
+    kw_size: u32,
+) -> Value {
+    let sub_color = if cfg.use_packaging && !cfg.sub_text_color.trim().is_empty() { cfg.sub_text_color.as_str() } else { "#FFFFFF" };
+    let sub_border = if cfg.use_packaging && !cfg.sub_border_color.trim().is_empty() { cfg.sub_border_color.as_str() } else { "#000000" };
+    let kw_color = if cfg.use_packaging && !cfg.kw_text_color.trim().is_empty() { cfg.kw_text_color.as_str() } else { "#FFFF00" };
+    let kw_border = if cfg.use_packaging && !cfg.kw_border_color.trim().is_empty() { cfg.kw_border_color.as_str() } else { "#000000" };
     let use_kw = cfg.use_keyword && !keywords.is_empty();
     let segs: Vec<(usize, usize, bool)> = if use_kw {
         find_keyword_segments(text, keywords)
@@ -358,12 +571,13 @@ fn build_text_material(id: &str, text: &str, cfg: &JianyingCfg, keywords: &[Stri
     for (si, (a, b, is_kw)) in segs.iter().enumerate() {
         let c = if *is_kw { kw_color } else { sub_color };
         let bc = if *is_kw { kw_border } else { sub_border };
-        let sz = if *is_kw { kw_size } else { jy_size };
+        let sz = if *is_kw { kw_size } else { sub_size };
+        let fpath = path_fwd(if *is_kw { kw_font } else { sub_font });
         let rgb = hex_rgb(c);
         let brgb = hex_rgb(bc);
         let mut st = json!({
             "fill": {"content": {"solid": {"color": rgb}}},
-            "font": {"path": sub_font, "id": ""},
+            "font": {"path": fpath, "id": ""},
             "size": sz,
             "range": [a, b]
         });
@@ -378,7 +592,7 @@ fn build_text_material(id: &str, text: &str, cfg: &JianyingCfg, keywords: &[Stri
         }
         styles.push(st);
         if *is_kw || si == 0 {
-            top_font = sub_font.to_string();
+            top_font = if *is_kw { kw_font } else { sub_font }.to_string();
             top_color = c.to_string();
         }
     }
@@ -493,6 +707,241 @@ fn build_canvas_entry(id: &str) -> Value {
 
 fn build_anim_entry(id: &str) -> Value {
     json!({"animations": [], "id": id, "multi_language_current": "none", "type": "sticker_animation"})
+}
+
+/// 原版 `BuildTextAnimationEntry`：字幕入场/出场动画（UsePackaging 且有解析出的动画才加）
+fn build_text_anim_entry(id: &str, use_packaging: bool, sub_in: Option<&JyAnimItem>, sub_out: Option<&JyAnimItem>) -> Value {
+    let mut arr: Vec<Value> = Vec::new();
+    if use_packaging {
+        if let Some(a) = sub_in {
+            if !a.anim_id.is_empty() {
+                arr.push(json!({
+                    "anim_adjust_params": null,
+                    "category_id": if a.category_id.is_empty() { "ruchang" } else { a.category_id.as_str() },
+                    "category_name": if a.category_name.is_empty() { "入场" } else { a.category_name.as_str() },
+                    "duration": (a.duration_ms * 1000.0) as i64,
+                    "id": a.anim_id,
+                    "material_type": "text",
+                    "name": a.name,
+                    "panel": "",
+                    "path": "",
+                    "platform": "all",
+                    "request_id": "",
+                    "resource_id": a.resource_id,
+                    "start": 0,
+                    "type": "in"
+                }));
+            }
+        }
+        if let Some(a) = sub_out {
+            if !a.anim_id.is_empty() {
+                arr.push(json!({
+                    "anim_adjust_params": null,
+                    "category_id": if a.category_id.is_empty() { "chuchang" } else { a.category_id.as_str() },
+                    "category_name": if a.category_name.is_empty() { "出场" } else { a.category_name.as_str() },
+                    "duration": (a.duration_ms * 1000.0) as i64,
+                    "id": a.anim_id,
+                    "material_type": "text",
+                    "name": a.name,
+                    "panel": "",
+                    "path": "",
+                    "platform": "all",
+                    "request_id": "",
+                    "resource_id": a.resource_id,
+                    "start": 0,
+                    "type": "out"
+                }));
+            }
+        }
+    }
+    json!({"animations": Value::Array(arr), "id": id, "multi_language_current": "none", "type": "sticker_animation"})
+}
+
+/// 原版 `BuildHuaziAnimationEntry`：花字模板自带的入场/出场动画（material_type = sticker）
+fn build_huazi_anim_entry(id: &str, tpl_in: Option<&HuaziAnimItem>, tpl_out: Option<&HuaziAnimItem>) -> Value {
+    let mut arr: Vec<Value> = Vec::new();
+    let mk = |a: &HuaziAnimItem, typ: &str, def_cat: &str, def_name: &str| -> Value {
+        json!({
+            "anim_adjust_params": null,
+            "category_id": if a.category_id.is_empty() { def_cat } else { a.category_id.as_str() },
+            "category_name": if a.category_name.is_empty() { def_name } else { a.category_name.as_str() },
+            "duration": (a.duration_ms * 1000.0) as i64,
+            "id": a.anim_id,
+            "material_type": "sticker",
+            "name": a.name,
+            "panel": "",
+            "path": "",
+            "platform": "all",
+            "request_id": "",
+            "resource_id": a.resource_id,
+            "start": 0,
+            "type": typ
+        })
+    };
+    if let Some(a) = tpl_in {
+        if !a.anim_id.is_empty() {
+            arr.push(mk(a, "in", "ruchang", "入场"));
+        }
+    }
+    if let Some(a) = tpl_out {
+        if !a.anim_id.is_empty() {
+            arr.push(mk(a, "out", "chuchang", "出场"));
+        }
+    }
+    json!({"animations": Value::Array(arr), "id": id, "multi_language_current": "none", "type": "sticker_animation"})
+}
+
+/// 原版 `BuildHuaziTextMaterial`：花字文本材料（type="text"、check_flag=39、带阴影、按模板颜色/字号）
+fn build_huazi_text_material(id: &str, text: &str, tpl: &crate::huazi::HuaziTemplate, font_path: &str) -> Value {
+    let fc = if tpl.font_color.trim().is_empty() { "#FFFFFF" } else { tpl.font_color.as_str() };
+    let sc = if tpl.shadow_color.trim().is_empty() { "#000000" } else { tpl.shadow_color.as_str() };
+    let rgb = hex_rgb(fc);
+    let srgb = hex_rgb(sc);
+    let length = text.chars().count();
+    let size = if tpl.font_size > 0.0 { tpl.font_size } else { 15.0 };
+    let fp = path_fwd(font_path);
+    let content_obj = json!({
+        "text": text,
+        "styles": [{
+            "fill": {"content": {"solid": {"color": rgb}}},
+            "font": {"path": fp, "id": ""},
+            "size": size,
+            "useLetterColor": true,
+            "shadows": [{
+                "diffuse": 0.025,
+                "alpha": 0.6,
+                "distance": 5.0,
+                "content": {"solid": {"color": srgb}},
+                "angle": -45
+            }],
+            "range": [0, length]
+        }]
+    });
+    let content = serde_json::to_string(&content_obj).unwrap_or_default();
+    json!({
+        "add_type": 0,
+        "alignment": 1,
+        "background_alpha": 1.0,
+        "background_color": "",
+        "background_height": 0.14,
+        "background_horizontal_offset": 0.0,
+        "background_round_radius": 0.0,
+        "background_style": 0,
+        "background_vertical_offset": 0.0,
+        "background_width": 0.14,
+        "base_content": "",
+        "bold_width": 0.0,
+        "border_alpha": 1.0,
+        "border_color": "",
+        "border_width": 0.08,
+        "caption_template_info": {
+            "category_id": "", "category_name": "", "effect_id": "", "is_new": false,
+            "path": "", "request_id": "", "resource_id": "", "resource_name": "", "source_platform": 0
+        },
+        "check_flag": 39,
+        "combo_info": {"text_templates": []},
+        "content": content,
+        "fixed_height": -1.0,
+        "fixed_width": -1.0,
+        "font_category_id": "",
+        "font_category_name": "",
+        "font_id": "",
+        "font_name": "",
+        "font_path": fp,
+        "font_resource_id": "",
+        "font_size": size,
+        "font_source_platform": 0,
+        "font_team_id": "",
+        "font_title": "none",
+        "font_url": "",
+        "fonts": [],
+        "force_apply_line_max_width": false,
+        "global_alpha": 1.0,
+        "group_id": "",
+        "has_shadow": true,
+        "id": id,
+        "initial_scale": 1.0,
+        "inner_padding": -1.0,
+        "is_rich_text": false,
+        "italic_degree": 0,
+        "ktv_color": "",
+        "language": "",
+        "layer_weight": 1,
+        "letter_spacing": 0.0,
+        "line_feed": 1,
+        "line_max_width": 0.82,
+        "line_spacing": 0.02,
+        "multi_language_current": "none",
+        "name": "",
+        "original_size": [],
+        "preset_category": "",
+        "preset_category_id": "",
+        "preset_has_set_alignment": false,
+        "preset_id": "",
+        "preset_index": 0,
+        "preset_name": "",
+        "recognize_task_id": "",
+        "recognize_type": 0,
+        "relevance_segment": [],
+        "shadow_alpha": 0.6,
+        "shadow_angle": -45.0,
+        "shadow_color": sc,
+        "shadow_distance": 5.0,
+        "shadow_point": {"x": 0.6363961030678928, "y": -0.6363961030678928},
+        "shadow_smoothing": 0.45,
+        "shape_clip_x": false,
+        "shape_clip_y": false,
+        "source_from": "",
+        "style_name": "",
+        "sub_type": 0,
+        "subtitle_keywords": null,
+        "subtitle_template_original_fontsize": 0.0,
+        "text_alpha": 1.0,
+        "text_color": fc,
+        "text_curve": null,
+        "text_preset_resource_id": "",
+        "text_size": 30,
+        "text_to_audio_ids": [],
+        "tts_auto_update": false,
+        "type": "text",
+        "typesetting": 0,
+        "underline": false,
+        "underline_offset": 0.22,
+        "underline_width": 0.05,
+        "use_effect_default_color": false,
+        "words": {"end_time": [], "start_time": [], "text": []}
+    })
+}
+
+/// 原版 `BuildHuaziTextSegment`：花字段（transform 用模板的 position_x/y，render_index=14000，track_render_index=1）
+fn build_huazi_segment(id: &str, mat_id: &str, t_start: u64, t_dur: u64, refs: Value, pos_x: f64, pos_y: f64) -> Value {
+    clip_base(json!({
+        "clip": {
+            "alpha": 1.0,
+            "flip": {"horizontal": false, "vertical": false},
+            "rotation": 0.0,
+            "scale": {"x": 1.0, "y": 1.0},
+            "transform": {"x": pos_x, "y": pos_y}
+        },
+        "enable_adjust": false,
+        "enable_color_correct_adjust": false,
+        "enable_color_curves": true,
+        "enable_color_match_adjust": false,
+        "enable_color_wheels": true,
+        "enable_lut": false,
+        "enable_smart_color_adjust": false,
+        "extra_material_refs": refs,
+        "hdr_settings": null,
+        "id": id,
+        "material_id": mat_id,
+        "render_index": 14000,
+        "source_timerange": null,
+        "speed": 1.0,
+        "target_timerange": {"duration": t_dur, "start": t_start},
+        "track_render_index": 1,
+        "uniform_scale": {"on": true, "value": 1.0},
+        "volume": 1.0
+    }))
 }
 
 fn build_scm_entry(id: &str) -> Value {
@@ -710,6 +1159,34 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
         Vec::new()
     };
 
+    // 包装（原版 BuildExportConfigFromSaved + BuildTextMaterial/BuildTextAnimationEntry）：
+    // 字体按索引从资源包 font.json 解析并同步到 LocalAppData；动画按索引从入场/出场动画库解析
+    let packaging = cfg.use_packaging;
+    let mut rnd: u64 = 0;
+    let fonts: Vec<HuaziFontItem> = match req.bag {
+        Some(bag) if packaging && bag.join("font.json").is_file() => sync_fonts(bag),
+        _ => Vec::new(),
+    };
+    let sub_font_item = if packaging { crate::huazi::resolve_font_by_index(&fonts, cfg.sub_font_index as i32, &mut rnd) } else { None };
+    let kw_font_item = if packaging { crate::huazi::resolve_font_by_index(&fonts, cfg.kw_font_index as i32, &mut rnd) } else { None };
+    let sub_font_path = font_use_path(sub_font_item);
+    let kw_font_path = font_use_path(kw_font_item);
+    let (sub_font_size, kw_font_size) = if packaging { (resolve_jy_font_size(cfg), resolve_kw_font_size(cfg)) } else { (15, 15) };
+    let (sub_in_anim, sub_out_anim): (Option<JyAnimItem>, Option<JyAnimItem>) = if packaging {
+        match req.bag {
+            Some(bag) => {
+                let (in_a, out_a) = load_jy_animations(bag);
+                (
+                    resolve_anim_by_index(&in_a, cfg.sub_in_anim_index as i32, &mut rnd),
+                    resolve_anim_by_index(&out_a, cfg.sub_out_anim_index as i32, &mut rnd),
+                )
+            }
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     let max_chars = cfg.max_chars();
     let n = req.items.len();
 
@@ -779,6 +1256,32 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
     for (_, mid, _) in &video_mats {
         materials_videos.push(build_video_material(mid, req.video));
     }
+    // 封面视频轨（原版 coverVideoPath：videos 最前面插一条视频素材 + 主视频轨开头一段静音段）
+    struct CoverIds {
+        canvas: String,
+        speed: String,
+        anim: String,
+        scm: String,
+        vs: String,
+    }
+    let cover_path = req.cover_video.filter(|p| p.is_file());
+    let cover_mat_id: Option<String> = cover_path.map(|_| new_id());
+    let cover_ids: Option<CoverIds> = cover_path.map(|_| CoverIds {
+        canvas: new_id(),
+        speed: new_id(),
+        anim: new_id(),
+        scm: new_id(),
+        vs: new_id(),
+    });
+    if let (Some(cv), Some(cid)) = (cover_path, &cover_mat_id) {
+        let cdv = DraftVideo {
+            path: cv.to_string_lossy().to_string(),
+            width: req.video.width,
+            height: req.video.height,
+            duration: if req.cover_dur > 0.0 { req.cover_dur } else { 1.0 / 30.0 },
+        };
+        materials_videos.insert(0, build_video_material(cid, &cdv));
+    }
     let mut materials_audios: Vec<Value> = Vec::new();
     for (i, it) in req.items.iter().enumerate() {
         if let (Some(mid), true) = (&audio_mat_ids[i], it.kind == "narration") {
@@ -805,7 +1308,16 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
     // 文本素材与附属素材
     let mut materials_texts: Vec<Value> = Vec::new();
     for c in &chunks {
-        materials_texts.push(build_text_material(&c.mat_id, &c.text, cfg, &keywords));
+        materials_texts.push(build_text_material(
+            &c.mat_id,
+            &c.text,
+            cfg,
+            &keywords,
+            &sub_font_path,
+            &kw_font_path,
+            sub_font_size,
+            kw_font_size,
+        ));
     }
     let mut materials_speeds: Vec<Value> = Vec::new();
     let mut materials_canvases: Vec<Value> = Vec::new();
@@ -828,13 +1340,25 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
         }
     }
     for c in &chunks {
-        materials_anims.push(build_anim_entry(&c.anim_id));
+        materials_anims.push(build_text_anim_entry(
+            &c.anim_id,
+            packaging,
+            sub_in_anim.as_ref(),
+            sub_out_anim.as_ref(),
+        ));
     }
     if let (Some(s), Some(b), Some(m), Some(v)) = (&bgm_speed, &bgm_beat, &bgm_scm, &bgm_vs) {
         materials_speeds.push(build_speed_entry(s, 1.0));
         materials_beats.push(build_beats_entry(b));
         materials_scm.push(build_scm_entry(m));
         materials_vs.push(build_vs_entry(v));
+    }
+    if let Some(c) = &cover_ids {
+        materials_canvases.push(build_canvas_entry(&c.canvas));
+        materials_speeds.push(build_speed_entry(&c.speed, 1.0));
+        materials_anims.push(build_anim_entry(&c.anim));
+        materials_scm.push(build_scm_entry(&c.scm));
+        materials_vs.push(build_vs_entry(&c.vs));
     }
 
     // 轨道段
@@ -844,6 +1368,20 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
     let mut seg_audio: Vec<Value> = Vec::new();
     let mut seg_bgm: Vec<Value> = Vec::new();
     let mut cursor: u64 = 0;
+
+    // 封面视频段（原版：主视频轨最前、静音 vol=0，占 num8 时长）
+    if let (Some(cid), Some(c)) = (&cover_mat_id, &cover_ids) {
+        let cover_us = us(if req.cover_dur > 0.0 { req.cover_dur } else { 1.0 / 30.0 }).max(1);
+        let refs = json!([
+            c.canvas.clone(),
+            c.speed.clone(),
+            c.anim.clone(),
+            c.scm.clone(),
+            c.vs.clone()
+        ]);
+        seg_main_video.push(build_video_segment(&new_id(), cid, 0, cover_us, 0, cover_us, 1.0, 0.0, refs));
+        cursor = cover_us;
+    }
 
     for (i, it) in req.items.iter().enumerate() {
         let narr = it.kind == "narration";
@@ -909,25 +1447,74 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
         cursor += num13;
     }
 
-    // BGM 段：按原版循环铺满总长（原版还会去掉曲首尾静音，这里先用整曲）
+    // BGM 段：按原版循环铺满总长；原版 BuildDraftContent 用 DetectAudioSilences 裁掉曲首尾静音
+    // （silencedetect=n=-35dB:d=4 → sStart=首静音结束? 实际取 list[0].Item1=开头静音段起点、list[last].Item2=末尾静音段终点）
     let total = cursor;
     if let (Some(aid), Some(bpath)) = (&bgm_aid, req.bgm) {
         let bgm_dur = if req.bgm_dur > 0.0 { req.bgm_dur } else { total as f64 / 1e6 };
-        let bgm_us = us(bgm_dur).max(1);
+        let (trim_start, trim_dur) = detect_bgm_trim(req.ffmpeg, bpath, bgm_dur).unwrap_or((0.0, bgm_dur));
+        let s_start = us(trim_start);
+        let bgm_us = us(trim_dur).max(1);
         let vol = 10f64.powf(cfg.bgm_volume_db as f64 / 20.0);
         let refs = json!([bgm_speed.clone(), bgm_beat.clone(), bgm_scm.clone(), bgm_vs.clone()]);
         let mut pos = 0u64;
         let mut remain = total;
         while remain > 0 {
             let d = remain.min(bgm_us);
-            seg_bgm.push(build_audio_segment(&new_id(), aid, pos, d, 0, bgm_us, refs.clone(), vol));
+            seg_bgm.push(build_audio_segment(&new_id(), aid, pos, d, s_start, bgm_us, refs.clone(), vol));
             pos += d;
             remain -= d;
         }
         let _ = bpath;
     }
 
-    // 轨道（顺序同原版 BuildTracks：主视频 → 原声 → 文本 → 配音 → BGM）
+    // 花字段（原版 BuildDraftContent 542-583：文案/动画/文本段 + 模板 mp3 音效段与音效素材）
+    let mut seg_huazi_text: Vec<Value> = Vec::new();
+    let mut seg_huazi_audio: Vec<Value> = Vec::new();
+    for h in req.huazi.iter() {
+        let text = h.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let dur = (text.chars().count() as f64 / 4.0).max(0.5);
+        let t_start = us(h.sta);
+        let t_dur = us(dur).max(1);
+        let fpath = match &h.font_path {
+            Some(p) => p.to_string_lossy().to_string(),
+            None => "C:/Windows/Fonts/msyh.ttc".to_string(),
+        };
+        let hz_mat = new_id();
+        materials_texts.push(build_huazi_text_material(&hz_mat, text, &h.template, &fpath));
+        let hz_anim = new_id();
+        materials_anims.push(build_huazi_anim_entry(
+            &hz_anim,
+            h.template.in_chang.as_ref(),
+            h.template.out_chang.as_ref(),
+        ));
+        seg_huazi_text.push(build_huazi_segment(
+            &new_id(),
+            &hz_mat,
+            t_start,
+            t_dur,
+            json!([hz_anim]),
+            h.template.position_x,
+            h.template.position_y,
+        ));
+        if let Some(mp3) = &h.template.mp3_abs {
+            if mp3.is_file() {
+                let mut ad = sj_media::probe(req.ffprobe, mp3).map(|i| i.duration).unwrap_or(0.0);
+                if ad <= 0.0 {
+                    ad = 0.5;
+                }
+                let sfx_mat = new_id();
+                materials_audios.push(build_audio_material(&sfx_mat, &mp3.to_string_lossy(), ad));
+                let sfx_dur = us(ad).max(1);
+                seg_huazi_audio.push(build_audio_segment(&new_id(), &sfx_mat, t_start, sfx_dur, 0, sfx_dur, json!([]), 1.0));
+            }
+        }
+    }
+
+    // 轨道（顺序同原版 BuildTracks：主视频 → 原声 → 字幕文本 → 花字文本 → 配音 → 花字音效 → BGM）
     let mut tracks: Vec<Value> = Vec::new();
     tracks.push(build_track(seg_main_video, "video", &new_id()));
     if !seg_orig_video.is_empty() {
@@ -936,8 +1523,13 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
     if !seg_text.is_empty() {
         tracks.push(build_track(seg_text, "text", &new_id()));
     }
-    if !seg_audio.is_empty() {
-        tracks.push(build_track(seg_audio, "audio", &new_id()));
+    if !seg_huazi_text.is_empty() {
+        tracks.push(build_track(seg_huazi_text, "text", &new_id()));
+    }
+    // 原版 BuildTracks 无条件加配音轨（即使空）
+    tracks.push(build_track(seg_audio, "audio", &new_id()));
+    if !seg_huazi_audio.is_empty() {
+        tracks.push(build_track(seg_huazi_audio, "audio", &new_id()));
     }
     if !seg_bgm.is_empty() {
         tracks.push(build_track(seg_bgm, "audio", &new_id()));
@@ -1308,6 +1900,11 @@ mod tests {
             bgm_dur: 0.0,
             cover_jpg: None,
             ffmpeg: Path::new("ffmpeg"),
+            ffprobe: Path::new("ffprobe"),
+            bag: None,
+            huazi: &[],
+            cover_video: None,
+            cover_dur: 0.0,
         };
         let dir = export(&req).unwrap();
         let s = std::fs::read_to_string(dir.join("draft_content.json")).unwrap();

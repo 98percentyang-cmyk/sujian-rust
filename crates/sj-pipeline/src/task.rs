@@ -838,13 +838,38 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
 // ---- P2.5 片段归类（原版 QuChongJianYing.RunAnalysisAsync）
         // 把逐条字幕按语义合并成「片段」并标类型；片段间隔 >1.5s 补 hua 画面段 →
         // 片段表连续覆盖整条视频，每段画面 ↔ 每段文案 ↔ 每段配音 一一对应（原版的数据模型）。
+        // 原版开头先查 VideoDatabase.GetGaixieAnalysis(videoPath) 缓存，命中就直接复用归类结果。
         let mut clips: Vec<crate::clips::Clip> = Vec::new();
         if !asr_segs.is_empty() {
             ctx.stage("P2.5 片段归类", 0.0);
             ctx.check()?;
             let t = Instant::now();
-            let model = job.model_for("rewrite_analysis").unwrap_or_else(|| ctx.cfg.llm_model.clone());
-            let (cs, cnote, ai_ok) = crate::clips::classify_clips(ctx.cfg, &model, &asr_segs).await;
+            let cached = crate::asr_rec::read_gaixie_cache(input);
+            let (cs, cnote, ai_ok, fresh) = if let Some(segs) = cached {
+                use crate::clips::ClipKind;
+                let cs: Vec<crate::clips::Clip> = segs
+                    .into_iter()
+                    .map(|(sta, end, kind, orig)| crate::clips::Clip {
+                        sta,
+                        end,
+                        kind: match kind.as_str() {
+                            "srt" => ClipKind::Dialogue,
+                            "hua" => ClipKind::Picture,
+                            _ => ClipKind::Narration,
+                        },
+                        orig,
+                        text: String::new(),
+                        audio: None,
+                        audio_dur: 0.0,
+                    })
+                    .collect();
+                let n = cs.len();
+                (cs, format!("缓存命中（原版 VideoDatabase.GetGaixieAnalysis）：{n} 段，跳过归类模型"), true, false)
+            } else {
+                let model = job.model_for("rewrite_analysis").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                let (cs, cn, ok) = crate::clips::classify_clips(ctx.cfg, &model, &asr_segs).await;
+                (cs, cn, ok, true)
+            };
             if ai_ok {
                 ctx.log("INFO", &format!("片段归类：{cnote}"));
             } else {
@@ -852,19 +877,28 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             }
             clips = cs;
             timed("P2.5 片段归类", t, &cnote);
-            // 原版 RunAnalysisAsync 落盘 gaixie_video.json（批量页「另存改写 JSON」查看）
+            // 原版 RunAnalysisAsync 落盘 gaixie_video.json（批量页「另存改写 JSON」查看）+ 写归类缓存
             if !clips.is_empty() {
-                let gj = work.join("gaixie_video.json");
                 let segs: Vec<(f64, f64, String, String)> = clips
                     .iter()
                     .map(|c| (c.sta, c.end, c.kind.as_str().to_string(), c.orig.clone()))
                     .collect();
+                let gj = work.join("gaixie_video.json");
                 match crate::asr_rec::write_gaixie_json(&gj, &segs) {
                     Ok(()) => {
                         gaixie_json_out = gj.to_string_lossy().to_string();
                         ctx.log("INFO", &format!("改写分析 JSON 已保存：{}", gj.display()));
                     }
                     Err(e) => ctx.log("WARN", &format!("改写分析 JSON 保存失败：{e:#}")),
+                }
+                if fresh && ai_ok {
+                    if let Some(cp) = crate::asr_rec::write_gaixie_cache(input, &segs) {
+                        ctx.log("INFO", &format!("归类缓存已保存（原版 VideoDatabase.SaveGaixieAnalysis）：{}", cp.display()));
+                    }
+                }
+                // 归类 AI 失败走贪心兜底时不写缓存（原版失败会抛异常不落盘，避免把兜底结果永久缓存）
+                if fresh && !ai_ok {
+                    ctx.log("WARN", "片段归类为兜底结果（AI 失败），本次不写归类缓存");
                 }
             }
         }
@@ -1348,7 +1382,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         }
         timed("P4 配音", t, &note4);
 
-        // ---- BGM（原版剪映版：JianyingCfg.UseBgm + BgmVolumeDb，曲库 = 原版 BaseData\JyBag\Bgm）
+        // ---- BGM（原版剪映版 ExportJianyingNewAsync：UseBgm 且曲库非空时，
+        //      BgmIndex > 0 取曲库第 BgmIndex 首（1 基，越界则无 BGM）；BgmIndex == 0 走 AI 匹配 MatchBgmAsync）
         if jy_like {
             if job.jianying.use_bgm {
                 let dir = if !ctx.cfg.bgm_dir.trim().is_empty() {
@@ -1358,12 +1393,50 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 } else {
                     String::new()
                 };
-                match pick_bgm_dir(&dir, job.jianying.bgm_index) {
-                    Some(b) => {
-                        ctx.log("INFO", &format!("BGM：{}（原版曲库，音量 {:.1} dB）", b.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), job.jianying.bgm_volume_db));
+                let bgms = list_bgm_dir(&dir);
+                if bgms.is_empty() {
+                    ctx.log("WARN", &format!("BGM 未找到：曲库目录 [{}] 里没有可用 mp3（已按原版静音处理）", dir));
+                } else if job.jianying.bgm_index > 0 {
+                    let idx = (job.jianying.bgm_index as usize) - 1;
+                    if idx < bgms.len() {
+                        let b = bgms[idx].path.clone();
+                        ctx.log(
+                            "INFO",
+                            &format!(
+                                "BGM：{}（原版曲库指定第 {} 首，音量 {:.1} dB）",
+                                b.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                                job.jianying.bgm_index,
+                                job.jianying.bgm_volume_db
+                            ),
+                        );
                         bgm_path = Some(b);
+                    } else {
+                        ctx.log("WARN", &format!("BGM 指定序号 {} 超出曲库 {} 首，本次无 BGM（原版同逻辑）", job.jianying.bgm_index, bgms.len()));
                     }
-                    None => ctx.log("WARN", &format!("BGM 未找到：曲库目录 [{}] 里没有可用 mp3（已按原版静音处理）", dir)),
+                } else {
+                    let lines = narr_lines(&clips);
+                    let slot = job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                    match match_bgm_llm_lines(ctx.cfg, &slot, &lines, &bgms).await {
+                        Ok(Some(b)) => {
+                            ctx.log(
+                                "INFO",
+                                &format!(
+                                    "BGM（AI 匹配）：{}（音量 {:.1} dB）",
+                                    b.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                                    job.jianying.bgm_volume_db
+                                ),
+                            );
+                            bgm_path = Some(b);
+                        }
+                        Ok(None) => {
+                            ctx.log("WARN", "BGM AI 匹配失败，按原版回退曲库第一首");
+                            bgm_path = bgms.first().map(|b| b.path.clone());
+                        }
+                        Err(e) => {
+                            ctx.log("WARN", &format!("BGM AI 匹配失败（{e:#}），按原版回退曲库第一首"));
+                            bgm_path = bgms.first().map(|b| b.path.clone());
+                        }
+                    }
                 }
             }
         } else if task.use_bgm {
@@ -1961,7 +2034,19 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 PathBuf::from(job.jianying.jianying_dir.trim())
             };
             let prefix = if job.profile.contains("jianying") { "QuChongJianYing" } else { "QuChongZhiChu" };
-            let dname = format!("{}_{}_{}", prefix, stem, sj_core::timestamp());
+            // 原版 FinalizeAndExportAsync：勾了自动标题 → 草稿名 = CleanFileName(AI 标题)；
+            // 否则草稿名 = BuildDefaultDraftName() + "_" + yyyyMMdd_HHmmss
+            let dname = if task.auto_title && !title.trim().is_empty() {
+                jy_clean_file_name(&title)
+            } else {
+                let base = jy_clean_file_name(&stem);
+                let base = if base.is_empty() { "video".to_string() } else { base };
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                format!("{}_{}_{}", prefix, base, format!("{:06x}", nanos & 0xFF_FFFF))
+            };
             let (bgm_arg, bgm_dur) = match bgm_path.as_deref() {
                 Some(b) => match sj_media::probe(&ctx.tools.ffprobe, b) {
                     Ok(i) if i.duration > 0.0 => (Some(b), i.duration),
@@ -1978,16 +2063,115 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                 height: info.height,
                 duration: info.duration,
             };
+            // 原版 ExportJianyingNewAsync：`if (cfg.UseKeyword && cfg.UsePackaging) exportConfig.Keywords =
+            // await ExtractKeywordsAsync(pipeiPath)` —— 走 AI 关键词提取（模型槽位 SearchAudio），
+            // 失败/空与原版一致 = 关键词清空（草稿不做关键词高亮）；未开包装则沿用设置里手填的关键词。
+            let mut jy_cfg = job.jianying.clone();
+            if jy_cfg.use_keyword && jy_cfg.use_packaging {
+                let lines: Vec<(usize, String, f64)> = draft_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
+                    .take(30)
+                    .map(|(i, it)| (i, it.text.trim().to_string(), 0.0))
+                    .collect();
+                let slot = job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                match extract_keywords_llm_lines(ctx.cfg, &slot, &lines).await {
+                    Ok(k) if !k.is_empty() => {
+                        ctx.log("INFO", &format!("AI 关键词 {} 个：{}", k.len(), k.join(" / ")));
+                        jy_cfg.keywords = k;
+                    }
+                    Ok(_) => {
+                        ctx.log("INFO", "AI 关键词提取返回空，草稿不做关键词高亮（原版同逻辑）");
+                        jy_cfg.keywords = Vec::new();
+                    }
+                    Err(e) => {
+                        ctx.log("WARN", &format!("AI 关键词提取失败，草稿不做关键词高亮（原版同逻辑）：{e:#}"));
+                        jy_cfg.keywords = Vec::new();
+                    }
+                }
+            }
+            // 原版 ExportJianyingNewAsync → JianyingExportHelper.MatchHuaziFromConfigAsync：
+            // UseHuazi 且启用包装时用 AI 匹配花字（模板 tanchuhuazi.json + 字体 font.json）
+            let bag_path = ctx.cfg.base_data_dir().map(|d| d.join("JyBag"));
+            let bag_ref: Option<&Path> = bag_path.as_deref().filter(|p| p.is_dir());
+            let mut jy_huazi: Vec<crate::huazi::HuaziMatched> = Vec::new();
+            if jy_cfg.use_huazi && jy_cfg.use_packaging {
+                match bag_ref {
+                    Some(bag) => {
+                        let templates = crate::huazi::load_templates(bag);
+                        if templates.is_empty() {
+                            ctx.log("WARN", &format!("弹出花字：资源包 [{}] 里没有可用模板（tanchuhuazi.json），跳过花字", bag.display()));
+                        } else {
+                            let fonts = crate::huazi::load_font_items(bag);
+                            let slot = job.model_for("search_bg").unwrap_or_else(|| ctx.cfg.llm_model.clone());
+                            match crate::huazi::match_huazi_jianying(
+                                ctx.cfg,
+                                &slot,
+                                &draft_items,
+                                &templates,
+                                &fonts,
+                                bag,
+                                jy_cfg.huazi_font_index as i32,
+                                jy_cfg.huazi_time_index as i32,
+                                jy_cfg.end_padding_ms as i32,
+                            )
+                            .await
+                            {
+                                Ok(items) => {
+                                    ctx.log(
+                                        "INFO",
+                                        &format!(
+                                            "弹出花字 {} 个（剪映草稿花字+音效轨 · 字体选择 {} · 时间范围 {}）",
+                                            items.len(),
+                                            jy_cfg.huazi_font_index,
+                                            jy_cfg.huazi_time_index
+                                        ),
+                                    );
+                                    jy_huazi = items;
+                                }
+                                Err(e) => ctx.log("WARN", &format!("弹出花字匹配失败：{e:#}")),
+                            }
+                        }
+                    }
+                    None => ctx.log("WARN", "弹出花字：未找到资源包目录（BaseData/JyBag），跳过花字"),
+                }
+            }
+            // 原版 AutoCoverCheckBox：自动封面 → GenerateCoverVideoAsync（AI 封面 → 首帧底图 → cover.mp4）
+            // 生成的封面视频由草稿主视频轨最前面一段播放（ExportJianYing 的 coverVideoPath）
+            let mut cover_video_path: Option<PathBuf> = None;
+            let mut cover_video_dur = 0.0f64;
+            if task.auto_cover {
+                let tc = Instant::now();
+                let title_for_cover = if title.trim().is_empty() { stem.clone() } else { title.clone() };
+                match make_jianying_cover_video(ctx, task, input, &title_for_cover, info.width, info.height, &work, &stem).await {
+                    Ok(p) => {
+                        let d = sj_media::probe(&ctx.tools.ffprobe, &p).map(|i| i.duration).unwrap_or(0.0);
+                        ctx.log(
+                            "INFO",
+                            &format!("剪映版封面视频已生成：{}（{:.2}s · {:.1}s）", p.display(), d, tc.elapsed().as_secs_f32()),
+                        );
+                        cover_video_path = Some(p);
+                        cover_video_dur = d;
+                    }
+                    Err(e) => ctx.log("WARN", &format!("封面视频生成失败/被跳过：{e:#}")),
+                }
+            }
             let req = crate::jianying_draft::DraftReq {
                 root: &root,
                 name: &dname,
-                cfg: &job.jianying,
+                cfg: &jy_cfg,
                 items: &draft_items,
                 video: &dv,
                 bgm: bgm_arg,
                 bgm_dur,
                 cover_jpg: None,
                 ffmpeg: &ctx.tools.ffmpeg,
+                ffprobe: &ctx.tools.ffprobe,
+                bag: bag_ref,
+                huazi: &jy_huazi,
+                cover_video: cover_video_path.as_deref(),
+                cover_dur: cover_video_dur,
             };
             match crate::jianying_draft::export(&req) {
                 Ok(p) => {
@@ -2120,22 +2304,34 @@ fn clean_json(raw: &str) -> String {
     }
 }
 
+/// (id, text, 时长s) —— 原版 pipei 列表里参与 AI 关键词/BGM 的解说行
+fn narr_lines(clips: &[crate::clips::Clip]) -> Vec<(usize, String, f64)> {
+    clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.dubbed() && !c.text.trim().is_empty())
+        .map(|(i, c)| (i, c.text.trim().to_string(), c.dur()))
+        .collect()
+}
+
 /// 原版 JianyingExportHelper.ExtractKeywordsAsync（模型槽位 SearchAudio → Rust `search_bg`）
 async fn extract_keywords_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direct::DirectItem]) -> Result<Vec<String>> {
-    let narr: Vec<(usize, &str)> = items
+    let lines: Vec<(usize, String, f64)> = items
         .iter()
         .enumerate()
         .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
         .take(30)
-        .map(|(i, it)| (i, it.text.trim()))
+        .map(|(i, it)| (i, it.text.trim().to_string(), it.audio_dur))
         .collect();
+    extract_keywords_llm_lines(cfg, model, &lines).await
+}
+
+async fn extract_keywords_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)]) -> Result<Vec<String>> {
+    let narr: Vec<&(usize, String, f64)> = lines.iter().filter(|(_, t, _)| !t.trim().is_empty()).take(30).collect();
     if narr.is_empty() {
         return Ok(Vec::new());
     }
-    let arr: Vec<serde_json::Value> = narr
-        .iter()
-        .map(|(i, t)| serde_json::json!({"id": i, "text": t}))
-        .collect();
+    let arr: Vec<serde_json::Value> = narr.iter().map(|(i, t, _)| serde_json::json!({"id": i, "text": t.trim()})).collect();
     let script_json = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
     let prompt = "你是一个关键词提取工具。从以下解说字幕中识别出关键词（重要的名词、人名、地名、专业术语、数字、关键动作等）。\n提取规则:\n1. 关键词应该是字幕中具有高信息价值的词或短语\n2. 每段字幕提取0-3个关键词\n3. 重复出现的关键词只保留一个\n4. 返回格式为JSON数组: [\"关键词1\", \"关键词2\", ...]\n5. 只返回JSON数组，不要任何其它内容。\n\n解说字幕数据：\n".to_string() + &script_json;
     let o = sj_ai::ChatOpts {
@@ -2182,17 +2378,27 @@ fn list_bgm_dir(dir: &str) -> Vec<BgmEntry> {
 
 /// 原版 JianyingExportHelper.MatchBgmAsync（模型槽位 SearchAudio → Rust `search_bg`）
 async fn match_bgm_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direct::DirectItem], bgms: &[BgmEntry]) -> Result<Option<PathBuf>> {
+    let lines: Vec<(usize, String, f64)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.kind == "narration" && !it.text.trim().is_empty())
+        .map(|(i, it)| (i, it.text.trim().to_string(), it.audio_dur))
+        .collect();
+    match_bgm_llm_lines(cfg, model, &lines, bgms).await
+}
+
+async fn match_bgm_llm_lines(cfg: &sj_core::Config, model: &str, lines: &[(usize, String, f64)], bgms: &[BgmEntry]) -> Result<Option<PathBuf>> {
     let mut accumulated = 0.0f64;
     let mut selected: Vec<serde_json::Value> = Vec::new();
-    for (i, it) in items.iter().enumerate() {
-        if it.kind != "narration" || it.text.trim().is_empty() {
+    for (i, text, dur) in lines {
+        if text.trim().is_empty() {
             continue;
         }
         if accumulated >= 60.0 {
             break;
         }
-        selected.push(serde_json::json!({"id": i, "text": it.text.trim()}));
-        accumulated += it.audio_dur;
+        selected.push(serde_json::json!({"id": i, "text": text.trim()}));
+        accumulated += *dur;
     }
     let script_json = serde_json::to_string(&selected).unwrap_or_else(|_| "[]".into());
     let bgm_json = serde_json::to_string(&bgms.iter().map(|b| serde_json::json!({"bgm_id": b.id, "type": b.kind, "name": b.name})).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
@@ -2206,8 +2412,7 @@ async fn match_bgm_llm(cfg: &sj_core::Config, model: &str, items: &[crate::direc
         temperature: 0.2,
     };
     let raw = sj_ai::chat(&o).await?;
-    let c = clean_json(&raw);
-    let v: serde_json::Value = serde_json::from_str(&c)?;
+    let v: serde_json::Value = serde_json::from_str(&clean_json(&raw))?;
     let id = v.get("bgm_id").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
     if let Some(b) = bgms.iter().find(|b| b.id == id) {
         return Ok(Some(b.path.clone()));
@@ -2236,6 +2441,215 @@ fn pick_bgm_dir(dir: &str, bgm_index: u32) -> Option<PathBuf> {
     Some(list[idx].clone())
 }
 
+
+// ---------------------------------------------------------------- 剪映版封面视频（原版 QuChongJianYing.GenerateCoverVideoAsync）
+
+/// 原版 `CleanFileName`：去 `#话题`、去空白（含全角空格）、去文件名非法字符、去控制符
+fn jy_clean_file_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in name.chars() {
+        if c == '#' {
+            in_tag = true;
+            continue;
+        }
+        if in_tag {
+            if c.is_whitespace() {
+                in_tag = false;
+            }
+            continue;
+        }
+        if c.is_whitespace() || c == '\u{3000}' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 原版 `StripPunctuation`：去掉标点/空白，再去掉引号括号
+fn jy_strip_punctuation(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let drop_first = matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':' | '…' | '~' | '～')
+            || c.is_whitespace()
+            || c == '\u{3000}';
+        if drop_first {
+            continue;
+        }
+        out.push(c);
+    }
+    out.chars()
+        .filter(|c| !matches!(c, '“' | '”' | '‘' | '’' | '"' | '\'' | '《' | '》' | '【' | '】' | '（' | '）' | '(' | ')' | '[' | ']'))
+        .collect()
+}
+
+/// 原版 `TextVisualLength`：ASCII 非空白 0.55 / ASCII 空白 0.2 / 非 ASCII 1.0
+fn jy_text_visual_length(text: &str) -> f64 {
+    let mut n = 0.0f64;
+    for c in text.chars() {
+        if (c as u32) <= 0x7f {
+            n += if c.is_whitespace() { 0.2 } else { 0.55 };
+        } else {
+            n += 1.0;
+        }
+    }
+    n
+}
+
+/// 原版 `ApplyLetterSpacing`：非空白字符之间插 U+2009（thin space）
+fn jy_apply_letter_spacing(text: &str) -> String {
+    let mut sb = String::new();
+    let mut prev_visible = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            sb.push(c);
+            prev_visible = false;
+            continue;
+        }
+        if prev_visible {
+            sb.push('\u{2009}');
+        }
+        sb.push(c);
+        prev_visible = true;
+    }
+    sb
+}
+
+/// 原版 `BuildCoverDrawText`：首帧底图封面上的标题 drawtext（白字黑边、微软雅黑、字间距、偏上居中偏左）
+fn jy_build_cover_draw_text(title: &str, w: u32, h: u32, work: &Path) -> String {
+    let text = jy_strip_punctuation(title);
+    if text.is_empty() {
+        return String::new();
+    }
+    let wf = w as f64;
+    let hf = h as f64;
+    let num = ((wf * 0.05) as i64).max(24) as f64;
+    let visible = text.chars().filter(|c| !c.is_whitespace()).count() as f64;
+    let mut visual = jy_text_visual_length(&text) + (visible - 1.0).max(0.0) * 0.2;
+    if visual < 1.0 {
+        visual = 1.0;
+    }
+    let mut fs = ((wf - 2.0 * num) / visual).round() as i64;
+    fs = fs.clamp(28, 220);
+    let mut y = (hf - fs as f64 * 1.35) / 2.0 - hf * 0.04;
+    if y < 0.0 {
+        y = 0.0;
+    }
+    let contents = jy_apply_letter_spacing(&text);
+    let tf = work.join("cover_title.txt");
+    if tokio_block_write(&tf, &contents).is_err() {
+        return String::new();
+    }
+    let arg = tf.to_string_lossy().replace('\\', "/").replace(':', "\\:");
+    let font_file = "C:/Windows/Fonts/msyh.ttc".replace(':', "\\:");
+    format!(
+        "drawtext=fontfile='{}':textfile='{}':fontsize={}:fontcolor=0xFFFFFF:borderw={}:bordercolor=0x000000:x={}:y={}",
+        font_file,
+        arg,
+        fs,
+        (fs / 16).max(2),
+        num as i64,
+        y.round() as i64
+    )
+}
+
+fn tokio_block_write(p: &Path, s: &str) -> std::io::Result<()> {
+    std::fs::write(p, s.as_bytes())
+}
+
+/// 原版 `GenerateCoverFromFrameAsync`：首帧按视频尺寸 scale+pad，再叠标题
+async fn jy_cover_from_frame(ffmpeg: &Path, video: &Path, title: &str, w: u32, h: u32, work: &Path) -> Result<PathBuf> {
+    let cover = work.join("cover.jpg");
+    let mut vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    );
+    let draw = jy_build_cover_draw_text(title, w, h, work);
+    if !draw.is_empty() {
+        vf = format!("{vf},{draw}");
+    }
+    let args: Vec<String> = vec![
+        "-y".into(),
+        "-i".into(),
+        video.to_string_lossy().to_string(),
+        "-vf".into(),
+        vf,
+        "-frames:v".into(),
+        "1".into(),
+        "-q:v".into(),
+        "2".into(),
+        cover.to_string_lossy().to_string(),
+    ];
+    sj_media::run_ffmpeg(ffmpeg, &args, 1.0, |_| {}).await.context("首帧底图封面生成失败")?;
+    Ok(cover)
+}
+
+/// 原版 `ConvertCoverToVideoAsync`：静态封面 → 30fps 单帧 cover.mp4
+async fn jy_cover_to_video(ffmpeg: &Path, cover_jpg: &Path, w: u32, h: u32, work: &Path) -> Result<PathBuf> {
+    let out = work.join("cover.mp4");
+    let vf = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
+    let args: Vec<String> = vec![
+        "-y".into(),
+        "-loop".into(),
+        "1".into(),
+        "-i".into(),
+        cover_jpg.to_string_lossy().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-r".into(),
+        "30".into(),
+        "-vf".into(),
+        vf,
+        "-c:v".into(),
+        "libx264".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-an".into(),
+        out.to_string_lossy().to_string(),
+    ];
+    sj_media::run_ffmpeg(ffmpeg, &args, 1.0, |_| {}).await.context("生成封面视频失败")?;
+    Ok(out)
+}
+
+/// 原版 `GenerateCoverVideoAsync`：AI 封面（首帧参考/仅标题）→ 失败回退首帧底图 → 转 cover.mp4
+#[allow(clippy::too_many_arguments)]
+async fn make_jianying_cover_video(
+    ctx: &Ctx2<'_>,
+    task: &sj_core::TaskSettings,
+    input: &Path,
+    title: &str,
+    w: u32,
+    h: u32,
+    work: &Path,
+    stem: &str,
+) -> Result<PathBuf> {
+    let (cw, ch) = (if w % 2 != 0 { w + 1 } else { w }.max(2), if h % 2 != 0 { h + 1 } else { h }.max(2));
+    let ratio = if cw >= ch { "16:9" } else { "9:16" };
+    let mut cover_jpg: Option<PathBuf> = None;
+    if task.cover_title_only_ai || task.cover_ai {
+        let use_ref = task.cover_ai && !task.cover_title_only_ai;
+        let frame = work.join("jy_cover_frame.jpg");
+        let frame_ok = sj_media::extract_frame(&ctx.tools.ffmpeg, input, 1.0, &frame).await.is_ok();
+        let mut tmp_covers: Vec<String> = Vec::new();
+        let ai_dir = work.join("jy_cover_ai");
+        let _ = std::fs::create_dir_all(&ai_dir);
+        match ai_make_covers(ctx, "", title, &frame, frame_ok, use_ref, &[ratio.to_string()], &ai_dir, "jycover", &mut tmp_covers).await {
+            Ok(_) => {
+                if let Some(p) = tmp_covers.first() {
+                    cover_jpg = Some(PathBuf::from(p));
+                    ctx.log("INFO", "剪映版封面：AI 封面已生成");
+                }
+            }
+            Err(e) => ctx.log("WARN", &format!("剪映版 AI 封面失败，回退首帧底图：{e}")),
+        }
+    }
+    let cover = match cover_jpg {
+        Some(p) if p.is_file() => p,
+        _ => jy_cover_from_frame(&ctx.tools.ffmpeg, input, title, cw, ch, work).await?,
+    };
+    let _ = stem;
+    jy_cover_to_video(&ctx.tools.ffmpeg, &cover, cw, ch, work).await
+}
 
 /// AI 封面：文案模型出「文案包」→ 生图模型出 9:16 与 16:9 两张带设计的封面。
 /// 返回文案包主标题（可能为空），供标题为空时回填。

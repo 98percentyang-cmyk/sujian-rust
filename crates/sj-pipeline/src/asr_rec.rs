@@ -78,7 +78,7 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 /// 缓存键 = 视频路径 + 文件大小 + 修改时间（换文件/改文件自动失效）
-pub fn cache_path(video: &Path) -> PathBuf {
+fn video_key(video: &Path) -> String {
     let meta = std::fs::metadata(video).ok();
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime = meta
@@ -87,8 +87,11 @@ pub fn cache_path(video: &Path) -> PathBuf {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key = format!("{}|{}|{}", video.to_string_lossy().to_lowercase(), len, mtime);
-    sj_core::data_dir().join("srt_cache").join(format!("{:016x}.json", fnv1a(&key)))
+    format!("{}|{}|{}", video.to_string_lossy().to_lowercase(), len, mtime)
+}
+
+pub fn cache_path(video: &Path) -> PathBuf {
+    sj_core::data_dir().join("srt_cache").join(format!("{:016x}.json", fnv1a(&video_key(video))))
 }
 
 pub fn read_cache(video: &Path) -> Option<Vec<Segment>> {
@@ -142,6 +145,40 @@ pub fn write_gaixie_json(path: &Path, segs: &[(f64, f64, String, String)]) -> Re
     }
     std::fs::write(path, serde_json::to_string_pretty(&items)?)
         .with_context(|| format!("写改写分析 JSON 失败：{}", path.display()))
+}
+
+// ---------------------------------------------------------------- 片段归类缓存（原版 VideoDatabase.GetGaixieAnalysis / SaveGaixieAnalysis）
+
+/// 原版 `VideoDatabase` 按视频路径缓存 `gaixie` 归类结果；这里键 = 路径 + 大小 + mtime
+fn gaixie_cache_path(video: &Path) -> PathBuf {
+    sj_core::data_dir().join("gaixie_cache").join(format!("{:016x}.json", fnv1a(&video_key(video))))
+}
+
+/// 原版 `RunAnalysisAsync` 开头的命中逻辑：`GetGaixieAnalysis(videoPath)` → 反序列化非空即直接复用
+/// （原版只按路径缓存；这里换文件/改文件会自动失效）
+pub fn read_gaixie_cache(video: &Path) -> Option<Vec<(f64, f64, String, String)>> {
+    let p = gaixie_cache_path(video);
+    if !p.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&p).ok()?;
+    let items: Vec<GaixieItem> = serde_json::from_str(&raw).ok()?;
+    let out: Vec<(f64, f64, String, String)> = items.into_iter().map(|it| (it.sta, it.end, it.kind, it.content)).collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 原版 `VideoDatabase.SaveGaixieAnalysis(videoPath, json)`：归类完成后覆盖保存
+pub fn write_gaixie_cache(video: &Path, segs: &[(f64, f64, String, String)]) -> Option<PathBuf> {
+    if segs.is_empty() {
+        return None;
+    }
+    let p = gaixie_cache_path(video);
+    write_gaixie_json(&p, segs).ok()?;
+    Some(p)
 }
 
 // ---------------------------------------------------------------- 识别入口
@@ -271,6 +308,25 @@ mod tests {
         let back = read_srt_json(&p).unwrap();
         assert!((back[0].start - 0.042).abs() < 1e-9);
         assert!((back[0].end - 1.236).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gaixie_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sj_gx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = dir.join("v.mp4");
+        std::fs::write(&v, b"x").unwrap();
+        let segs = vec![
+            (0.0, 2.5, "narration".to_string(), "你好".to_string()),
+            (2.5, 4.0, "srt".to_string(), "对话".to_string()),
+        ];
+        let p = write_gaixie_cache(&v, &segs).unwrap();
+        let back = read_gaixie_cache(&v).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[1].2, "srt");
+        assert_eq!(back[1].3, "对话");
+        let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
