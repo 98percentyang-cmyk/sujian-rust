@@ -2333,7 +2333,9 @@ function pickFileInto(targetId, multi, accept, key = null) {
 }
 function pickDir(targetId, taskKey, jyKey = null) {
   folderMode = false;
-  showBrowser(prevDir || '', false, true, targetId, taskKey, jyKey);
+  // 目录选择：必须把 targetId 带进 pickerMode，否则 choosePath 会当成"选了一个视频文件"
+  pickerMode = { multi: false, kind: 'video', cb: null, target: targetId, key: taskKey, jyKey };
+  showBrowser(prevDir || '', false, true);
 }
 
 // 批量页：选一个文件夹，把里面（含子目录）的视频一次性加入列表
@@ -2440,6 +2442,7 @@ function choosePath(p, multi) {
     const el = document.getElementById(pickerMode.target);
     if (el) el.value = p;
     if (pickerMode.key) onTask(pickerMode.key, p);
+    if (pickerMode.jyKey) onJy({ [pickerMode.jyKey]: p });
     closeAnyPicker();
     return;
   }
@@ -2655,8 +2658,8 @@ function syncFileStatus() {
 function useTool(kind, name) {
   if (kind === 'jyexport') jyReset();
   const need = {
-    text: { input: true, hint: '选择视频，自动抽音识别 → 导出 TXT' },
-    sub: { input: true, hint: '选择视频，识别后生成 SRT + TXT' },
+    text: { links: true, dir: true, hint: '每个视频链接一行（按回车区分），逐个提交云端提取文案，保存为 文案_n.txt' },
+    sub: { multi: true, hint: '导入 mp3 / mp4，批量识别语音 → 在源文件旁生成 TXT 文本或 SRT 字幕（选了火山就走火山，否则本机模型）' },
     triple: { input: true, image: true, hint: '选择一张 16:9 封面图' },
     qual: { input: true, hint: '选择视频，按 2 倍超分增强画质' },
     wm: { input: true, hint: '选择视频并给出水印区域（像素）' },
@@ -2685,7 +2688,7 @@ function useTool(kind, name) {
       这个功能依赖外部服务，当前版本未接入：<br>
       · 「批量提取无水印视频」需要解析分享链接的第三方接口（原版走厂商云端）<br>
       · 「短剧生成开头 / 短剧 AI 对话」需要大模型多轮对话 + 分镜规划<br><br>
-      已实现并可用的同类能力：提取文案、提取字幕、合并短剧、三联图、画质增强、去水印、文案改写、生成标题、字幕分行。<br>
+      已实现并可用的同类能力：提取文案、提取字幕、合并短剧、三联图、画质增强、去水印、文案改写、生成标题、字幕分行、短剧批量解析。<br>
       配置好 API Key（首页算力AIKey）后，「文案改写 / 生成标题」即可直接用。
     </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
     return;
@@ -2700,6 +2703,12 @@ function useTool(kind, name) {
       </div>
       <div id="multiList" class="hint"></div>${need.multi ? `<div class="hint" style="margin-top:4px"><span class="link" onclick="clearToolFiles()">清空已选</span></div>` : ''}` : ''}
     ${need.text ? `<textarea class="input" id="toolText" style="width:100%;height:180px" placeholder="在这里粘贴文本"></textarea>` : ''}
+    ${need.links ? `<textarea class="input" id="toolLinks" style="width:100%;height:120px" placeholder="每个视频链接一行（按回车区分）"></textarea>` : ''}
+    ${kind === 'sub' ? `<div class="row" style="margin-top:6px;gap:10px">
+        <label class="k">格式</label>
+        <select class="input" id="subFmt" style="width:110px"><option value="txt">TXT 文本</option><option value="srt">SRT 字幕</option></select>
+        <label class="k"><input type="checkbox" id="subLine" checked> 每条换行</label>
+      </div>` : ''}
     ${need.dirs ? `
       <div class="row"><label class="k">文件夹</label>
         <button class="btn ghost" onclick="toolPickDirs()">添加文件夹</button>
@@ -3070,13 +3079,38 @@ async function runTool(kind) {
   if (kind === 'rewrite' || kind === 'title') body.mode = $('#toolMode') ? $('#toolMode').value : 'simple';
   if (kind === 'split_lines') body.max_chars = ($('#splitChars') ? +$('#splitChars').value : 0) || S.settings.jianying.sub_max_chars;
   if (kind === 'merge') body.inputs = toolFiles.length ? toolFiles : (path ? [path] : []);
-  if (kind === 'text' || kind === 'sub') {
-    const r = await api('/api/asr', { path });
+  // 批量提取视频文案（原版 ToolsTextExtract：链接 → 云端提取 → 文案_n.txt）
+  if (kind === 'text') {
+    const links = ($('#toolLinks') ? $('#toolLinks').value : '').trim();
+    if (!links) { out.innerHTML = '<span class="hint red">请先输入视频链接</span>'; return; }
+    out.innerHTML = '<span class="hint">正在提交并等待提取…</span>';
+    const r = await api('/api/tool', {
+      tool: 'text_extract', links,
+      save_dir: $('#toolDir') ? $('#toolDir').value.trim() : ''
+    });
     if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
-    out.innerHTML = `<div class="hint green">识别完成（${r.segments.length} 段）</div>
-      <textarea class="input" style="width:100%;height:150px;margin-top:8px">${esc(r.text)}</textarea>
-      <div class="row"><span class="link" onclick="window.open('${r.srt_url}')">下载 SRT</span>
-      <span class="link" onclick="window.open('${r.txt_url}')">下载 TXT</span></div>`;
+    const rows = (r.items || []).map(it => it.ok
+      ? `<div class="hint">${esc(it.link)}：${esc(it.status)} <span class="link" onclick="openPath('${esc(it.saved)}')">打开</span></div>
+         <textarea class="input" style="width:100%;height:90px;margin:4px 0 8px">${esc(it.content || '')}</textarea>`
+      : `<div class="hint red">${esc(it.link)}：${esc(it.status)}</div>`).join('');
+    out.innerHTML = `<div class="hint green">提取完成！成功 ${r.success} 个，失败 ${r.failed} 个，共 ${r.total} 个</div>${rows}`;
+    return;
+  }
+
+  // 批量提取音频文案（原版 ToolsAudioToTxt：本机/火山识别 → 源文件旁 txt/srt）
+  if (kind === 'sub') {
+    if (!toolFiles.length) { out.innerHTML = '<span class="hint red">请先导入音频文件</span>'; return; }
+    out.innerHTML = '<span class="hint">正在批量识别（每个文件几十秒到几分钟）…</span>';
+    const r = await api('/api/tool', {
+      tool: 'audio_to_txt', files: toolFiles,
+      format: $('#subFmt') ? $('#subFmt').value : 'txt',
+      line_break: !!($('#subLine') && $('#subLine').checked)
+    });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const rows = (r.items || []).map(it => it.ok
+      ? `<div class="hint">${esc(it.name)}：${it.segments} 段 · ${esc(it.engine)} · <span class="link" onclick="openPath('${esc(it.saved)}')">打开</span></div>`
+      : `<div class="hint red">${esc(it.name)}：${esc(it.status)}</div>`).join('');
+    out.innerHTML = `<div class="hint green">批量识别完成！成功 ${r.success} 个，失败 ${r.failed} 个</div>${rows}`;
     return;
   }
   const r = await api('/api/tool', body);

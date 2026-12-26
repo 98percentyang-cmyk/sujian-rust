@@ -2336,6 +2336,113 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 "items": items,
             }))
         }
+        "text_extract" => {
+            // 批量提取视频文案（原版 ToolsTextExtract）：提交→轮询→保存 文案_n.txt
+            let links = sj_pipeline::text_tools::split_links(&body.get("links").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            if links.is_empty() {
+                return Json(json!({"ok": false, "error": "请先输入视频链接。"}));
+            }
+            if s.api_key.trim().is_empty() {
+                return Json(json!({"ok": false, "error": "请先配置 AI Key。"}));
+            }
+            let save_dir = body
+                .get("save_dir")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if save_dir.is_empty() {
+                return Json(json!({"ok": false, "error": "请先选择保存目录。"}));
+            }
+            let dir = PathBuf::from(&save_dir);
+            if !dir.exists() && std::fs::create_dir_all(&dir).is_err() {
+                return Json(json!({"ok": false, "error": "保存目录不存在且无法创建，请重新选择。"}));
+            }
+            let mut items: Vec<Value> = Vec::new();
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            for (i, link) in links.iter().enumerate() {
+                match sj_pipeline::text_tools::run_link(i + 1, link, &s.api_key, &dir).await {
+                    Ok((item, content)) => {
+                        ok_n += 1;
+                        let text = sj_pipeline::text_tools::display_content(&content);
+                        items.push(json!({
+                            "index": item.index, "link": item.link, "ok": true,
+                            "status": item.status, "saved": item.saved, "content": text,
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({"index": i + 1, "link": link, "ok": false, "status": format!("失败：{e:#}")}));
+                    }
+                }
+            }
+            Json(json!({"ok": true, "total": links.len(), "success": ok_n, "failed": fail_n, "items": items}))
+        }
+        "audio_to_txt" => {
+            // 批量提取音频文案（原版 ToolsAudioToTxt）：本机 Whisper / 火山 ASR → 源文件旁 txt/srt
+            let files: Vec<PathBuf> = str_list(&body, "files")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if files.is_empty() {
+                return Json(json!({"ok": false, "error": "请先导入音频文件。"}));
+            }
+            let opts = sj_pipeline::text_tools::AudioToTxtOpts {
+                format: body.get("format").and_then(|v| v.as_str()).unwrap_or("txt").to_string(),
+                punctuation: body.get("punctuation").and_then(|v| v.as_bool()).unwrap_or(false),
+                line_break: body.get("line_break").and_then(|v| v.as_bool()).unwrap_or(true),
+            };
+            let tcfg = app.cfg();
+            let zimu_key = s.zimu_api_key.clone();
+            let use_v = sj_pipeline::asr_rec::use_volcano(&s.subtitle_source, &zimu_key);
+            if !use_v {
+                // 原版 `!useVolcano && !FasterWhisperHelper.IsAvailable` → 「未下载识别字幕模型」
+                let h = sj_ai::check("字幕识别", tcfg.asr_url()).await;
+                if !h.online {
+                    return Json(json!({"ok": false, "error": "未下载识别字幕模型"}));
+                }
+            }
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            let mut items: Vec<Value> = Vec::new();
+            for (i, p) in files.iter().enumerate() {
+                let acfg = sj_pipeline::asr_rec::AsrCfg {
+                    subtitle_source: &s.subtitle_source,
+                    zimu_api_key: &zimu_key,
+                    zimu_resource_id: &s.zimu_resource_id,
+                    upload_key: &s.api_key,
+                    local_url: tcfg.asr_url(),
+                    engine: &tcfg.asr_engine,
+                };
+                let w = work.join(format!("a{}", i));
+                match sj_pipeline::text_tools::run_audio_file(&tools.ffmpeg, p, &opts, &acfg, &w).await {
+                    Ok((out, n, engine)) => {
+                        ok_n += 1;
+                        items.push(json!({
+                            "file": p.to_string_lossy(),
+                            "name": file_name_of(&p.to_string_lossy()),
+                            "ok": true,
+                            "segments": n,
+                            "engine": engine,
+                            "saved": out.to_string_lossy(),
+                            "status": format!("文案保存至：{}", out.display()),
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({
+                            "file": p.to_string_lossy(),
+                            "name": file_name_of(&p.to_string_lossy()),
+                            "ok": false,
+                            "status": format!("失败：{e:#}"),
+                        }));
+                    }
+                }
+            }
+            Json(json!({"ok": true, "total": files.len(), "success": ok_n, "failed": fail_n, "items": items}))
+        }
         "duanju_parse" => {
             // 短剧批量解析（原版 ToolsDuanjuParseBatch）：>100MB 先压 480p → 识别 → 场景组落盘
             let skip_done = body.get("only_pending").and_then(|v| v.as_bool()).unwrap_or(false);

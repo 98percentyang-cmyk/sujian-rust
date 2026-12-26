@@ -1837,8 +1837,72 @@ pub async fn reverse_video_prompt(key: &str, file: &Path) -> Result<String> {
 }
 
 
-/// 原版 `RecognizeVideoAsync` + `SubmitAndPollFenxiAsync`：上传视频 → 模型链提交任务 → 每 3s 轮询（最多 120 次）→ 返回 content。
-/// 模型链：`model_code`（空则 `qwen3.8-max-econ`）→ `gemini-3.5-flash-lite-direct`，前一个失败自动切换下一个。
+const TEXT_EXTRACT_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_TextExtract";
+const TEXT_EXTRACT_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetTextExtract";
+
+/// 原版 `Api.Fcuntion_TextExtract`：提交视频链接提取文案任务，返回 task_id。
+pub async fn text_extract_submit(model_code: &str, key: &str, video_url: &str) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    let mc = if model_code.trim().is_empty() { "text_extract" } else { model_code.trim() };
+    let c = client(120)?;
+    let r = c
+        .post(TEXT_EXTRACT_SUBMIT_URL)
+        .form(&[("model_code", mc), ("key", key.trim()), ("video_url", video_url.trim())])
+        .send()
+        .await
+        .context("提交提取任务失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("提交提取任务返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let task_id = v.pointer("/data/task_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || task_id.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("提交失败");
+        bail!("{msg}");
+    }
+    Ok(task_id)
+}
+
+/// 原版 `Api.Fcuntion_GetTextExtract`：查询一次。返回 `Ok(Some(content))` 表示完成，`Ok(None)` 表示仍在处理。
+pub async fn text_extract_query(task_id: &str) -> Result<Option<String>> {
+    let c = client(60)?;
+    let r = c
+        .post(TEXT_EXTRACT_QUERY_URL)
+        .form(&[("task_id", task_id)])
+        .send()
+        .await
+        .context("查询结果失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    if code == -1 {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("提取失败");
+        bail!("{msg}");
+    }
+    let status = v.pointer("/data/status").and_then(|x| x.as_str()).unwrap_or("");
+    if status == "completed" {
+        let content = v.pointer("/data/content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        return Ok(Some(content));
+    }
+    Ok(None)
+}
+
+/// 原版 `PollTextExtract`：每 3s 查一次直到 completed 或 code=-1（失败）。
+pub async fn text_extract_poll(task_id: &str) -> Result<String> {
+    for _ in 0..1200 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let Some(content) = text_extract_query(task_id).await? {
+            return Ok(content);
+        }
+    }
+    bail!("提取超时");
+}
+
+/// 原版 `RecognizeVideoAsync` + `SubmitAndPollFenxiAsync`：上传视频 → 模型链提交任务 → 每 3s 轮询（最多 120 次）→ 返回 content。/// 模型链：`model_code`（空则 `qwen3.8-max-econ`）→ `gemini-3.5-flash-lite-direct`，前一个失败自动切换下一个。
 pub async fn fenxi_video_file(model_code: &str, key: &str, file: &Path, prompt: &str) -> Result<String> {
     let mc = if model_code.trim().is_empty() { "qwen3.8-max-econ" } else { model_code.trim() };
     let ext = file
