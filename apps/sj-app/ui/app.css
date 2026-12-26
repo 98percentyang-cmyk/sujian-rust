@@ -196,6 +196,16 @@ select.input { cursor: pointer; }
   content: ''; width: 7px; height: 7px; border-radius: 50%; background: #2f7ff0;
 }
 
+/* 胶囊单选（原版「压缩剧情」「是否开启思考模式」绿色 chips） */
+.pill {
+  display: inline-flex; align-items: center; padding: 5px 16px; border-radius: 15px;
+  border: 1px solid #3a3a3a; background: #1b1b1b; color: #cfcfcf;
+  font-size: 12.5px; cursor: pointer; user-select: none; white-space: nowrap;
+}
+.pill input { display: none; }
+.pill:hover { border-color: #4d4d4d; color: #e6e6e6; }
+.pill.on { border-color: #2fae5b; color: #4ecb71; background: rgba(78, 203, 113, .09); }
+
 .slider { -webkit-appearance: none; width: 100%; height: 4px; border-radius: 2px; background: #3a3a3a; }
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;

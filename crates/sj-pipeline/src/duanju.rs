@@ -652,8 +652,9 @@ pub async fn select_kept_scenes_llm(
     juqing: &JuqingData,
     kaitou_wenan: &str,
     yasuo_mode: &str,
+    think: bool,
 ) -> Result<KeptScenesResult, String> {
-    let full = format!(
+    let mut full = format!(
         "{}\n\n【子片段列表（JSON）】\n{}\n\n【开头文案】\n{}\n\n【衔接方式】\n跟着开头片段往后继续走\n\n【压缩程度】\n{}\n\n【挑片约束】\n挑选原则（压缩剧情，不是压缩画面）：\n1. 以完整台词为单位挑选：子片段里 type 为 srt 的是台词片段，其 text 就是说话/台词内容，绝不能从一句话中间切断；半句台词要么整体保留、要么整体删除。\n2. 剧情连贯：相邻保留片段之间要保持时间顺序或因果衔接，避免东跳西跳、让观众看不懂。\n\n【高光时刻】\n{}\n\n【剪辑大纲】\n{}",
         crate::prompts::DUANJU_XUANZE_JINGTOU,
         scenes_prompt_json(scenes),
@@ -662,6 +663,12 @@ pub async fn select_kept_scenes_llm(
         juqing.kandian_data,
         juqing.jianjia_json
     );
+    if think {
+        // 原版「压缩剧情是否开启思考模式」= 开启：先在心里排完整条片，再挑片
+        full.push_str(
+            "\n\n【思考模式】\n开启：先在脑内把整集从开头到结尾过一遍，理清主线人物与关键反转，再决定保留/删除哪些子片段。\n判断标准按优先级：① 保住完整台词（一句话不切断）② 保住因果衔接（前因后果都在）③ 删掉重复铺垫与无关支线。\n宁可多留一点，也不要让剧情断句、跳戏；思考过程不要输出，只输出 JSON。",
+        );
+    }
     let raw = llm_text(cfg, model, "你是一名短剧剪辑策划，只输出 JSON。", full, 0.3).await?;
     let parsed: Option<XuanzeResult> = serde_json::from_str(&clean_json_object(&raw)).ok();
     if yasuo_is_none(yasuo_mode) {
@@ -704,6 +711,7 @@ pub async fn generate_zhengpian_llm(
     kaitou_wenan: &str,
     ratio_percent: i32,
     yasuo_mode: &str,
+    yasuo_think: bool,
     lang_name: &str,
     jieshuo_req: Option<&str>,
 ) -> Result<Vec<PipeiItem>, String> {
@@ -711,7 +719,7 @@ pub async fn generate_zhengpian_llm(
         return Err("当前没有可用的子片段。".into());
     }
     let ratio_value = ratio_percent as f64 / 100.0;
-    let sel = select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode).await?;
+    let sel = select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode, yasuo_think).await?;
     let kept = sel.kept_scenes;
     let jiewei_text = juqing.jiewei_text.trim().to_string();
     let jiewei_id = if jiewei_text.is_empty() { 0 } else { sel.jiewei_id };
@@ -875,6 +883,7 @@ pub async fn build_plain_zhengpian_llm(
     juqing: &JuqingData,
     kaitou_wenan: &str,
     yasuo_mode: &str,
+    think: bool,
 ) -> Result<Vec<PipeiItem>, String> {
     if scenes.is_empty() {
         return Ok(Vec::new());
@@ -882,7 +891,7 @@ pub async fn build_plain_zhengpian_llm(
     let kept = if yasuo_is_none(yasuo_mode) {
         scenes.to_vec()
     } else {
-        select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode).await?.kept_scenes
+        select_kept_scenes_llm(cfg, model, scenes, juqing, kaitou_wenan, yasuo_mode, think).await?.kept_scenes
     };
     let mut out = Vec::new();
     let mut sort = 1;
@@ -1150,6 +1159,8 @@ pub struct DuanjuOptions {
     pub ratio_percent: i32,
     /// 压缩程度：none/auto/30/50/80/retell
     pub yasuo_mode: String,
+    /// 原版「压缩剧情是否开启思考模式」：开启后挑片提示词走深度思考（挑片更连贯、更少切断台词）
+    pub yasuo_think: bool,
     pub lang_name: String,
     /// 结尾成片（可选：追加一个 hua 段）
     pub jiewei_video: Option<(String, f64)>,
@@ -1170,6 +1181,7 @@ impl Default for DuanjuOptions {
             need_jieshuo: true,
             ratio_percent: 80,
             yasuo_mode: "auto".into(),
+            yasuo_think: false,
             lang_name: "中文".into(),
             jiewei_video: None,
             jieshuo_req: None,
@@ -1237,12 +1249,13 @@ pub async fn run_generate_all(
             &kaitou_wenan,
             opt.ratio_percent,
             &opt.yasuo_mode,
+            opt.yasuo_think,
             &opt.lang_name,
             opt.jieshuo_req.as_deref(),
         )
         .await?
     } else {
-        build_plain_zhengpian_llm(cfg, &opt.llm_model, video_path, &scenes, &juqing, &kaitou_wenan, &opt.yasuo_mode).await?
+        build_plain_zhengpian_llm(cfg, &opt.llm_model, video_path, &scenes, &juqing, &kaitou_wenan, &opt.yasuo_mode, opt.yasuo_think).await?
     };
     let mut combined = kaitou_items;
     combined.extend(zhengpian);
@@ -1466,12 +1479,12 @@ pub struct DubClip {
     pub dur: f64,
 }
 
-/// 原版 `DubAllAsync`：只给解说段配音（微软 TTS → 裁首尾静音）。
+/// 原版 `DubAllAsync`：只给解说段配音（按「配音方式」选的平台合成 → 裁首尾静音）。
 /// 对白 / 画面段不配音（合流时抽源视频原声）。返回与 `items` 等长的列表。
 pub async fn dub_items(
     ffmpeg: &Path,
     items: &[PipeiItem],
-    edge: &sj_ai::EdgeTts,
+    tts: &crate::tts_block::TtsKind,
     work: &Path,
 ) -> Result<Vec<Option<DubClip>>, String> {
     tokio::fs::create_dir_all(work).await.map_err(|e| format!("创建工作目录失败: {e}"))?;
@@ -1481,7 +1494,10 @@ pub async fn dub_items(
             continue;
         }
         let n = i + 1;
-        let bytes = sj_ai::edge_tts(edge, it.text.trim()).await.map_err(|e| format!("微软配音失败（#{}）: {e:#}", it.id))?;
+        let bytes = tts
+            .synth(it.text.trim())
+            .await
+            .map_err(|e| format!("{} 配音失败（#{}）: {e:#}", tts.name(), it.id))?;
         let src = work.join(format!("tts_{:04}.src", n));
         tokio::fs::write(&src, &bytes).await.map_err(|e| format!("写配音缓存失败: {e}"))?;
         let clip_wav = work.join(format!("tts_{:04}.wav", n));
@@ -1587,12 +1603,12 @@ pub async fn dub_and_mux(
     ffmpeg: &Path,
     items: &[PipeiItem],
     default_video: &str,
-    edge: &sj_ai::EdgeTts,
+    tts: &crate::tts_block::TtsKind,
     base_video: &Path,
     work: &Path,
     out_mp4: &Path,
 ) -> Result<PathBuf, String> {
-    let dubs = dub_items(ffmpeg, items, edge, work).await?;
+    let dubs = dub_items(ffmpeg, items, tts, work).await?;
     let targets = plan_targets(items, &dubs, 0.0);
     mux_av(ffmpeg, items, &dubs, &targets, default_video, base_video, work, out_mp4).await
 }

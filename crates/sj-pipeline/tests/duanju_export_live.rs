@@ -75,7 +75,8 @@ async fn duanju_export_end_to_end() {
 
     // 1) 配音
     let edge = sj_ai::EdgeTts { voice: "zh-CN-XiaoxiaoNeural".into(), rate: 1.0, pitch: 0.0, volume: 1.0 };
-    let dubs = duanju::dub_items(&ff, &items, &edge, &work).await.expect("配音失败");
+    let tts = sj_pipeline::tts_block::TtsKind::Edge(edge);
+    let dubs = duanju::dub_items(&ff, &items, &tts, &work).await.expect("配音失败");
     for (i, d) in dubs.iter().enumerate() {
         println!("配音 #{}: {:?}", i + 1, d.as_ref().map(|x| (x.dur, x.wav.display().to_string())));
     }

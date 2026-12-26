@@ -32,6 +32,74 @@ const MIN_TAIL_CHARS: usize = 180;
 /// 句末留一点余音再切，避免把尾音切掉
 const TAIL_PAD_SEC: f64 = 0.10;
 
+/// 配音平台统一入口（原版「配音方式」下拉：微软 EdgeTTS / 火山 TTS / 本机 CosyVoice）
+///
+/// 主流程（task.rs）自己按平台并发合成；短剧导出（`duanju::dub_items`）走这里，
+/// 保证「配音管理」里选哪个平台，短剧成片就用哪个平台。
+pub enum TtsKind {
+    Edge(EdgeTts),
+    Volcano {
+        app_id: String,
+        token: String,
+        cluster: String,
+        voice: String,
+        speed: f32,
+        pitch: f32,
+        volume: f32,
+    },
+    Cosy {
+        url: String,
+        ref_wav: String,
+        prompt: String,
+        speed: f32,
+    },
+}
+
+impl TtsKind {
+    /// 单次合成，返回音频字节（wav/mp3，交给 `finalize_clip_wav` 统一转 24k wav）
+    pub async fn synth(&self, text: &str) -> Result<Vec<u8>> {
+        match self {
+            TtsKind::Edge(p) => edge_tts(p, text).await,
+            TtsKind::Volcano {
+                app_id,
+                token,
+                cluster,
+                voice,
+                speed,
+                pitch,
+                volume,
+            } => {
+                let p = sj_ai::VolcanoTts {
+                    app_id: app_id.clone(),
+                    token: token.clone(),
+                    cluster: cluster.clone(),
+                    voice_type: voice.clone(),
+                    speed: *speed,
+                    pitch: *pitch,
+                    volume: *volume,
+                    encoding: "wav".into(),
+                };
+                sj_ai::volcano_tts(&p, text).await
+            }
+            TtsKind::Cosy {
+                url,
+                ref_wav,
+                prompt,
+                speed,
+            } => sj_ai::tts(url, text, ref_wav, prompt, *speed).await,
+        }
+    }
+
+    /// 平台名（写日志用）
+    pub fn name(&self) -> &'static str {
+        match self {
+            TtsKind::Edge(_) => "微软 EdgeTTS",
+            TtsKind::Volcano { .. } => "火山 TTS",
+            TtsKind::Cosy { .. } => "CosyVoice",
+        }
+    }
+}
+
 pub struct BlockOutcome {
     pub voice_wav: PathBuf,
     pub segments: Vec<Segment>,

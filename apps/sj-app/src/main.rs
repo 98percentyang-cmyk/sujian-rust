@@ -726,6 +726,7 @@ async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
     }
     let want_image = req.kind == "image";
     let want_audio = req.kind == "audio";
+    let want_srt = req.kind == "srt";
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&p) {
@@ -743,6 +744,8 @@ async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
                     [".jpg", ".jpeg", ".png", ".webp", ".bmp"].iter().any(|x| lower.ends_with(x))
                 } else if want_audio {
                     [".mp3", ".wav", ".m4a", ".aac", ".flac"].iter().any(|x| lower.ends_with(x))
+                } else if want_srt {
+                    [".srt"].iter().any(|x| lower.ends_with(x))
                 } else {
                     [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v", ".wmv"]
                         .iter()
@@ -1491,6 +1494,39 @@ fn parse_pipei_arg(v: &Value) -> Result<Vec<sj_pipeline::duanju::PipeiItem>, Str
     serde_json::from_value(v.clone()).map_err(|e| format!("pipei JSON 解析失败: {e}"))
 }
 
+/// 按设置里的「配音方式」组装配音平台（短剧 / 影视 导出用）。
+/// 与主流程 `TaskJob::voice_kind` 同一套判定：含「火山/volcano」→ 火山，含「克隆/cosy」→ 本地 CosyVoice，其余 → 微软 Edge。
+fn build_tts_kind(cfg: &sj_core::Config, s: &sj_core::SettingsFile) -> sj_pipeline::tts_block::TtsKind {
+    use sj_pipeline::tts_block::TtsKind;
+    let p = s.task.voice_platform.as_str();
+    let low = p.to_lowercase();
+    if p.contains("火山") || low.contains("volcano") {
+        return TtsKind::Volcano {
+            app_id: s.volcano_tts_app_id.clone(),
+            token: s.volcano_tts_token.clone(),
+            cluster: if s.volcano_cluster.trim().is_empty() { "volcano_tts".into() } else { s.volcano_cluster.clone() },
+            voice: s.task.voice_code.clone(),
+            speed: s.task.speed,
+            pitch: s.task.pitch,
+            volume: s.task.volume,
+        };
+    }
+    if low.contains("cosy") || p.contains("克隆") {
+        return TtsKind::Cosy {
+            url: cfg.cosyvoice_url.clone(),
+            ref_wav: cfg.voice_ref_wav.clone(),
+            prompt: cfg.voice_prompt_text.clone(),
+            speed: s.task.speed,
+        };
+    }
+    TtsKind::Edge(sj_ai::EdgeTts {
+        voice: if s.task.voice_code.trim().is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { s.task.voice_code.clone() },
+        rate: s.task.speed.max(0.1),
+        pitch: s.task.pitch,
+        volume: s.task.volume,
+    })
+}
+
 /// 短剧 / 影视共用出口：配音（逐段 wav）→ 基础画面（按配音三档变速）→ 合流 → 字幕烧录 → 剪映草稿。
 #[allow(clippy::too_many_arguments)]
 async fn export_pipei_to_files(
@@ -1517,16 +1553,11 @@ async fn export_pipei_to_files(
     let out_dir = PathBuf::from(&cfg.out_dir).join("处理成功");
     let _ = std::fs::create_dir_all(&out_dir);
     let out_mp4 = out_dir.join(format!("{}.mp4", out_name));
-    let edge = sj_ai::EdgeTts {
-        voice: if s.task.voice_code.trim().is_empty() { "zh-CN-XiaoxiaoNeural".into() } else { s.task.voice_code.clone() },
-        rate: s.task.speed.max(0.1),
-        pitch: s.task.pitch,
-        volume: s.task.volume,
-    };
+    let tts = build_tts_kind(cfg, s);
 
     // 1) 配音（原版 DubAllAsync：只给解说段配音，逐段落盘 wav）
     let work1 = work.clone();
-    let dubs = match sj_pipeline::duanju::dub_items(&tools.ffmpeg, &items, &edge, &work1).await {
+    let dubs = match sj_pipeline::duanju::dub_items(&tools.ffmpeg, &items, &tts, &work1).await {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": e}),
     };
@@ -1688,6 +1719,7 @@ fn duanju_options(body: &Value) -> sj_pipeline::duanju::DuanjuOptions {
         need_jieshuo: body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true),
         ratio_percent: body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32,
         yasuo_mode: body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string(),
+        yasuo_think: body.get("yasuo_think").and_then(|v| v.as_bool()).unwrap_or(false),
         lang_name: body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string(),
         jieshuo_req: body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string()),
         rand_pick: (used as usize) % 5,
@@ -2099,12 +2131,28 @@ async fn api_recognize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> 
     if path.trim().is_empty() || !Path::new(&path).is_file() {
         return Json(json!({"ok": false, "error": "视频不存在"}));
     }
+    // 原版素材行「字幕三选一」：本地识别SRT【免费】/ AI提取SRT【方便】；
+    // 不传 mode 时按「字幕提取配置」里选的来源走（默认行为不变）。
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let source = match mode.as_str() {
+        "ai" => {
+            if s.zimu_api_key.trim().is_empty() {
+                return Json(json!({"ok": false,
+                    "error": "AI 提取需要先在「字幕提取配置」填火山字幕 ApiKey；或改用「本地识别SRT」/「手动导入SRT」"}));
+            }
+            "volcano"
+        }
+        "local" => "local",
+        _ => s.subtitle_source.as_str(),
+    };
     let p = Path::new(&path);
-    if let Some(segs) = sj_pipeline::asr_rec::read_cache(p) {
-        let cp = sj_pipeline::asr_rec::cache_path(p);
-        return Json(json!({"ok": true, "cached": true, "count": segs.len(),
-            "srt_path": cp.to_string_lossy(),
-            "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))}));
+    if mode.is_empty() {
+        if let Some(segs) = sj_pipeline::asr_rec::read_cache(p) {
+            let cp = sj_pipeline::asr_rec::cache_path(p);
+            return Json(json!({"ok": true, "cached": true, "count": segs.len(),
+                "srt_path": cp.to_string_lossy(),
+                "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))}));
+        }
     }
     let tools = match ensure_tools(&app).await {
         Ok(t) => t,
@@ -2112,7 +2160,7 @@ async fn api_recognize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> 
     };
     let work = sj_core::work_dir().join(format!("recog-{}", sj_core::timestamp()));
     let acfg = sj_pipeline::asr_rec::AsrCfg {
-        subtitle_source: &s.subtitle_source,
+        subtitle_source: source,
         zimu_api_key: &s.zimu_api_key,
         zimu_resource_id: &s.zimu_resource_id,
         upload_key: &s.api_key,
@@ -2129,6 +2177,25 @@ async fn api_recognize(State(app): State<Arc<App>>, Json(body): Json<Value>) -> 
                 "srt_path": cp.to_string_lossy(),
                 "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))}))
         }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+/// POST /api/recognize/import {path, srt} —— 素材行「手动导入SRT【免费】」：
+/// 读用户自己的 SRT，直接写成该视频的字幕缓存，后续任务不再跑识别。
+async fn api_recognize_import(Json(body): Json<Value>) -> impl IntoResponse {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let srt = body.get("srt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return Json(json!({"ok": false, "error": "视频不存在"}));
+    }
+    if srt.is_empty() || !Path::new(&srt).is_file() {
+        return Json(json!({"ok": false, "error": "SRT 文件不存在"}));
+    }
+    match sj_pipeline::asr_rec::import_srt(Path::new(&path), Path::new(&srt)) {
+        Ok((n, cp)) => Json(json!({"ok": true, "count": n,
+            "srt_path": cp.to_string_lossy(),
+            "srt_url": format!("/api/file?path={}", urlenc(&cp.to_string_lossy()))})),
         Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
     }
 }
@@ -2251,6 +2318,57 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                     Json(json!({"ok": true, "text": t}))
                 }
                 Err(e) => Json(json!({"ok": false, "error": format!("反推失败：{e:#}")})),
+            }
+        }
+        "imggen" => {
+            // 工具页「AI 生成图片」（原版 ToolsAiImage）：走 OpenAI 兼容 /images/generations，
+            // 模型取「起名/封面生图」槽位（cover_image_model），未配置时用默认 seedream。
+            let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if prompt.is_empty() {
+                return Json(json!({"ok": false, "error": "请输入画面描述（提示词）。"}));
+            }
+            let cfg = app.cfg();
+            if cfg.llm_key.trim().is_empty() {
+                return Json(json!({"ok": false, "error": "请先在「AI模型配置」填 API Key 与接口地址。"}));
+            }
+            let model = body
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| {
+                    if cfg.cover_image_model.trim().is_empty() {
+                        "doubao-seedream-5-5-261028".to_string()
+                    } else {
+                        cfg.cover_image_model.trim().to_string()
+                    }
+                });
+            let size = body
+                .get("size")
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "1024x1024".to_string());
+            let io = sj_ai::ImageOpts {
+                base: cfg.llm_base.clone(),
+                key: cfg.llm_key.clone(),
+                model: model.clone(),
+                prompt: prompt.clone(),
+                size: size.clone(),
+                ref_data_url: None,
+            };
+            match sj_ai::gen_image(&io).await {
+                Ok(out) => {
+                    let name = format!("AI图片_{}_{}.jpg", sj_core::timestamp(), sj_core::safe_name(&prompt.chars().take(10).collect::<String>()));
+                    let p = out_dir.join(name);
+                    if let Err(e) = tokio::fs::write(&p, &out.bytes).await {
+                        return Json(json!({"ok": false, "error": format!("写盘失败：{e}")}));
+                    }
+                    Json(json!({"ok": true, "file": p.to_string_lossy(),
+                        "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
+                        "bytes": out.bytes.len(), "ms": out.ms, "model": model, "size": size}))
+                }
+                Err(e) => Json(json!({"ok": false, "error": format!("生图失败：{e:#}")})),
             }
         }
         "frame_recog" => {
@@ -3465,6 +3583,7 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/yingshi/chat", post(api_yingshi_chat))
         .route("/api/yingshi/export", post(api_yingshi_export))
         .route("/api/recognize", post(api_recognize))
+        .route("/api/recognize/import", post(api_recognize_import))
         .route("/api/test_fx", post(api_test_fx))
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/models", post(api_ai_models))

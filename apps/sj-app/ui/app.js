@@ -86,6 +86,10 @@ function chk(id, label, on, onChange) {
 function rad(name, val, label, cur, onchange) {
   return `<label class="rad"><input type="radio" name="${name}" value="${val}" ${cur === val ? 'checked' : ''} onchange="${onchange}"><span class="dot"></span>${label}</label>`;
 }
+// 胶囊单选（原版「压缩剧情」「是否开启思考模式」这类绿色 chips）
+function pill(name, val, label, cur, onclick) {
+  return `<label class="pill ${cur === val ? 'on' : ''}" onclick="${onclick}"><input type="radio" name="${name}" value="${val}" ${cur === val ? 'checked' : ''}>${label}</label>`;
+}
 function slider(id, min, max, step, val, oninput, fmt = 'v => v.toFixed(2)') {
   return `<input type="range" class="slider" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"
     oninput="document.getElementById('${id}_v').textContent=(${fmt})(parseFloat(this.value)); ${oninput}">
@@ -122,6 +126,7 @@ function go(id) {
   else if (id === 'queue') renderQueue();
   else if (id === 'duanju') renderDuanju();
   else if (id === 'yingshi') renderYingshi();
+  else if (p.profile === 'batch_duanju') renderBatchDuanju();
   else if (p.profile) renderCreate(p);
   else if (id === 'tools') renderTools();
   else if (id === 'aimodel') renderAiModel();
@@ -1084,8 +1089,8 @@ function renderCreate(page) {
       </div>
       <table class="tbl">
         <thead><tr>
-          <th style="width:24%">文件名</th><th>编码格式</th><th>视频信息</th>
-          <th style="width:22%">字幕信息</th><th>字幕分析</th><th style="width:16%">原字幕位置</th><th>Logo 遮罩</th><th>操作</th><th>任务状态</th>
+          <th style="width:20%">文件名</th><th>编码格式</th><th>时长</th><th>视频信息</th>
+          <th style="width:20%">字幕</th><th>字幕分析</th><th style="width:14%">原字幕位置</th><th>Logo 遮罩</th><th>操作</th><th>任务状态</th>
         </tr></thead>
         <tbody id="fileRows"></tbody>
       </table>
@@ -1106,7 +1111,7 @@ function renderCreate(page) {
         <div class="grow" style="display:flex;gap:22px;flex-wrap:wrap">
           ${rad('rw', 'simple', '简单修改', rewrite, "onRewrite('simple')")}
           ${rad('rw', 'deep', '深度修改', rewrite, "onRewrite('deep')")}
-          ${rad('rw', 'no_change', '不改写文案', rewrite, "onRewrite('no_change')")}
+          ${rad('rw', 'no_change', '不改解说文案', rewrite, "onRewrite('no_change')")}
         </div>
       </div>
 
@@ -1170,6 +1175,11 @@ function renderCreate(page) {
       <div class="row">
         <label class="k">固定人声高度：</label>
         <div class="grow">${slider('voiceVol', 0.5, 4, 0.1, t.voice_volume, "onTask('voice_volume', this.valueAsNumber)", 'v => v.toFixed(1)')}</div>
+      </div>
+
+      <div class="row">
+        <label class="k">配音员：</label>
+        <div class="grow" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${voiceBtnHtml()}</div>
       </div>
 
       <div class="hr"></div>
@@ -1628,14 +1638,19 @@ function renderFileRows() {
     return;
   }
   tb.innerHTML = S.files.map((f, i) => {
-    // 字幕信息：逐任务「识别字幕」（原版 TaskRecognizeSubtitle_Click）+ SRT JSON 查看
-    const srtCell = `${f.srtPath ? `已识别${f.srtCount ? `（${f.srtCount} 段）` : ''}` : '未识别'}
-      · <span class="link" title="识别该视频的字幕（批量页逐任务识别，原版同）" onclick="recognizeFile(${i})">识别字幕</span>
+    // 字幕：原版素材行「字幕三选一」= 手动导入SRT【免费】/ 本地识别SRT【免费】/ AI提取SRT【方便】
+    const srtCell = `<select class="input" style="width:170px" onchange="subMode(${i}, this.value); this.value=''">
+        <option value="">${f.srtPath ? `已识别${f.srtCount ? `（${f.srtCount} 段）` : ''}` : '选择字幕来源'}</option>
+        <option value="manual">手动导入SRT【免费】</option>
+        <option value="local">本地识别SRT【免费】</option>
+        <option value="ai">AI提取SRT【方便】</option>
+      </select>
       ${(f.outSrt || f.srtPath) ? `· <span class="link" title="查看 SRT JSON" onclick="showFileJson(${i},'srt')">SRT JSON</span>` : ''}`;
     // 字幕分析：任务跑完后的 gaixie_video.json（原版 RunAnalysisAsync 落盘）
-    const anCell = f.outGaixie
+    const anCell = `${f.outGaixie
       ? `<span class="link" title="查看改写分析 JSON（gaixie_video.json）" onclick="showFileJson(${i},'gaixie')">改写 JSON</span>`
-      : '待分析';
+      : '待分析'}
+      · <span class="link" title="识别该视频的画面（切镜头 → 抽帧 → 多模态识别，原版行内「正在识别画面内容…」）" onclick="recognizeFrames(${i})">画面识别</span>`;
     const maskCell = `${f.mask ? `${f.mask.x},${f.mask.y},${f.mask.w},${f.mask.h}` : '未设置'}
       · <span class="link" title="为该任务框选原字幕位置（逐任务独立）" onclick="openRegionPicker('mask', ${i})">框选</span>`;
     const logoN = (f.logoShapes || []).length;
@@ -1644,6 +1659,7 @@ function renderFileRows() {
     return `<tr>
     <td title="${esc(f.path)}">${esc(f.name)}</td>
     <td>${esc(f.codec || '-')}</td>
+    <td>${f.dur ? fmtDur(f.dur) : '-'}</td>
     <td>${esc(f.brief || '-')}</td>
     <td>${srtCell}</td>
     <td>${anCell}</td>
@@ -1657,11 +1673,12 @@ function renderFileRows() {
 }
 
 // 逐任务「识别字幕」：调 /api/recognize 写入字幕缓存，返回 srt.json 路径挂到该任务（提交时作为 per_input.srt_json）
-async function recognizeFile(i, silent) {
+// mode: '' 按设置走 | 'local' 本地识别SRT | 'ai' AI提取SRT
+async function recognizeFile(i, silent, mode) {
   const f = S.files[i];
   if (!f) return false;
-  if (!silent) { f.status = '识别字幕中…'; renderFileRows(); }
-  const r = await api('/api/recognize', { path: f.path });
+  if (!silent) { f.status = mode === 'ai' ? 'AI提取字幕中…' : '识别字幕中…'; renderFileRows(); }
+  const r = await api('/api/recognize', mode ? { path: f.path, mode } : { path: f.path });
   if (r && r.ok) {
     f.srtPath = r.srt_path;
     f.srtCount = r.count;
@@ -1673,6 +1690,48 @@ async function recognizeFile(i, silent) {
   f.srtPath = '';
   if (!silent) { renderFileRows(); toast((r && r.error) || '字幕识别失败', 'err'); }
   return false;
+}
+
+// 素材行「字幕三选一」入口（原版 SubtitleModal：手动导入SRT【免费】/ 本地识别SRT【免费】/ AI提取SRT【方便】）
+function subMode(i, mode) {
+  if (mode === 'manual') return importSrtFor(i);
+  if (mode === 'local' || mode === 'ai') return recognizeFile(i, false, mode);
+}
+function importSrtFor(i) {
+  const f = S.files[i];
+  if (!f) return;
+  pickerMode = {
+    multi: false, kind: 'srt', cb: async (p) => {
+      const r = await api('/api/recognize/import', { path: f.path, srt: p });
+      if (!r.ok) { f.status = '导入SRT失败'; renderFileRows(); return toast(r.error, 'err'); }
+      f.srtPath = r.srt_path; f.srtCount = r.count; f.outSrt = r.srt_path;
+      f.status = `已导入SRT（${r.count} 段）`; renderFileRows();
+      toast(`SRT 已导入：${r.count} 段`, 'ok');
+    }
+  };
+  showBrowser(prevDir || '', false);
+}
+
+// 素材行「画面识别」（原版行内模态「正在识别画面内容…」）：切镜头 → 抽帧 → 多模态识别 → _hua.json
+async function recognizeFrames(i) {
+  const f = S.files[i];
+  if (!f) return;
+  f.status = '识别画面中…'; renderFileRows();
+  showModal('正在识别画面内容…', `<div class="hint" style="line-height:1.9">
+    ${esc(f.name)}<br>切镜头 → 逐镜头抽帧 → 多模态识别画面，长视频较慢，请勿关闭。</div>`);
+  const r = await api('/api/tool', { tool: 'frame_recog', files: [f.path], auto_story: false });
+  const it = (r && r.items || [])[0] || {};
+  if (!r.ok || !it.ok) {
+    f.status = '画面识别失败'; renderFileRows();
+    showModal('画面识别失败', `<div class="hint red">${esc((r && r.error) || it.error || it.status || '未知错误')}</div>`,
+      [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
+    return;
+  }
+  f.huaJson = it.hua || '';
+  f.status = `画面识别完成（${it.count} 段）`; renderFileRows();
+  showModal('画面识别完成 · ' + f.name, `<div class="hint">${it.count} 段画面
+    ${it.url ? ` · <a class="link" href="${esc(it.url)}" target="_blank">_hua.json</a>` : ''}</div>`,
+    [{ t: '关闭', cls: 'ghost', fn: closeModal }]);
 }
 
 // 查看 srt.json / gaixie_video.json（原版 DialogHelper.ShowJsonViewer 的等价实现）
@@ -1717,7 +1776,7 @@ const TOOLS = [
     { n: '批量压缩视频', d: '短边压到 480p、AAC 96k，硬件编码优先，体积大幅缩小', c: 'cyan', ic: '⤵', k: 'compress' },
     { n: '批量视频转码', d: '统一转成 H.264（音频原样保留），解决播放器不兼容', c: 'blue', ic: '⇄', k: 'transcode' },
     { n: '批量重命名文件', d: '清理文件名（去话题串、空格、特殊符号），可选 AI 改标题', c: 'yellow', ic: '✍', k: 'rename' },
-    { n: '图片对口型', d: '一张人物图 + 一段音频，生成数字人口播视频（标准版/高清版）', c: 'purple', ic: '☺', k: 'lipimg' },
+    { n: '图片生成口播视频', d: '一张人物图 + 一段音频，生成数字人口播视频（标准版/高清版）', c: 'purple', ic: '☺', k: 'lipimg' },
     { n: '视频对口型', d: '人物口播视频 + 一段音频，生成口型对齐的新视频', c: 'cyan', ic: '☻', k: 'lipvideo' }
   ]},
   { g: '短剧相关', items: [
@@ -1734,7 +1793,9 @@ const TOOLS = [
     { n: '文案改写', d: '把原始台词改写成可直接朗读的解说稿', c: 'blue', ic: '✎', k: 'rewrite' },
     { n: 'AI 生成标题', d: '根据文案生成带钩子的短视频标题', c: 'green', ic: '★', k: 'title' },
     { n: '字幕分行', d: '按「字幕最多字数」把长文案切成一句一行', c: 'cyan', ic: '≡', k: 'split' },
-    { n: '反推提示词', d: '导入视频，AI 反推可直接复用的视频生成提示词', c: 'purple', ic: '↺', k: 'revprompt' },
+    { n: '反推视频提示词', d: '导入视频，AI 反推可直接复用的视频生成提示词', c: 'purple', ic: '↺', k: 'revprompt' },
+    { n: 'AI 生成图片', d: '输入画面描述，按所选比例生成图片（走 AI模型配置里的生图通道）', c: 'green', ic: '🖼', k: 'aiimg' },
+    { n: 'AI 生成视频', d: '输入画面描述生成视频（需厂商视频生成通道，未接入时给出提示）', c: 'purple', ic: '🎞', k: 'aivideo' },
     { n: '帧识别', d: '导入视频，切镜头后逐镜头抽帧识别画面，生成 _hua.json（可选背景与剧情）', c: 'cyan', ic: '▦', k: 'framerec' }
   ]}
 ];
@@ -1828,7 +1889,7 @@ function renderVoice() {
         <div class="row" style="margin:0">
           <span style="color:#b8b8b8;font-size:13px">配音方式</span>
           <select class="input" style="flex:1" onchange="switchVoicePlatform(this.value)">
-            ${['微软在线配音', '火山配音', '本机 CosyVoice'].map(p => `<option ${t.voice_platform === p ? 'selected' : ''}>${p}</option>`).join('')}
+            ${VOICE_PLATFORMS.map(([v, n]) => `<option value="${esc(v)}" ${t.voice_platform === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}
           </select>
         </div>
         <div class="hint" style="margin:10px 0 0;line-height:1.7">
@@ -1836,7 +1897,13 @@ function renderVoice() {
       ? '微软 Edge「大声朗读」在线配音：免 Key、免登录，10 个中文音色（含方言），每句 2 秒内合成。'
       : t.voice_platform === '火山配音'
         ? '豆包语音合成，效果自然，仅需配置火山 APIKey。'
-        : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音。'}
+        : t.voice_platform === '阿里配音'
+          ? '阿里 NLS 语音合成：本机还没有阿里 AccessKey / Token 通道，选中后任务会明确报「尚未接入」。'
+          : t.voice_platform === '腾讯配音'
+            ? '腾讯云语音合成：本机还没有腾讯 SecretId / SecretKey 通道，选中后任务会明确报「尚未接入」。'
+            : t.voice_platform === '云端阿里克隆'
+              ? '阿里云端声音克隆：本机还没有对应凭据通道，选中后任务会明确报「尚未接入」。'
+              : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音（本机识别 + 克隆，不花钱）。'}
         </div>
         <div style="margin-top:10px"><span class="link" onclick="voiceParams()">参数配置 ⌄</span></div>
       </div>
@@ -1922,6 +1989,92 @@ function chooseVoice(name) {
   if (v) onTask('voice_code', v.code);
   $$('.voice-item').forEach(e => e.classList.toggle('sel', e.querySelector('.vn').textContent === name));
 }
+
+// ---------------------------------------------- 任务页通用「选择配音员」按钮 + 面板
+// 原版 7 个任务页统一是「选择配音员」按钮 + 内嵌面板：配音方式下拉 / 搜索 / 配音员列表 /
+// 语速·语调·音量 / 取消·确认。选定后写回 S.settings.task，导出时后端按 voice_platform 分发。
+// [存盘值, 显示名]：与原版「配音方式」下拉一致（火山 / 阿里 / 腾讯 / 本地CosyVoice2克隆 / 云端阿里克隆）。
+// 存盘值保持历史写法不变，避免老配置失效；阿里 / 腾讯 / 云端克隆未接入，选中后任务会明确报「尚未接入」。
+const VOICE_PLATFORMS = [
+  ['本机 CosyVoice', '本地CosyVoice2克隆'],
+  ['火山配音', '火山配音'],
+  ['微软在线配音', '微软在线配音'],
+  ['阿里配音', '阿里配音（未接入）'],
+  ['腾讯配音', '腾讯配音（未接入）'],
+  ['云端阿里克隆', '云端阿里克隆（未接入）']
+];
+const VOICE_LABELS = Object.fromEntries(VOICE_PLATFORMS.map(([v, n]) => [v, n]));
+function voicePlatformLabel(p) { return VOICE_LABELS[p] || p || ''; }
+let VPK = { q: '', sel: null };
+
+function voiceBtnHtml() {
+  const t = S.settings.task;
+  const n = (t.voice_name || '').trim();
+  return `<button class="btn ghost" onclick="openVoicePicker()">选择配音员</button>
+    <span class="hint" style="margin-left:8px">${n ? esc(n + ' · ' + voicePlatformLabel(t.voice_platform)) : '未选择配音员'}</span>`;
+}
+
+function openVoicePicker() { VPK.q = ''; VPK.sel = null; vpRender(); }
+
+function vpList() {
+  const t = S.settings.task;
+  const edge = isEdgePlatform(t.voice_platform);
+  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  return src.filter(v => !VPK.q || (v.name || '').includes(VPK.q) || (v.code || '').includes(VPK.q));
+}
+
+function vpRowsHtml() {
+  const cur = VPK.sel || (S.settings.task.voice_name || '').trim();
+  const rows = vpList().map(v => `<div class="voice-item ${v.name === cur ? 'sel' : ''}" onclick="vpChoose('${esc(v.name)}')">
+      <div style="flex:1;min-width:0"><div class="vn">${esc(v.name || '')}</div><div class="vd">${esc(v.desc || '')}</div></div>
+      <div class="act"><span title="试听" onclick="event.stopPropagation();tryVoice('${esc(v.name)}')">▶</span></div>
+    </div>`).join('');
+  return rows || '<div class="hint">未加载到配音员列表</div>';
+}
+
+function vpRender() {
+  const t = S.settings.task;
+  showModal('选择配音员', `
+    <div class="row"><label class="k">配音方式</label>
+      <select class="input" style="width:200px" onchange="vpPlatform(this.value)">
+        ${VOICE_PLATFORMS.map(([v, n]) => `<option value="${esc(v)}" ${t.voice_platform === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+      </select>
+      <span class="hint">参数与试听在「配音管理」页</span></div>
+    <div class="row"><label class="k">搜索</label>
+      <input class="input grow" placeholder="输入配音员名字搜索" oninput="VPK.q=this.value; document.getElementById('vpList').innerHTML=vpRowsHtml()"></div>
+    <div class="voice-list" id="vpList" style="max-height:300px;overflow:auto">${vpRowsHtml()}</div>
+    <div class="row"><label class="k">语速</label><div class="grow">${slider('vpSpd', 0.5, 2, 0.05, t.speed, "onTask('speed', this.valueAsNumber)")}</div></div>
+    <div class="row"><label class="k">语调</label><div class="grow">${slider('vpPit', 0.5, 2, 0.05, t.pitch, "onTask('pitch', this.valueAsNumber)")}</div></div>
+    <div class="row"><label class="k">音量</label><div class="grow">${slider('vpVol', 0.2, 2, 0.05, t.volume, "onTask('volume', this.valueAsNumber)")}</div></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn ghost" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="vpConfirm()">确认</button></div>`);
+}
+
+function vpChoose(name) {
+  const v = vpList().find(x => x.name === name);
+  VPK.sel = name;
+  onTask('voice_name', name);
+  if (v && v.code) onTask('voice_code', v.code);
+  const box = document.getElementById('vpList');
+  if (box) box.innerHTML = vpRowsHtml();
+}
+
+async function vpPlatform(p) {
+  const edge = isEdgePlatform(p);
+  const list = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const cur = (S.settings.task.voice_code || '').trim();
+  const patch = { voice_platform: p };
+  if (list.length && !list.some(v => v.code === cur)) {
+    patch.voice_name = list[0].name;
+    patch.voice_code = list[0].code;
+  }
+  const r = await api('/api/settings', { task: patch });
+  if (!r.ok) return toast(r.error, 'err');
+  S.settings = r.settings; VPK.q = ''; VPK.sel = null; vpRender();
+}
+
+function vpConfirm() { closeModal(); go(S.current); }
 async function tryVoice(name) {
   setStatus('正在试听…');
   const r = await api('/api/tts', { text: '这是配音试听，效果自然不自然听了就知道。', voice: name });
@@ -2362,6 +2515,25 @@ async function addFolderFiles(dir) {
   renderFileRows();
   closePicker();
   toast(`已加入 ${added} 个视频（共 ${S.files.length} 个）`, 'ok');
+  fillProbe();
+}
+
+// 批量导入后补齐「时长 / 编码 / 视频信息」三列（逐条 probe，避免并发炸 ffprobe）
+async function fillProbe() {
+  for (let i = 0; i < S.files.length; i++) {
+    const f = S.files[i];
+    if (!f || f.brief || f.noProbe) continue;
+    const r = await api('/api/probe', { path: f.path });
+    if (r.ok) {
+      f.brief = r.brief;
+      f.codec = r.info.vcodec + (r.info.acodec ? '/' + r.info.acodec : '');
+      f.dur = r.info.duration || 0;
+    } else {
+      f.noProbe = true;
+    }
+    if (i % 5 === 0 && $('#fileRows')) renderFileRows();
+  }
+  if ($('#fileRows')) renderFileRows();
 }
 let prevDir = '';
 // 目录浏览器的模式要跨「进入子目录/上级」保留，否则一点目录就退回「选视频」模式
@@ -2379,8 +2551,8 @@ async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey
   const drives = (r.drives || []).map(d => `<span class="path-item" onclick="browseInto('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
   const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="browseInto('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
   const files = (r.files || []).map(f => `<div class="path-item" onclick="choosePath('${esc(joinPath(r.path, f.name)).replace(/\\/g, '\\\\')}', ${multi})">
-      ${dirMode ? '🗂' : (pickerMode.kind === 'image' ? '🖼' : (pickerMode.kind === 'audio' ? '🎵' : '🎬'))} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
-  showPicker(dirMode ? '选择目录' : (pickerMode.kind === 'image' ? '选择图片' : (pickerMode.kind === 'audio' ? '选择音频' : '选择视频')), `
+      ${dirMode ? '🗂' : (pickerMode.kind === 'image' ? '🖼' : (pickerMode.kind === 'audio' ? '🎵' : (pickerMode.kind === 'srt' ? '📝' : '🎬')))} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
+  showPicker(dirMode ? '选择目录' : (pickerMode.kind === 'image' ? '选择图片' : (pickerMode.kind === 'audio' ? '选择音频' : (pickerMode.kind === 'srt' ? '选择 SRT 字幕' : '选择视频'))), `
     ${crumb}
     <div class="row" style="margin:0 0 8px">
       <button class="btn ghost sm" onclick="browseInto('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
@@ -2479,6 +2651,7 @@ async function probeFile(i) {
   if (r.ok) {
     f.brief = r.brief;
     f.codec = r.info.vcodec + (r.info.acodec ? '/' + r.info.acodec : '');
+    f.dur = r.info.duration || 0;
     f.status = '已探测';
   } else {
     f.status = '探测失败';
@@ -2659,6 +2832,15 @@ function syncFileStatus() {
 // ------------------------------------------------------------------ 工具调用
 function useTool(kind, name) {
   if (kind === 'jyexport') jyReset();
+  // AI 生成视频（原版 ToolsAiVideo）：厂商视频生成通道未接入，明确告知而不是假装能用
+  if (kind === 'aivideo') {
+    showModal(name, `<div class="hint" style="line-height:1.9">
+      原版这里走厂商「文生视频 / 图生视频」算力通道，本机还没有接入对应的视频生成接口。<br>
+      已接入并可用的视频能力：图片/视频对口型、短剧生成开头、批量合并、消重专家、画面匹配解说。<br><br>
+      如果你有可用的视频生成 API（OpenAI 兼容或火山方舟），告诉我接口地址与模型名，我可以照现在的生图通道方式接进来。
+    </div>`, [{ t: '知道了', cls: 'primary', fn: closeModal }]);
+    return;
+  }
   const need = {
     text: { links: true, dir: true, hint: '每个视频链接一行（按回车区分），逐个提交云端提取文案，保存为 文案_n.txt' },
     sub: { multi: true, hint: '导入 mp3 / mp4，批量识别语音 → 在源文件旁生成 TXT 文本或 SRT 字幕（选了火山就走火山，否则本机模型）' },
@@ -2679,6 +2861,7 @@ function useTool(kind, name) {
     opening: { none: true },
     chat: { none: true },
     revprompt: { input: true, hint: '选择视频，先压到短边 480 再由 AI 反推提示词（需先在首页配置算力 AIKey）' },
+    aiimg: { text: true, hint: '输入画面描述（提示词），按所选比例出图；模型取「AI模型配置」里的生图槽位' },
     framerec: { multi: true, hint: '导入视频，切镜头后逐镜头抽 4~12 帧做画面识别，结果写 <原名>_hua.json（需程序目录有 video_split.exe）' },
     djparse: { multi: true, hint: '导入短剧视频（可多选；>100MB 的 mp4 会先压到短边 480），批量识别后写 <原名>_duanju_scene.json' },
     lipimg: { custom: true, hint: '导入一张核心人物图片 + 一段驱动音频（或切到文本驱动填文案），生成数字人口播视频（按音频时长计费）' },
@@ -2821,6 +3004,12 @@ function useTool(kind, name) {
         <input class="input" id="wmY" placeholder="y" style="width:70px" value="0">
         <input class="input" id="wmW" placeholder="w" style="width:70px" value="300">
         <input class="input" id="wmH" placeholder="h" style="width:70px" value="120"></div>` : ''}
+    ${kind === 'aiimg' ? `<div class="row" style="margin-top:6px"><label class="k">画面比例</label>
+        <select class="input" id="aiImgSize" style="width:190px">
+          <option value="1080x1920">9:16 竖版</option>
+          <option value="1920x1080">16:9 横版</option>
+          <option value="1024x1024">1:1 方图</option>
+        </select></div>` : ''}
     ${kind === 'qual' ? `<div class="row"><label class="k">放大倍数</label>
         <select class="input" id="qualScale" style="width:120px"><option>2</option><option>1</option></select></div>` : ''}
     ${need.jy ? `
@@ -2955,6 +3144,22 @@ async function runTool(kind) {
     out.innerHTML = `<div class="hint green">反推完成</div>
       <textarea class="input" id="revText" style="width:100%;height:200px;margin-top:8px">${esc(r.text)}</textarea>
       <div class="row"><span class="link" onclick="copyRevText()">复制</span></div>`;
+    return;
+  }
+
+  // AI 生成图片（原版 ToolsAiImage）
+  if (kind === 'aiimg') {
+    const prompt = ($('#toolText') ? $('#toolText').value : '').trim();
+    if (!prompt) { out.innerHTML = '<span class="hint red">请输入画面描述</span>'; return; }
+    out.innerHTML = '<span class="hint">正在生成图片…</span>';
+    const r = await api('/api/tool', { tool: 'imggen', prompt, size: $('#aiImgSize') ? $('#aiImgSize').value : '1024x1024' });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    out.innerHTML = `<div class="hint green">已生成 · ${esc(r.size)} · ${Math.round((r.bytes || 0) / 1024)} KB · ${r.ms} ms</div>
+      <img src="${esc(r.url)}" style="max-width:100%;max-height:56vh;margin-top:8px;border-radius:6px;display:block">
+      <div class="hint" style="margin-top:6px;word-break:break-all">${esc(r.file)}</div>
+      <div class="row" style="margin-top:6px">
+        <span class="link" onclick="openPath('${esc(r.file).replace(/\\/g, '\\\\')}')">打开目录</span>
+      </div>`;
     return;
   }
 
@@ -3246,12 +3451,12 @@ function showApiHelp() {
 // ------------------------------------------------------------------ 短剧解说（原版 DuanJuJieshuo）
 const DJ = {
   file: '', brief: '', ana: null, items: [], busy: '', msg: '', res: null,
-  kaitou: '', need_jieshuo: true, ratio: 80, yasuo: 'auto', lang: '中文',
+  kaitou: '', need_jieshuo: true, ratio: 30, yasuo: 'none', yasuo_think: false, lang: '中文',
   jieshuo_req: '', jiewei: '', burn: true, draft: true, out_name: '', draft_name: ''
 };
 const DJ_KAITOU = [['', '不加开头'], ['gouxue', '狗血开头（素材库）'], ['yuanpian', '原片素材开头']];
-const DJ_YASUO = [['auto', '自动精简（约 50%~60%）'], ['to30', '精简到约 30%'], ['to50', '精简到约 50%'],
-  ['to80', '精简到约 80%'], ['retell', '重述剧情（可重排画面）'], ['none', '不精简']];
+const DJ_YASUO = [['none', '不压缩'], ['auto', '自动压缩'], ['to30', '压缩到30%'], ['to50', '压缩到50%'],
+  ['to80', '压缩到80%'], ['retell', '自动重述剧情']];
 const DJ_LANGS = ['中文', '英语', '日语', '韩语', '西班牙语', '葡萄牙语'];
 const DJ_TYPE = { narration: '解说', hua: '画面', srt: '字幕' };
 
@@ -3288,7 +3493,7 @@ async function djGenerate() {
   if (!DJ.file) return toast('请先导入视频', 'err');
   DJ.busy = '生成中…'; DJ.msg = '正在生成开头 + 正片解说文案（较慢，请耐心等待）'; renderDuanju();
   const r = await api('/api/duanju/generate', { path: DJ.file, kaitou_mode: DJ.kaitou, need_jieshuo: DJ.need_jieshuo,
-    ratio_percent: DJ.ratio, yasuo_mode: DJ.yasuo, lang_name: DJ.lang, jieshuo_req: DJ.jieshuo_req,
+    ratio_percent: DJ.ratio, yasuo_mode: DJ.yasuo, yasuo_think: DJ.yasuo_think, lang_name: DJ.lang, jieshuo_req: DJ.jieshuo_req,
     jiewei_path: DJ.jiewei });
   DJ.busy = '';
   if (!r.ok) { DJ.msg = '生成失败'; renderDuanju(); return toast(r.error, 'err'); }
@@ -3351,7 +3556,9 @@ function djItemsHtml() {
       <td>${djSec(it.duration)}</td>
     </tr>`;
   }).join('');
-  return `<table class="tbl"><thead><tr><th style="width:44px">#</th><th style="width:70px">类型</th>
+  const total = DJ.items.reduce((s, it) => s + (+it.duration || 0), 0);
+  return `<div class="hint" style="margin:6px 0">共 ${DJ.items.length} 段 · 预计成片时长 ${djSec(total)}</div>
+    <table class="tbl"><thead><tr><th style="width:44px">#</th><th style="width:70px">类型</th>
     <th>文案（解说段可改）</th><th style="width:130px">原片区间</th><th style="width:80px">原片时长</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
 }
@@ -3389,14 +3596,27 @@ function renderDuanju() {
       </div>
       <div class="row">
         <label class="k">解说比例：</label>
-        <div class="grow">${slider('djRatio', 20, 150, 5, DJ.ratio, "djSet('ratio', this.valueAsNumber)", 'v => Math.round(v) + "%"')}</div>
-        <span class="hint">越低解说越少、越依赖原片对话</span>
+        <div class="grow">${slider('djRatio', 10, 100, 5, DJ.ratio, "djSet('ratio', this.valueAsNumber)", 'v => Math.round(v) + "%"')}</div>
+        <span class="hint">解说词占视频的比例，数值越高解说旁白越多、原片越少</span>
       </div>
-      <div class="row">
-        <label class="k">压缩程度：</label>
-        <select class="input" style="width:240px" onchange="djSet('yasuo', this.value)">
-          ${DJ_YASUO.map(([v, n]) => `<option value="${v}" ${DJ.yasuo === v ? 'selected' : ''}>${n}</option>`).join('')}
-        </select>
+      <div class="row" style="align-items:flex-start">
+        <label class="k" style="padding-top:5px">压缩剧情：</label>
+        <div class="grow">
+          <div class="row" style="margin:0;gap:10px;flex-wrap:wrap">
+            ${DJ_YASUO.map(([v, n]) => pill('djy', v, n, DJ.yasuo, `djSet('yasuo','${v}'); renderDuanju()`)).join('')}
+          </div>
+          <div class="hint" style="margin-top:8px;line-height:1.7">不压缩：保留全部片段，不做删减。<br>自动压缩：由 AI 自动判断压缩程度并挑选保留片段。<br>压缩到30%/50%/80%：由 AI 结合实际情况压缩，最终保留片段累计时长约为原片段的对应比例。<br>自动重述剧情：可删除冗余片段、打乱画面顺序重排，重排后直接连播仍完整连贯，且画面不重复、对话不断句。</div>
+        </div>
+      </div>
+      <div class="row" style="align-items:flex-start">
+        <label class="k" style="padding-top:5px">压缩剧情是否开启思考模式：</label>
+        <div class="grow">
+          <div class="row" style="margin:0;gap:10px">
+            ${pill('djthink', '0', '不开启', DJ.yasuo_think ? '1' : '0', `djSet('yasuo_think', false); renderDuanju()`)}
+            ${pill('djthink', '1', '开启', DJ.yasuo_think ? '1' : '0', `djSet('yasuo_think', true); renderDuanju()`)}
+          </div>
+          <div class="hint" style="margin-top:8px;line-height:1.7">开启后 AI 在挑选剧情片段时会进入深度思考模式，挑片更连贯、更少切断台词，但等待时间更长。</div>
+        </div>
       </div>
       <div class="row">
         <label class="k">输出语言：</label>
@@ -3416,9 +3636,34 @@ function renderDuanju() {
     </div>
   </section>
 
-  <!-- 3 生成与导出 -->
+  <!-- 3 选择配音员 -->
   <section class="card">
-    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 生成与导出</h3></div>
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 选择配音员</h3>
+      <span class="hint" style="margin-left:auto">成片解说按这里选的配音方式与配音员合成</span></div>
+    <div class="card-body">
+      <div class="row">${voiceBtnHtml()}</div>
+    </div>
+  </section>
+
+  <!-- 3.5 配置剪映导出设置模板（原版短剧页底部入口卡） -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>配置剪映导出设置模板</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn primary" onclick="djSaveJyTpl()">保存配置</button>
+        <button class="btn ghost" onclick="showGuide()">20G 模型包教程</button>
+        <button class="btn ghost" onclick="jyHelp()">如何设置剪映目录</button>
+        <button class="btn ghost" onclick="go('jianyingcfg')">打开导出剪映配置</button>
+      </div>
+      <div class="hint">导出的剪映草稿按「导出剪映配置」里的模板生成：字体 ${esc((S.settings.jianying || {}).sub_font || '默认随机')}
+        · 字号 ${esc(String((S.settings.jianying || {}).sub_font_size || ''))}
+        · 每行 ${esc(String((S.settings.jianying || {}).sub_max_chars || ''))} 字。</div>
+    </div>
+  </section>
+
+  <!-- 4 生成与导出 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>4 · 生成与导出</h3></div>
     <div class="card-body">
       <div class="row">
         <button class="btn blue" onclick="djGenerate()" ${DJ.busy ? 'disabled' : ''}>开始生成</button>
@@ -3457,9 +3702,199 @@ function djResHtml() {
 }
 
 function onDjKaitou(v) { DJ.kaitou = v; renderDuanju(); }
+
+// 短剧页「配置剪映导出设置模板 → 保存配置」：把当前剪映模板重新落盘（值本来就是即时保存的）
+async function djSaveJyTpl() {
+  const jy = S.settings.jianying || {};
+  const r = await api('/api/settings', {
+    jianying: {
+      jianying_dir: jy.jianying_dir || '', sub_font: jy.sub_font || null,
+      sub_font_size: jy.sub_font_size || 0, sub_max_chars: jy.sub_max_chars || 16,
+      end_padding_ms: jy.end_padding_ms || 500, use_bgm: !!jy.use_bgm
+    }
+  });
+  if (!r.ok) return toast(r.error, 'err');
+  S.settings = r.settings;
+  toast('剪映导出设置模板已保存', 'ok');
+}
 function djPickJiewei() {
   pickerMode = { multi: false, kind: 'video', cb: (p) => { DJ.jiewei = p; renderDuanju(); } };
   showBrowser(prevDir || '', false);
+}
+
+// ------------------------------------------------ 批量生成短剧解说（原版是独立窗口）
+// 原版：导入素材 / 清空当前任务 / 表格（文件名·视频解析数据·状态）/
+// 是否添加开头 · 是否进行解说 · 燃剪压缩比例（默认 100%）· 是否添加结尾引导视频 · 是否深度思考 /
+// 选择配音员 / 立即批量处理。我们逐条串行调用生成 + 导出，行内实时更新状态。
+const BD = {
+  files: [], status: {}, running: false,
+  cfg: { kaitou: false, jieshuo: true, yasuo_pct: 100, jiewei: false, jiewei_path: '', deep: false }
+};
+
+function bdSet(k, v) { BD.cfg[k] = v; renderBatchDuanju(); }
+function bdName(p) { return (p || '').split('\\').pop(); }
+
+// 燃剪压缩比例（百分比）→ 管线里的压缩档位
+function bdYasuo() {
+  const v = +BD.cfg.yasuo_pct || 100;
+  if (v >= 100) return 'none';
+  if (v >= 75) return 'to80';
+  if (v >= 45) return 'to50';
+  if (v >= 25) return 'to30';
+  return 'auto';
+}
+
+function bdPipei(items) {
+  return (items || []).map(it => ({
+    id: it.id, type: it.type || it.kind || 'hua', text: it.text || '', org: it.org || '',
+    video_path: it.video_path || '', cover_path: it.cover_path || '',
+    sta: +it.sta || 0, end: +it.end || 0, duration: +it.duration || 0
+  }));
+}
+
+function bdImport() {
+  folderMode = false;
+  pickerMode = { multi: true, kind: 'video', cb: null, target: null, key: null, multiCb: BD.files, onAdd: () => renderBatchDuanju() };
+  showBrowser(prevDir || '', true);
+}
+
+function bdClear() {
+  if (BD.running) return toast('正在批量处理，等跑完再清空', 'err');
+  BD.files = []; BD.status = {}; renderBatchDuanju();
+}
+
+function bdPickJiewei() {
+  pickerMode = { multi: false, kind: 'video', cb: (p) => { BD.cfg.jiewei_path = p; renderBatchDuanju(); } };
+  showBrowser(prevDir || '', false);
+}
+
+function bdStatus(p, state, info, out) {
+  BD.status[p] = { state, info: info || '', out: out || '' };
+  renderBatchDuanju();
+}
+
+async function bdStart() {
+  if (BD.running) return;
+  if (!BD.files.length) return toast('请先导入素材', 'err');
+  if (BD.cfg.jiewei && !BD.cfg.jiewei_path) return toast('已选「添加结尾」但没选引导视频', 'err');
+  BD.running = true; renderBatchDuanju();
+  let okN = 0, errN = 0;
+  for (const p of BD.files.slice()) {
+    bdStatus(p, '生成中…');
+    const g = await api('/api/duanju/generate', {
+      path: p,
+      kaitou_mode: BD.cfg.kaitou ? 'gouxue' : '',
+      need_jieshuo: BD.cfg.jieshuo,
+      ratio_percent: 100,
+      yasuo_mode: bdYasuo(),
+      yasuo_think: BD.cfg.deep,
+      lang_name: '中文',
+      jieshuo_req: '',
+      jiewei_path: BD.cfg.jiewei ? BD.cfg.jiewei_path : ''
+    });
+    if (!g.ok) { errN++; bdStatus(p, '失败', g.error || '生成失败'); continue; }
+    bdStatus(p, '导出中…', `${g.count} 段`);
+    const e = await api('/api/duanju/export', {
+      path: p, pipei: bdPipei(g.items || []), burn_sub: true, draft: true, draft_name: '', out_name: ''
+    });
+    if (!e.ok) { errN++; bdStatus(p, '失败', e.error || '导出失败'); continue; }
+    okN++;
+    bdStatus(p, '完成', `${e.count} 段${e.draft ? ' · 已出草稿' : ''}`, e.out || '');
+  }
+  BD.running = false; renderBatchDuanju();
+  toast(`批量处理结束：成功 ${okN} 个，失败 ${errN} 个`, errN ? 'err' : 'ok');
+}
+
+function renderBatchDuanju() {
+  const c = BD.cfg;
+  const rows = BD.files.map((p, i) => {
+    const st = BD.status[p] || {};
+    return `<tr>
+      <td>${i + 1}</td>
+      <td>${esc(bdName(p))}</td>
+      <td><span class="hint">${esc(st.info || '')}</span></td>
+      <td>${st.state ? `<span style="color:${st.state === '失败' ? '#ff9b9b' : st.state === '完成' ? '#7ee08a' : '#9fd0ff'}">${esc(st.state)}</span>` : '<span class="hint">待处理</span>'}
+        ${st.out ? `<button class="btn ghost sm" style="margin-left:8px" onclick="playFile('${esc(st.out).replace(/\\/g, '\\\\')}')">播放</button>` : ''}</td>
+    </tr>`;
+  }).join('');
+  $('#view').innerHTML = `
+  <!-- 1 导入素材 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 导入素材</h3>
+      <span class="hint" style="margin-left:auto">每条素材自动解析剧情 → 生成文案 → 配音 → 出成片 + 剪映草稿</span></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="bdImport()" ${BD.running ? 'disabled' : ''}>导入素材</button>
+        <button class="btn ghost" onclick="bdClear()" ${BD.running ? 'disabled' : ''}>清空当前任务</button>
+        <span class="hint" style="margin-left:8px">${BD.files.length ? `共 ${BD.files.length} 条素材` : '未导入素材'}</span>
+        ${BD.running ? '<span class="hint" style="margin-left:8px;color:#9fd0ff">正在批量处理，请勿关闭页面…</span>' : ''}
+      </div>
+      <table class="tbl" style="margin-top:10px"><thead><tr><th style="width:44px">#</th>
+        <th style="width:300px">文件名</th><th>视频解析数据</th><th style="width:220px">状态</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="4" class="hint">还没有素材，点「导入素材」多选视频</td></tr>'}</tbody></table>
+    </div>
+  </section>
+
+  <!-- 2 任务设置 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 任务设置</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <label class="k">是否添加开头：</label>
+        <div class="grow" style="display:flex;gap:22px">
+          ${rad('bdkt', '1', '是', c.kaitou ? '1' : '0', "bdSet('kaitou', true)")}
+          ${rad('bdkt', '0', '否', c.kaitou ? '1' : '0', "bdSet('kaitou', false)")}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">是否进行解说：</label>
+        <div class="grow" style="display:flex;gap:22px">
+          ${rad('bdjs', '1', '是', c.jieshuo ? '1' : '0', "bdSet('jieshuo', true)")}
+          ${rad('bdjs', '0', '否', c.jieshuo ? '1' : '0', "bdSet('jieshuo', false)")}
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">燃剪压缩比例：</label>
+        <button class="btn ghost sm" onclick="bdSet('yasuo_pct', Math.max(10, (+BD.cfg.yasuo_pct || 100) - 10))">−</button>
+        <input class="input" style="width:80px;text-align:center" value="${c.yasuo_pct}"
+          onchange="bdSet('yasuo_pct', Math.min(100, Math.max(10, +this.value || 100)))">
+        <button class="btn ghost sm" onclick="bdSet('yasuo_pct', Math.min(100, (+BD.cfg.yasuo_pct || 100) + 10))">＋</button>
+        <span class="hint" style="margin-left:6px">%</span>
+        <span class="hint" style="margin-left:10px">100% ＝ 不压缩；越低保留片段越少</span>
+      </div>
+      <div class="row">
+        <label class="k">是否添加结尾：</label>
+        <div class="grow" style="display:flex;gap:22px;align-items:center;flex-wrap:wrap">
+          ${rad('bdjw', '1', '添加结尾引导视频', c.jiewei ? '1' : '0', "bdSet('jiewei', true)")}
+          ${rad('bdjw', '0', '不添加', c.jiewei ? '1' : '0', "bdSet('jiewei', false)")}
+          <button class="btn ghost sm" onclick="bdPickJiewei()">选择引导视频</button>
+          <span class="hint">${c.jiewei_path ? esc(bdName(c.jiewei_path)) : '未选择'}</span>
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">是否深度思考：</label>
+        <div class="grow" style="display:flex;gap:22px">
+          ${rad('bddeep', '1', '开启', c.deep ? '1' : '0', "bdSet('deep', true)")}
+          ${rad('bddeep', '0', '不开启', c.deep ? '1' : '0', "bdSet('deep', false)")}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 选择配音员 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 选择配音员</h3></div>
+    <div class="card-body"><div class="row">${voiceBtnHtml()}</div></div>
+  </section>
+
+  <!-- 4 立即批量处理 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>4 · 立即批量处理</h3></div>
+    <div class="card-body">
+      <button class="btn primary" onclick="bdStart()" ${BD.running || !BD.files.length ? 'disabled' : ''}>立即批量处理</button>
+      <span class="hint" style="margin-left:10px">逐条串行：解析 → 生成 → 导出成片与剪映草稿</span>
+    </div>
+  </section>`;
 }
 
 // ------------------------------------------------------------------ 影视解说（原版 YingShiJieShuo）
@@ -3469,6 +3904,19 @@ const YS = {
   mytext: '', burn: true, draft: true, res: null
 };
 const YS_MODE = [['ai', 'AI生成'], ['myscript', '我来指定']];
+// 提示词模板（原版「选择提示词模板」）：选中后把要求填进对话输入框，可再改
+const YS_TPL = [
+  { name: '悬念开场·剧情解说', text: '用悬念开场，前 3 句抛出最大的反转钩子，中间按剧情顺序讲清人物关系，结尾留一句钩子，全程不剧透结局。' },
+  { name: '情感共情·人物故事', text: '以人物情感为主线，多讲人物心理与动机，少念台词，语气克制、有温度，结尾给一句治愈的总结。' },
+  { name: '快节奏·爽点复盘', text: '节奏快、句子短，按「冲突 → 反杀 → 结果」拆解爽点，每 2~3 句一个信息点，不要铺垫。' },
+  { name: '科普讲解·细节拆解', text: '按科普口吻讲，重点解释剧情里的设定、道具和伏笔，语言平实，避免夸张形容词。' }
+];
+
+function ysUseTpl(v) {
+  const t = YS_TPL[+v];
+  const el = $('#ysInput');
+  if (t && el) el.value = t.text;
+}
 
 function ysSec(x) { return (x || 0).toFixed(1) + 's'; }
 function ysRatio() { return YS.yuanpian === '不穿插' ? 1.0 : 0.7; }
@@ -3623,12 +4071,29 @@ function renderYingshi() {
         <textarea class="input grow" style="height:120px" placeholder="粘贴自己的解说文案；也可以发到下面的对话框让 AI 按句拆开/润色"
           onchange="ysSet('mytext', this.value)">${esc(YS.mytext)}</textarea>
       </div>` : ''}
+      <div class="row">
+        <label class="k">提示词模板：</label>
+        <select class="input" style="width:230px" onchange="ysUseTpl(this.value)">
+          <option value="">不使用模板（自己写要求）</option>
+          ${YS_TPL.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}
+        </select>
+        <span class="hint">选中后把模板要求填进下方「对话写稿」的输入框，可再改</span>
+      </div>
     </div>
   </section>
 
-  <!-- 3 对话写稿 -->
+  <!-- 3 选择配音员 -->
   <section class="card">
-    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 对话写稿</h3>
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 选择配音员</h3>
+      <span class="hint" style="margin-left:auto">成片解说按这里选的配音方式与配音员合成</span></div>
+    <div class="card-body">
+      <div class="row">${voiceBtnHtml()}</div>
+    </div>
+  </section>
+
+  <!-- 4 对话写稿 -->
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>4 · 对话写稿</h3>
       <span class="hint" style="margin-left:auto">${YS.mode === 'ai' ? 'AI 按剧情写解说' : '按你的文案改写/拆句'}</span></div>
     <div class="card-body">
       ${ysChatHtml()}
@@ -3644,9 +4109,9 @@ function renderYingshi() {
     </div>
   </section>
 
-  <!-- 4 确认并匹配导出 -->
+  <!-- 5 确认并匹配导出 -->
   <section class="card">
-    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>4 · 确认文案并匹配导出</h3></div>
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>5 · 确认文案并匹配导出</h3></div>
     <div class="card-body">
       ${ysScriptHtml()}
       <div class="row" style="margin-top:8px">

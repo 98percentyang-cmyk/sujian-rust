@@ -12,6 +12,57 @@ use std::path::{Path, PathBuf};
 
 use sj_media::Segment;
 
+// ---------------------------------------------------------------- 手动导入 SRT
+
+/// 解析 SRT 时间轴 `00:00:01,000` / `00:00:01.000`
+fn srt_ts(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    let mut it = s.split(':');
+    let h: f64 = it.next()?.trim().parse().ok()?;
+    let m: f64 = it.next()?.trim().parse().ok()?;
+    let sec: f64 = it.next()?.trim().parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+/// 解析 SRT 文本为分段（原版「手动导入SRT【免费】」：直接吃用户自己的字幕，不跑识别）
+pub fn parse_srt(text: &str) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    let body = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    for blk in body.split("\n\n") {
+        let lines: Vec<&str> = blk.lines().map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let idx = lines.iter().position(|l| l.contains("-->"));
+        let Some(i) = idx else { continue };
+        let mut tp = lines[i].split("-->");
+        let (Some(a), Some(b)) = (tp.next().and_then(srt_ts), tp.next().and_then(srt_ts)) else {
+            continue;
+        };
+        let txt = lines[i + 1..].join(" ").trim().to_string();
+        if b > a && !txt.is_empty() {
+            out.push(Segment { start: a, end: b, text: txt });
+        }
+    }
+    out
+}
+
+/// 导入用户 SRT 并写成该视频的字幕缓存，返回（段数, srt.json 路径）
+pub fn import_srt(video: &Path, srt: &Path) -> Result<(usize, PathBuf)> {
+    let text = std::fs::read_to_string(srt)
+        .with_context(|| format!("读取 SRT 失败：{}", srt.display()))?;
+    let segs = parse_srt(&text);
+    if segs.is_empty() {
+        bail!("这个 SRT 没解析出任何字幕段（确认是标准 SRT 格式）");
+    }
+    let cp = write_cache(video, &segs)
+        .unwrap_or_else(|| video.with_extension("srt.json"));
+    if !cp.is_file() {
+        write_srt_json(&cp, &segs)?;
+    }
+    Ok((segs.len(), cp))
+}
+
 // ---------------------------------------------------------------- srt.json
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +304,23 @@ pub async fn recognize_file(ffmpeg: &Path, input: &Path, cfg: &AsrCfg<'_>, work:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_srt_basic() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,500\r\n第一句\r\n台词\r\n\r\n2\r\n00:00:03.200 --> 00:00:04.000\r\n第二句\r\n";
+        let segs = parse_srt(srt);
+        assert_eq!(segs.len(), 2);
+        assert!((segs[0].start - 1.0).abs() < 1e-9);
+        assert!((segs[0].end - 2.5).abs() < 1e-9);
+        assert_eq!(segs[0].text, "第一句 台词");
+        assert!((segs[1].start - 3.2).abs() < 1e-9);
+        assert_eq!(segs[1].text, "第二句");
+    }
+
+    #[test]
+    fn parse_srt_garbage_is_empty() {
+        assert!(parse_srt("没有时间轴的文本\n\n随便两行").is_empty());
+    }
 
     #[test]
     fn srt_json_roundtrip() {
