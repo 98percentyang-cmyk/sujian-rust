@@ -2273,6 +2273,86 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
         }
+        "dedup_expert" => {
+            // 消重专家：逐文件随机缩放/变速/色相/帧率 + 同码率量级重编码
+            let files: Vec<PathBuf> = str_list(&body, "files")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if files.is_empty() {
+                return Json(json!({"ok": false, "error": "请先导入要处理的视频"}));
+            }
+            let auto_title = body.get("auto_title").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dir = pick_dir(&body, &out_dir);
+            std::fs::create_dir_all(&dir).ok();
+            let cfg = app.cfg();
+            let model = if s.models.script.model.trim().is_empty() {
+                cfg.llm_model.clone()
+            } else {
+                s.models.script.model.clone()
+            };
+            if auto_title && (cfg.llm_key.trim().is_empty() || model.trim().is_empty()) {
+                return Json(json!({"ok": false, "error": "自动改标题需要先在设置里配置文案模型与 API Key"}));
+            }
+            let mut occupied: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            let mut items: Vec<Value> = Vec::new();
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(12345);
+            for p in &files {
+                let old = file_name_of(&p.to_string_lossy());
+                let stem = p
+                    .file_stem()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let title = if auto_title {
+                    match sj_pipeline::tools_extra::ai_title(&cfg, &model, &stem, 30).await {
+                        Ok(t) => t,
+                        Err(_) => sj_pipeline::tools_extra::compute_new_name(&old)
+                            .trim_end_matches(".mp4")
+                            .to_string(),
+                    }
+                } else {
+                    let c = sj_pipeline::tools_extra::compute_new_name(&format!("{stem}.mp4"));
+                    c.trim_end_matches(".mp4").to_string()
+                };
+                let title = if title.trim().is_empty() { "video".to_string() } else { title };
+                let target = sj_pipeline::tools_extra::unique_target(&dir, &format!("{title}.mp4"), &occupied);
+                occupied.insert(target.to_string_lossy().to_lowercase());
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                match sj_pipeline::tools_extra::dedup_expert(
+                    &tools.ffmpeg,
+                    &tools.ffprobe,
+                    p,
+                    &target,
+                    tools.encoder,
+                    seed,
+                )
+                .await
+                {
+                    Ok(prm) => {
+                        ok_n += 1;
+                        items.push(json!({
+                            "old": old,
+                            "new": target.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                            "status": "已处理",
+                            "params": prm,
+                            "file": target.to_string_lossy(),
+                            "url": format!("/api/file?path={}", urlenc(&target.to_string_lossy())),
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({"old": old, "status": "失败", "error": format!("{e:#}")}));
+                    }
+                }
+            }
+            Json(json!({"ok": true, "done": ok_n, "failed": fail_n, "items": items}))
+        }
         "list_files" => {
             // 批量重命名用：列文件夹里的文件（原版 Directory.GetFiles，不递归）
             let dir = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();

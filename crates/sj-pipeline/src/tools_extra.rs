@@ -546,6 +546,169 @@ pub async fn ai_title(
     Ok(t)
 }
 
+// ---------------------------------------------------------------- 消重专家（ToolsVideoDedupExpert）
+
+/// 极简 xorshift 随机源（原版用 System.Random；这里不引三方依赖）
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        let mut s = seed;
+        if s == 0 {
+            s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        }
+        Rng(s | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    /// [0,1)
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + self.unit() * (hi - lo)
+    }
+}
+
+/// 一次消重处理实际用的随机参数（回给界面展示）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DedupParams {
+    pub scale: f64,
+    pub speed: f64,
+    pub hue: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    pub has_audio: bool,
+}
+
+fn make_even(v: f64) -> u32 {
+    let n = v.round().max(2.0) as u32;
+    (n / 2) * 2
+}
+
+/// 原版 `ToolsVideoDedupExpert.RunWithEncoder`：随机缩放/变速/色相/帧率 + 同码率量级重编码
+pub async fn dedup_expert(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    input: &Path,
+    out: &Path,
+    enc: Encoder,
+    seed: u64,
+) -> Result<DedupParams> {
+    let info = sj_media::probe(ffprobe, input)?;
+    let mut rng = Rng::new(seed ^ (input.to_string_lossy().len() as u64) << 17);
+    let scale_factor = rng.range(0.9, 1.0);
+    let speed = rng.range(0.95, 1.05);
+    let hue = rng.range(-6.0, 6.0);
+    let fps = rng.range(24.0, 30.0);
+    let target_w = make_even(info.width as f64 * scale_factor);
+    let target_h = make_even(info.height as f64 * scale_factor);
+    // 码率：原文件码率 × (0.95~1.15)，读不到就用 3000k（原版兜底）
+    let src_kbps = if info.duration > 0.0 && info.size_bytes > 0 {
+        (info.size_bytes as f64 * 8.0 / info.duration / 1000.0) as u32
+    } else {
+        0
+    };
+    let base = if src_kbps > 0 { src_kbps } else { 3000 };
+    let bitrate = (base as f64 * rng.range(0.95, 1.15)).round().max(200.0) as u32;
+
+    let mut vf = vec![format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+        w = target_w,
+        h = target_h
+    )];
+    if (speed - 1.0).abs() > 0.005 {
+        vf.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    vf.push(format!("hue=h={hue:.4}"));
+    vf.push(format!("fps={fps:.3}"));
+    vf.push("format=yuv420p".into());
+    let vf_str = vf.join(",");
+    let af = if info.has_audio && (speed - 1.0).abs() > 0.005 {
+        Some(format!("atempo={speed:.4}"))
+    } else {
+        None
+    };
+
+    let enc_args: Vec<&str> = match enc {
+        Encoder::Nvenc => vec!["h264_nvenc", "-preset", "p1"],
+        Encoder::Qsv => vec!["h264_qsv"],
+        _ => vec!["libx264", "-preset", "medium"],
+    };
+    let build = |codec: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = vec!["-y".into(), "-i".into(), input.to_string_lossy().to_string()];
+        a.push("-vf".into());
+        a.push(vf_str.clone());
+        if let Some(f) = &af {
+            a.push("-af".into());
+            a.push(f.clone());
+        }
+        a.push("-c:v".into());
+        a.extend(codec.iter().map(|s| s.to_string()));
+        a.push("-b:v".into());
+        a.push(format!("{bitrate}k"));
+        a.push("-pix_fmt".into());
+        a.push("yuv420p".into());
+        if info.has_audio {
+            a.push("-c:a".into());
+            a.push("aac".into());
+            a.push("-b:a".into());
+            a.push("128k".into());
+        } else {
+            a.push("-an".into());
+        }
+        a.push("-movflags".into());
+        a.push("+faststart".into());
+        a.push(out.to_string_lossy().to_string());
+        a
+    };
+
+    let params = DedupParams {
+        scale: scale_factor,
+        speed,
+        hue,
+        fps,
+        width: target_w,
+        height: target_h,
+        bitrate_kbps: bitrate,
+        has_audio: info.has_audio,
+    };
+
+    // 硬编优先，失败回退 CPU（原版同一策略）
+    let hw_try = matches!(enc, Encoder::Nvenc | Encoder::Qsv);
+    if hw_try {
+        if out.exists() {
+            let _ = std::fs::remove_file(out);
+        }
+        if sj_media::run_ffmpeg(ffmpeg, &build(&enc_args), info.duration, |_| {})
+            .await
+            .is_ok()
+            && out.exists()
+        {
+            return Ok(params);
+        }
+    }
+    if out.exists() {
+        let _ = std::fs::remove_file(out);
+    }
+    sj_media::run_ffmpeg(ffmpeg, &build(&["libx264", "-preset", "medium"]), info.duration, |_| {}).await?;
+    if !out.exists() {
+        bail!("消重处理未生成输出文件");
+    }
+    Ok(params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

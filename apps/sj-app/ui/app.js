@@ -1128,6 +1128,7 @@ const TOOLS = [
   { g: '短剧相关', items: [
     { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'mergebatch' },
     { n: '视频信息提取', d: '检查识别缓存，把视频与字幕/画面/剧情缓存一起导出', c: 'green', ic: 'ⓘ', k: 'vinfo' },
+    { n: '消重专家', d: '随机缩放/变速/色相/帧率 + 同码率重编码，逐文件参数都不同', c: 'red', ic: '⧗', k: 'dedupexpert' },
     { n: '短剧生成开头', d: '导入正片，AI 生成狗血开头解说剧本并拼接导出剪映', c: 'blue', ic: '❝', k: 'opening' },
     { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' }
   ]},
@@ -2060,6 +2061,7 @@ function useTool(kind, name) {
     compress: { input: true, dir: true, hint: '选择视频，短边压到 480p（硬件编码优先，失败自动回退 CPU）' },
     transcode: { input: true, dir: true, hint: '选择视频，统一转成 H.264；音频直接复制不重编码' },
     rename: { multi: true, hint: '导入要重命名的文件（可多次选择，也可添加整个文件夹）' },
+    dedupexpert: { multi: true, dir: true, hint: '导入多个视频，逐个随机缩放/变速/色相/帧率处理（输出参数互不相同）' },
     rewrite: { text: true, hint: '粘贴原始台词，选改写强度' },
     title: { text: true, hint: '粘贴文案，生成标题' },
     split: { text: true, hint: '粘贴长文案，按字数分行' },
@@ -2104,8 +2106,11 @@ function useTool(kind, name) {
         <input class="input grow" id="toolDir" placeholder="留空则输出到任务输出目录">
         <button class="btn ghost" onclick="pickDir('toolDir')">选择</button>
       </div>
-      <div class="row"><label class="k">文件名</label>
+      ${kind === 'compress' || kind === 'transcode' ? `<div class="row"><label class="k">文件名</label>
         <input class="input grow" id="toolName" placeholder="留空自动命名"></div>` : ''}
+    ` : ''}
+    ${kind === 'dedupexpert' ? `<div class="row" style="margin-top:6px">
+        <label class="k"><input type="checkbox" id="dedupTitle"> AI 改标题（每个文件单独生成，30 字内）</label></div>` : ''}
     ${kind === 'rename' ? `
       <div class="hint" style="margin-top:6px">规则：去掉 #话题 串、去空格，只保留汉字/字母数字/-/_</div>
       <div class="row" style="margin-top:6px">
@@ -2278,6 +2283,28 @@ async function runTool(kind) {
       return;
     }
     kind = 'merge';
+  }
+
+  // 消重专家：多文件逐个随机化处理
+  if (kind === 'dedupexpert') {
+    if (!toolFiles.length) { out.innerHTML = '<span class="hint red">请先导入视频</span>'; return; }
+    const r = await api('/api/tool', {
+      tool: 'dedup_expert', files: toolFiles,
+      dir: $('#toolDir') ? $('#toolDir').value.trim() : '',
+      auto_title: !!($('#dedupTitle') && $('#dedupTitle').checked)
+    });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const rows = (r.items || []).map(it => {
+      const p = it.params;
+      const info = p ? `缩放 ${(p.scale * 100).toFixed(1)}% · 速度 ${p.speed.toFixed(3)}× · 色相 ${p.hue.toFixed(1)} · ${p.fps.toFixed(1)}fps · ${p.width}×${p.height} · ${p.bitrate_kbps}k` : esc(it.error || '');
+      return `<tr><td style="padding:3px 6px">${esc(it.old)}</td>
+        <td style="padding:3px 6px;color:#8ab4f8">${esc(it.new || '')}</td>
+        <td style="padding:3px 6px;color:#888;font-size:11px">${info}</td></tr>`;
+    }).join('');
+    out.innerHTML = `<div class="hint green">成功 ${r.done}，失败 ${r.failed}</div>
+      <div style="max-height:260px;overflow:auto;margin-top:6px"><table style="font-size:12px;width:100%">${rows}</table></div>
+      ${r.done ? `<div class="row" style="margin-top:6px"><span class="link" onclick="openPath('${esc((r.items.find(i => i.file) || {}).file || '')}')">打开目录</span></div>` : ''}`;
+    return;
   }
 
   let body = { tool: kind, input: path, text };
