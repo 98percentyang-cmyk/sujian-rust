@@ -2192,6 +2192,60 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
         }
+        "reverse_prompt" => {
+            let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if input.is_empty() || !Path::new(&input).is_file() {
+                return Json(json!({"ok": false, "error": "请先导入视频文件。"}));
+            }
+            let key = s.api_key.trim().to_string();
+            if key.is_empty() {
+                return Json(json!({"ok": false, "error": "请先配置 AI Key。"}));
+            }
+            // 原版：先压到短边 480（-vsync cfr 在 ffmpeg8 用 -fps_mode cfr），再上传反推
+            let stem = Path::new(&input)
+                .file_stem()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_else(|| "video".into());
+            let compressed = work.join(format!("{}_480p.mp4", sj_core::safe_name(&stem)));
+            let vf = "scale='if(gt(iw,ih),-2,480)':'if(gt(iw,ih),480,-2)'";
+            let a: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-y".into(),
+                "-i".into(),
+                input.clone(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-crf".into(),
+                "30".into(),
+                "-fps_mode".into(),
+                "cfr".into(),
+                "-vf".into(),
+                vf.into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "96k".into(),
+                "-af".into(),
+                "aresample=async=1".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                compressed.to_string_lossy().to_string(),
+            ];
+            if let Err(e) = sj_media::run_ffmpeg(&tools.ffmpeg, &a, 0.0, |_| {}).await {
+                return Json(json!({"ok": false, "error": format!("压缩视频失败：{e:#}")}));
+            }
+            match sj_ai::reverse_video_prompt(&key, &compressed).await {
+                Ok(txt) => {
+                    let t = if txt.trim().is_empty() { "（未反推出提示词）".to_string() } else { txt };
+                    Json(json!({"ok": true, "text": t}))
+                }
+                Err(e) => Json(json!({"ok": false, "error": format!("反推失败：{e:#}")})),
+            }
+        }
         "watermark" => {
             let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let regions: Vec<(u32, u32, u32, u32)> = body

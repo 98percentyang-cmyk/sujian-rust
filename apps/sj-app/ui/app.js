@@ -704,6 +704,16 @@ async function heikStart() {
   toast(HEIK.msg, r.failed ? 'err' : 'ok');
 }
 
+// ---------------------------------------------------------- 反推提示词复制
+function copyRevText() {
+  const el = document.getElementById('revText');
+  if (!el || !el.value) { toast('暂无可复制的内容。', 'err'); return; }
+  navigator.clipboard.writeText(el.value).then(
+    () => toast('已复制到剪贴板。', 'ok'),
+    () => { el.select(); document.execCommand('copy'); toast('已复制到剪贴板。', 'ok'); }
+  );
+}
+
 // ---------------------------------------------------------- 导出剪映草稿（原版 ToolsJianyingExport）
 let JY = { dir: '', msg: '', drafts: [], sel: '', exportDir: '', resultHtml: '' };
 function jyReset() {
@@ -1720,7 +1730,8 @@ const TOOLS = [
   { g: 'AI相关', items: [
     { n: '文案改写', d: '把原始台词改写成可直接朗读的解说稿', c: 'blue', ic: '✎', k: 'rewrite' },
     { n: 'AI 生成标题', d: '根据文案生成带钩子的短视频标题', c: 'green', ic: '★', k: 'title' },
-    { n: '字幕分行', d: '按「字幕最多字数」把长文案切成一句一行', c: 'cyan', ic: '≡', k: 'split' }
+    { n: '字幕分行', d: '按「字幕最多字数」把长文案切成一句一行', c: 'cyan', ic: '≡', k: 'split' },
+    { n: '反推提示词', d: '导入视频，AI 反推可直接复用的视频生成提示词', c: 'purple', ic: '↺', k: 'revprompt' }
   ]}
 ];
 
@@ -2660,6 +2671,7 @@ function useTool(kind, name) {
     split: { text: true, hint: '粘贴长文案，按字数分行' },
     opening: { none: true },
     chat: { none: true },
+    revprompt: { input: true, hint: '选择视频，先压到短边 480 再由 AI 反推提示词（需先在首页配置算力 AIKey）' },
     jyexport: { jy: true, hint: '扫描剪映草稿目录 → 选一个草稿 → 把主轨道片段逐段导出为 mp4（libx264 / crf18）' },
     dl: { none: true }
   }[kind] || {};
@@ -2881,6 +2893,18 @@ async function runTool(kind) {
     out.innerHTML = `<div class="hint green">提取完成，共 ${r.count} 个文件</div>
       <div class="hint" style="margin-top:4px">${esc(r.dir)}</div>${miss}
       <div class="row" style="margin-top:6px"><span class="link" onclick="openPath('${esc(r.dir)}')">打开目录</span></div>`;
+    return;
+  }
+
+  // 反推提示词（原版 ToolsReverseVideoPrompt）
+  if (kind === 'revprompt') {
+    if (!path) { out.innerHTML = '<span class="hint red">请先导入视频文件</span>'; return; }
+    out.innerHTML = '<span class="hint">正在压缩视频并反推，可能需要几分钟…</span>';
+    const r = await api('/api/tool', { tool: 'reverse_prompt', input: path });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    out.innerHTML = `<div class="hint green">反推完成</div>
+      <textarea class="input" id="revText" style="width:100%;height:200px;margin-top:8px">${esc(r.text)}</textarea>
+      <div class="row"><span class="link" onclick="copyRevText()">复制</span></div>`;
     return;
   }
 

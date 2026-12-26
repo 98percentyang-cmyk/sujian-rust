@@ -1767,6 +1767,75 @@ pub async fn jike_upload_file(file: &Path, key: &str, mime: &str) -> Result<Stri
 
 const FENXI_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_FenxiFile";
 const FENXI_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetFenxiFileResult";
+const REVERSE_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_ReverseVideoPrompt";
+const REVERSE_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetReverseVideoPrompt";
+
+/// 原版 `ToolsReverseVideoPrompt`：上传（已压到 480 短边）→ 提交 `reverse-video-prompt` 任务 → 每 3s 轮询到成功/失败。
+/// 原版注释「不超时，直到成功或失败」，这里给 1 小时上限避免永久挂住。
+pub async fn reverse_video_prompt(key: &str, file: &Path) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    let mime = match file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        _ => "video/mp4",
+    };
+    let file_url = jike_upload_file(file, key, mime).await?;
+    let c = client(300)?;
+    let r = c
+        .post(REVERSE_SUBMIT_URL)
+        .form(&[("model_code", "reverse-video-prompt"), ("key", key.trim()), ("file_url", file_url.as_str())])
+        .send()
+        .await
+        .context("提交反推任务失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("提交反推任务返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let task_id = v.pointer("/data/task_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || task_id.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("提交失败");
+        bail!("{msg}");
+    }
+    let c2 = client(60)?;
+    for _ in 0..1200 {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let r = c2
+            .post(REVERSE_QUERY_URL)
+            .form(&[("task_id", task_id.as_str())])
+            .send()
+            .await
+            .context("查询反推结果失败")?;
+        let text = r.text().await.unwrap_or_default();
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+        if code != 1 {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("查询反推结果失败");
+            bail!("{msg}");
+        }
+        let status = v.pointer("/data/status").and_then(|x| x.as_str()).unwrap_or("");
+        if status == "completed" || status == "succeed" {
+            let content = v.pointer("/data/content").and_then(|x| x.as_str()).unwrap_or("");
+            return Ok(content.to_string());
+        }
+        if status == "failed" || status == "fail" {
+            let msg = v.pointer("/data/msg").and_then(|x| x.as_str()).unwrap_or("反推失败");
+            bail!("反推失败：{msg}");
+        }
+    }
+    bail!("反推超时（超过 1 小时）");
+}
+
 
 /// 原版 `RecognizeVideoAsync` + `SubmitAndPollFenxiAsync`：上传视频 → 模型链提交任务 → 每 3s 轮询（最多 120 次）→ 返回 content。
 /// 模型链：`model_code`（空则 `qwen3.8-max-econ`）→ `gemini-3.5-flash-lite-direct`，前一个失败自动切换下一个。
