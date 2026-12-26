@@ -450,3 +450,10 @@ select.input { cursor: pointer; }
   .q-search { width: 160px; }
   .q-media { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---- 物理去重 / 黑科技去重（原版 Piliang 两页） ---- */
+.hk-kernel{flex:1;border:1px solid #23303f;border-radius:10px;padding:12px 14px;cursor:pointer;background:#12161f;transition:.15s}
+.hk-kernel .t{font-size:14px;font-weight:600;color:#dbe6f5;margin-bottom:4px}
+.hk-kernel.on{border-color:#00e5ff;background:#0e5a66;box-shadow:0 0 0 1px #00e5ff inset}
+.hk-kernel.on .t{color:#eafcff}
+.hk-kernel:hover{border-color:#2f4a63}

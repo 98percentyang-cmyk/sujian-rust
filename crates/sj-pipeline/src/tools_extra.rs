@@ -549,10 +549,10 @@ pub async fn ai_title(
 // ---------------------------------------------------------------- 消重专家（ToolsVideoDedupExpert）
 
 /// 极简 xorshift 随机源（原版用 System.Random；这里不引三方依赖）
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let mut s = seed;
         if s == 0 {
             s = std::time::SystemTime::now()
@@ -562,7 +562,7 @@ impl Rng {
         }
         Rng(s | 1)
     }
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -571,10 +571,10 @@ impl Rng {
         x
     }
     /// [0,1)
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+    pub(crate) fn range(&mut self, lo: f64, hi: f64) -> f64 {
         lo + self.unit() * (hi - lo)
     }
 }

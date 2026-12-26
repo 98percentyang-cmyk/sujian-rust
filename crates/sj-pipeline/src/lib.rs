@@ -24,6 +24,7 @@ pub mod huazi;
 pub mod jianying_draft;
 pub mod products;
 pub mod prompts;
+pub mod quchong_pages;
 pub mod task;
 pub mod timeline;
 pub mod tools_extra;

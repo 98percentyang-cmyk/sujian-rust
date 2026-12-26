@@ -33,6 +33,8 @@ const PAGES = [
   { id: 'batch_jianying', title: '批量二创去重 [剪映版]', icon: 'batch', profile: 'batch_jianying', kind: 'batch' },
   { id: 'batch_zhichu', title: '批量二创去重 [直出版]', icon: 'batch', profile: 'batch_zhichu', kind: 'batch' },
   { id: 'batch_duanju', title: '批量生成短剧解说', icon: 'batchplay', profile: 'batch_duanju', kind: 'batch' },
+  { id: 'wuli', title: '物理去重', icon: 'zhichu' },
+  { id: 'heikeji', title: '黑科技去重', icon: 'duanju' },
   { group: '工具' },
   { id: 'tools', title: '常用工具', icon: 'tool' },
   { group: '系统设置' },
@@ -65,9 +67,12 @@ async function api(path, body) {
   const opt = body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   };
-  const r = await fetch(path, opt);
-  const j = await r.json().catch(() => ({ ok: false, error: '返回不是 JSON' }));
-  return j;
+  try {
+    const r = await fetch(path, opt);
+    return await r.json().catch(() => ({ ok: false, error: '返回不是 JSON' }));
+  } catch (e) {
+    return { ok: false, error: '请求失败：' + ((e && e.message) || e) };
+  }
 }
 
 function esc(s) {
@@ -112,6 +117,8 @@ function go(id) {
   v.scrollTop = 0;
   if (id === 'home') renderHome();
   else if (id === 'products') renderProducts();
+  else if (id === 'wuli') renderWuli();
+  else if (id === 'heikeji') renderHeikeji();
   else if (id === 'queue') renderQueue();
   else if (id === 'duanju') renderDuanju();
   else if (id === 'yingshi') renderYingshi();
@@ -391,6 +398,310 @@ async function createProduct() {
   toast(`项目「${name.trim()}」创建成功！` + (notes.length ? `（${notes.join('；')}）` : ''), 'ok');
   prodState.keyword = '';
   renderProducts();
+}
+
+// ------------------------------------------------------------------ 物理去重 / 黑科技去重（原版 Piliang 两页）
+
+let WULI = { cfg: null, busy: false, msg: '', results: [] };
+let HEIK = { busy: false, msg: '', results: [], sameDir: true, dir: '' };
+
+// 进入这两页时清空工具弹窗的文件列表，用独立的两份
+function qcFiles() { return toolFiles; }
+
+async function renderWuli() {
+  toolFiles = [];
+  const r = await api('/api/quchong/wuli/config');
+  if (r.ok) WULI.cfg = r.cfg;
+  else if (!WULI.cfg) WULI.cfg = {};
+  drawWuli();
+}
+
+function drawWuli() {
+  const c = WULI.cfg || {};
+  const on = k => !!c[k];
+  const num = (k, d) => (c[k] === undefined || c[k] === null ? d : c[k]);
+  $('#view').innerHTML = `
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 导入视频</h3>
+      <span class="hint" style="margin-left:auto">逐段随机 + 全局特效，纯本地处理，不联网</span></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="qcPickFiles()">导入视频</button>
+        <button class="btn ghost" onclick="qcClearFiles()">清空列表</button>
+        <span class="hint" style="margin-left:8px" id="qcCount"></span>
+      </div>
+      <div class="path-list" id="multiList" style="max-height:150px;overflow:auto"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 去重参数</h3></div>
+    <div class="card-body">
+      <div class="row">
+        ${chk('wUseBasic', '基础去重', on('use_basic_dedup'), "WULI.cfg.use_basic_dedup=this.checked")}
+        <span style="margin-left:18px"></span>
+        ${chk('wBFps', '帧率', on('basic_fps'), "WULI.cfg.basic_fps=this.checked")}
+        ${chk('wBBitrate', '码率', on('basic_bitrate'), "WULI.cfg.basic_bitrate=this.checked")}
+        ${chk('wBRes', '分辨率（低于 1080×1920 补到 1080×1920）', on('basic_resolution'), "WULI.cfg.basic_resolution=this.checked")}
+      </div>
+      <div class="row">
+        <label class="k">帧率区间：</label>
+        <input class="input" style="width:78px" type="number" step="0.1" value="${num('fps_min', 24)}" onchange="WULI.cfg.fps_min=parseFloat(this.value)||24">
+        <span class="hint">~</span>
+        <input class="input" style="width:78px" type="number" step="0.1" value="${num('fps_max', 30)}" onchange="WULI.cfg.fps_max=parseFloat(this.value)||30">
+        <label class="k" style="margin-left:22px">码率：</label>
+        <div class="grow" style="display:flex;gap:16px;align-items:center">
+          ${rad('wBm', 1, '按原码率倍率', num('bitrate_mode', 1) | 0, "WULI.cfg.bitrate_mode=1;drawWuli()")}
+          ${rad('wBm', 2, '固定码率', num('bitrate_mode', 1) | 0, "WULI.cfg.bitrate_mode=2;drawWuli()")}
+          ${(num('bitrate_mode', 1) | 0) === 2
+            ? `<input class="input" style="width:90px" type="number" value="${num('bitrate_fixed', 3000)}" onchange="WULI.cfg.bitrate_fixed=parseInt(this.value)||3000"> kbps`
+            : `<input class="input" style="width:70px" type="number" step="0.05" value="${num('bitrate_mult_min', 1)}" onchange="WULI.cfg.bitrate_mult_min=parseFloat(this.value)||1">
+               <span class="hint">~</span>
+               <input class="input" style="width:70px" type="number" step="0.05" value="${num('bitrate_mult_max', 1.3)}" onchange="WULI.cfg.bitrate_mult_max=parseFloat(this.value)||1.3"> 倍`}
+        </div>
+      </div>
+      <div class="hr"></div>
+      <div class="row">
+        ${chk('wSpeed', '变速', on('use_speed'), "WULI.cfg.use_speed=this.checked")}
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('speed_min', 0.95)}" onchange="WULI.cfg.speed_min=parseFloat(this.value)||0.95">
+        <span class="hint">~</span>
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('speed_max', 1.1)}" onchange="WULI.cfg.speed_max=parseFloat(this.value)||1.1">
+        <span style="margin-left:22px"></span>
+        ${chk('wZoom', '缩放', on('use_zoom'), "WULI.cfg.use_zoom=this.checked")}
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('zoom_min', 1)}" onchange="WULI.cfg.zoom_min=parseFloat(this.value)||1">
+        <span class="hint">~</span>
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('zoom_max', 1.15)}" onchange="WULI.cfg.zoom_max=parseFloat(this.value)||1.15">
+      </div>
+      <div class="row">
+        ${chk('wRotate', '旋转', on('use_rotate'), "WULI.cfg.use_rotate=this.checked")}
+        <input class="input" style="width:70px" type="number" step="0.1" value="${num('rotate_min', -1.5)}" onchange="WULI.cfg.rotate_min=parseFloat(this.value)||0">
+        <span class="hint">~</span>
+        <input class="input" style="width:70px" type="number" step="0.1" value="${num('rotate_max', 1.5)}" onchange="WULI.cfg.rotate_max=parseFloat(this.value)||0">
+        <span class="hint">度</span>
+        <span style="margin-left:22px"></span>
+        ${chk('wMotion', '运动缩放', on('use_motion_zoom'), "WULI.cfg.use_motion_zoom=this.checked")}
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('motion_zoom_strength', 0.05)}" onchange="WULI.cfg.motion_zoom_strength=parseFloat(this.value)||0.05">
+        <span class="hint">幅度</span>
+      </div>
+      <div class="row">
+        ${chk('wBlend', '帧混合', on('use_frame_blend'), "WULI.cfg.use_frame_blend=this.checked")}
+        <input class="input" style="width:70px" type="number" step="0.01" value="${num('frame_blend_ratio', 0.03)}" onchange="WULI.cfg.frame_blend_ratio=parseFloat(this.value)||0.03">
+        <span class="hint">比例 0.01~0.1</span>
+        <span style="margin-left:22px"></span>
+        ${chk('wBlur', '边缘模糊', on('use_edge_blur'), "WULI.cfg.use_edge_blur=this.checked")}
+        <input class="input" style="width:70px" type="number" step="1" value="${num('edge_blur_strength', 8)}" onchange="WULI.cfg.edge_blur_strength=parseFloat(this.value)||8">
+        <span class="hint">强度</span>
+      </div>
+      <div class="row">
+        <label class="k">分段时长：</label>
+        <input class="input" style="width:80px" type="number" step="1" value="${num('segment_duration', 18)}" onchange="WULI.cfg.segment_duration=parseFloat(this.value)||18">
+        <span class="hint">秒（每段独立取随机参数，再拼接）</span>
+      </div>
+      <div class="hr"></div>
+      <div class="row">${chk('wSweep', '扫光', on('use_sweep_light'), "WULI.cfg.use_sweep_light=this.checked")}</div>
+      <div class="row" style="margin-left:88px">
+        <label class="k" style="width:auto">透明度</label>
+        <input class="input" style="width:70px" type="number" value="${num('sweep_transparency', 90)}" onchange="WULI.cfg.sweep_transparency=parseFloat(this.value)||90">
+        <label class="k" style="width:auto;margin-left:14px">速度</label>
+        <input class="input" style="width:70px" type="number" step="0.05" value="${num('sweep_speed', 0.3)}" onchange="WULI.cfg.sweep_speed=parseFloat(this.value)||0.3">
+        <label class="k" style="width:auto;margin-left:14px">宽度</label>
+        <input class="input" style="width:70px" type="number" step="0.5" value="${num('sweep_width', 2)}" onchange="WULI.cfg.sweep_width=parseFloat(this.value)||2">
+        <span class="hint">%（光带宽度占画面短边）</span>
+      </div>
+      <div class="row">${chk('wPip', '画中画蒙版（素材铺底 + 选中区域显示正片）', on('use_pip_mask'), "WULI.cfg.use_pip_mask=this.checked")}</div>
+      <div class="row" style="margin-left:88px">
+        <button class="btn ghost sm" onclick="wuliPickPip()">导入素材</button>
+        <button class="btn ghost sm" onclick="wuliClearPip()">清空素材</button>
+        <span class="hint" id="wuliPipInfo">${(c.pip_materials || []).length ? `已导入 ${(c.pip_materials || []).length} 个素材` : '未导入素材'}</span>
+      </div>
+      <div class="row" style="margin-left:88px">
+        <label class="k" style="width:auto">蒙版区域 X/Y/W/H</label>
+        <input class="input" style="width:62px" type="number" value="${num('pip_mask_x', 10)}" onchange="WULI.cfg.pip_mask_x=parseFloat(this.value)||0">
+        <input class="input" style="width:62px" type="number" value="${num('pip_mask_y', 10)}" onchange="WULI.cfg.pip_mask_y=parseFloat(this.value)||0">
+        <input class="input" style="width:62px" type="number" value="${num('pip_mask_w', 80)}" onchange="WULI.cfg.pip_mask_w=parseFloat(this.value)||0">
+        <input class="input" style="width:62px" type="number" value="${num('pip_mask_h', 80)}" onchange="WULI.cfg.pip_mask_h=parseFloat(this.value)||0">
+        <span class="hint">%（相对画面）</span>
+      </div>
+      <div class="row" style="margin-left:88px">
+        <label class="k" style="width:auto">羽化</label>
+        <input class="input" style="width:62px" type="number" value="${num('pip_feather', 15)}" onchange="WULI.cfg.pip_feather=parseFloat(this.value)||15">
+        <label class="k" style="width:auto;margin-left:14px">不透明度</label>
+        <input class="input" style="width:62px" type="number" value="${num('pip_opacity', 50)}" onchange="WULI.cfg.pip_opacity=parseFloat(this.value)||50">
+        <span class="hint">%</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 输出与处理</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <label class="k">保存目录：</label>
+        <input class="input grow" id="wuliOut" value="${esc(c.output_dir || '')}" placeholder="留空＝系统输出目录" onchange="WULI.cfg.output_dir=this.value">
+        <button class="btn ghost sm" onclick="wuliPickOut()">选择</button>
+        <button class="btn ghost sm" onclick="wuliSaveCfg()">保存配置</button>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="wuliStart()" ${WULI.busy ? 'disabled' : ''}>开始处理</button>
+        <span class="hint" style="margin-left:10px;color:#9fd0ff">${esc(WULI.busy ? '处理中，请勿关闭页面…' : WULI.msg)}</span>
+      </div>
+      ${qcResultsHtml(WULI.results)}
+    </div>
+  </section>`;
+  qcRenderFiles();
+}
+
+function qcResultsHtml(list) {
+  if (!list || !list.length) return '';
+  const rows = list.map(r => r.ok
+    ? `<tr><td style="padding:3px 6px">${esc(r.name)}</td>
+        <td style="padding:3px 6px;color:#3ddc84">完成${r.segments ? ` · ${r.segments} 段` : ''}${r.width ? ` · ${r.width}×${r.height}` : ''}${r.bitrate_kbps ? ` · ${r.bitrate_kbps}k` : ''}</td>
+        <td style="padding:3px 6px">${r.url ? `<a href="${r.url}" target="_blank" style="color:#7fb4ff">打开</a>` : ''}</td></tr>`
+    : `<tr><td style="padding:3px 6px">${esc(r.name)}</td><td style="padding:3px 6px;color:#ff6b6b" colspan="2">${esc(r.error)}</td></tr>`).join('');
+  const okc = list.filter(x => x.ok).length;
+  return `<div class="hr"></div>
+    <div class="hint" style="margin:6px 0 4px">成功 ${okc} 个，失败 ${list.length - okc} 个</div>
+    <div style="max-height:220px;overflow:auto"><table style="font-size:12px;width:100%">${rows}</table></div>`;
+}
+
+function qcRenderFiles() {
+  const list = document.getElementById('multiList');
+  const cnt = document.getElementById('qcCount');
+  if (cnt) cnt.textContent = toolFiles.length ? `共 ${toolFiles.length} 个视频` : '未导入视频';
+  if (list) list.innerHTML = toolFiles.map((x, i) => `${i + 1}. ${esc(x.split('\\').pop())}`).join('<br>');
+}
+function qcPickFiles() {
+  pickerMode = { multi: true, kind: 'video', cb: null, target: null, key: null, multiCb: toolFiles, onAdd: qcRenderFiles };
+  folderMode = false;
+  showBrowser(prevDir || '', true);
+}
+function qcClearFiles() { toolFiles = []; qcRenderFiles(); }
+
+function wuliPickPip() {
+  pickerMode = { multi: false, kind: 'image', cb: p => {
+    WULI.cfg.pip_materials = (WULI.cfg.pip_materials || []).slice();
+    if (!WULI.cfg.pip_materials.includes(p)) WULI.cfg.pip_materials.push(p);
+    const el = document.getElementById('wuliPipInfo');
+    if (el) el.textContent = `已导入 ${WULI.cfg.pip_materials.length} 个素材`;
+    toast(`已加入画中画素材（共 ${WULI.cfg.pip_materials.length} 个）`, 'ok');
+  }, target: null, key: null };
+  folderMode = false;
+  showBrowser(prevDir || '', false);
+}
+function wuliClearPip() {
+  WULI.cfg.pip_materials = [];
+  const el = document.getElementById('wuliPipInfo');
+  if (el) el.textContent = '未导入素材';
+}
+function wuliPickOut() {
+  pickerMode = { multi: false, kind: 'video', cb: p => {
+    WULI.cfg.output_dir = p;
+    const el = document.getElementById('wuliOut');
+    if (el) el.value = p;
+  }, target: null, key: null };
+  folderMode = false;
+  showBrowser(prevDir || '', false, true);
+}
+async function wuliSaveCfg() {
+  const r = await api('/api/quchong/wuli/save', { cfg: WULI.cfg });
+  toast(r.ok ? '配置已保存' : (r.error || '保存失败'), r.ok ? 'ok' : 'err');
+}
+async function wuliStart() {
+  if (!toolFiles.length) { toast('请先导入待处理的视频', 'err'); return; }
+  WULI.busy = true; WULI.msg = '处理中…'; WULI.results = [];
+  drawWuli();
+  const r = await api('/api/quchong/wuli', {
+    inputs: toolFiles, cfg: WULI.cfg,
+    out_dir: (document.getElementById('wuliOut') || {}).value || ''
+  });
+  WULI.busy = false;
+  if (!r.ok) { WULI.msg = r.error || '处理失败'; drawWuli(); toast(WULI.msg, 'err'); return; }
+  WULI.results = r.results || [];
+  WULI.msg = `成功 ${r.success} 个，失败 ${r.failed} 个`;
+  drawWuli();
+  toast(WULI.msg, r.failed ? 'err' : 'ok');
+}
+
+async function renderHeikeji() {
+  toolFiles = [];
+  HEIK.results = [];
+  drawHeikeji();
+}
+
+function drawHeikeji() {
+  $('#view').innerHTML = `
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>1 · 选择去重内核</h3></div>
+    <div class="card-body">
+      <div class="row" style="gap:14px">
+        <div class="hk-kernel on" onclick="toast('天宫1号内核已选中', 'ok')">
+          <div class="t">天宫1号</div><div class="hint">固定 1080×1922 · 30fps · 基线档重编码</div></div>
+        <div class="hk-kernel" onclick="toast('天宫1号内核正在开发中，暂不可用。', 'err')">
+          <div class="t">天宫2号</div><div class="hint">开发中</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>2 · 导入视频</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <button class="btn blue" onclick="qcPickFiles()">导入视频</button>
+        <button class="btn ghost" onclick="qcClearFiles()">清空列表</button>
+        <span class="hint" style="margin-left:8px" id="qcCount"></span>
+      </div>
+      <div class="path-list" id="multiList" style="max-height:150px;overflow:auto"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head" onclick="toggleCard(this)"><span class="caret">▾</span><h3>3 · 保存位置与处理</h3></div>
+    <div class="card-body">
+      <div class="row">
+        <label class="k">保存位置：</label>
+        <div class="grow" style="display:flex;gap:18px;align-items:center">
+          ${rad('hkSave', 0, '与源文件同目录', HEIK.sameDir ? 0 : 1, "HEIK.sameDir=true;drawHeikeji()")}
+          ${rad('hkSave', 1, '自定义目录', HEIK.sameDir ? 0 : 1, "HEIK.sameDir=false;drawHeikeji()")}
+        </div>
+      </div>
+      <div class="row" style="margin-left:88px">
+        <input class="input grow" id="hkOut" value="${esc(HEIK.dir)}" placeholder="自定义保存目录" ${HEIK.sameDir ? 'disabled' : ''} onchange="HEIK.dir=this.value">
+        <button class="btn ghost sm" onclick="heikPickOut()" ${HEIK.sameDir ? 'disabled' : ''}>选择</button>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="heikStart()" ${HEIK.busy ? 'disabled' : ''}>开始处理</button>
+        <span class="hint" style="margin-left:10px;color:#9fd0ff">${esc(HEIK.busy ? '处理中，请勿关闭页面…' : HEIK.msg)}</span>
+      </div>
+      ${qcResultsHtml(HEIK.results)}
+    </div>
+  </section>`;
+  qcRenderFiles();
+}
+
+function heikPickOut() {
+  pickerMode = { multi: false, kind: 'video', cb: p => {
+    HEIK.dir = p;
+    const el = document.getElementById('hkOut');
+    if (el) el.value = p;
+  }, target: null, key: null };
+  folderMode = false;
+  showBrowser(prevDir || '', false, true);
+}
+async function heikStart() {
+  if (!toolFiles.length) { toast('请先导入待处理的视频', 'err'); return; }
+  if (!HEIK.sameDir && !(document.getElementById('hkOut') || {}).value) {
+    toast('请先设置文件保存目录', 'err'); return;
+  }
+  HEIK.dir = (document.getElementById('hkOut') || {}).value || HEIK.dir;
+  HEIK.busy = true; HEIK.msg = '处理中…'; HEIK.results = [];
+  drawHeikeji();
+  const r = await api('/api/quchong/heikeji', { inputs: toolFiles, same_dir: HEIK.sameDir, out_dir: HEIK.dir });
+  HEIK.busy = false;
+  if (!r.ok) { HEIK.msg = r.error || '处理失败'; drawHeikeji(); toast(HEIK.msg, 'err'); return; }
+  HEIK.results = r.results || [];
+  HEIK.msg = `成功 ${r.success} 个，失败 ${r.failed} 个`;
+  drawHeikeji();
+  toast(HEIK.msg, r.failed ? 'err' : 'ok');
 }
 
 function renderJobs() {
@@ -2022,6 +2333,12 @@ function fmtSize(n) {
 }
 function choosePath(p, multi) {
   if (pickerMode.cb) { const fn = pickerMode.cb; pickerMode.cb = null; closePicker(); fn(p); return; }
+  // 多选累加回调（去重页导入视频）：不关闭选择器，逐个加入
+  if (pickerMode.multiCb) {
+    if (!pickerMode.multiCb.includes(p)) pickerMode.multiCb.push(p);
+    if (pickerMode.onAdd) pickerMode.onAdd();
+    return;
+  }
   if (folderMode && !pickerMode.target) {
     folderMode = false;
     addFolderFiles(p);

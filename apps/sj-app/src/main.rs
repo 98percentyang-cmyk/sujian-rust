@@ -2780,6 +2780,157 @@ async fn api_product_delete(Json(body): Json<Value>) -> impl IntoResponse {
     Json(json!({"ok": ok > 0 || errs.is_empty(), "deleted": ok, "errors": errs}))
 }
 
+// ---------------------------------------------------------------- 物理去重 / 黑科技去重（原版 Piliang 两页）
+
+async fn api_quchong_wuli_config() -> impl IntoResponse {
+    let cfg = sj_pipeline::quchong_pages::WuliCfg::load();
+    Json(json!({"ok": true, "cfg": cfg}))
+}
+
+async fn api_quchong_wuli_save(Json(body): Json<Value>) -> impl IntoResponse {
+    let cfg: sj_pipeline::quchong_pages::WuliCfg = match body.get("cfg") {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(c) => c,
+            Err(e) => return Json(json!({"ok": false, "error": format!("参数格式错误: {e}")})),
+        },
+        None => return Json(json!({"ok": false, "error": "缺少 cfg"})),
+    };
+    match cfg.save() {
+        Ok(()) => Json(json!({"ok": true})),
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+async fn api_quchong_wuli(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let inputs = str_list(&body, "inputs");
+    if inputs.is_empty() {
+        return Json(json!({"ok": false, "error": "请先导入待处理的视频"}));
+    }
+    let mut cfg = match body.get("cfg") {
+        Some(v) => match serde_json::from_value::<sj_pipeline::quchong_pages::WuliCfg>(v.clone()) {
+            Ok(c) => c,
+            Err(e) => return Json(json!({"ok": false, "error": format!("参数格式错误: {e}")})),
+        },
+        None => sj_pipeline::quchong_pages::WuliCfg::load(),
+    };
+    // 界面显式给的输出目录优先，否则用配置里的（原版 OutputDir）
+    if let Some(d) = body.get("out_dir").and_then(|v| v.as_str()) {
+        if !d.trim().is_empty() {
+            cfg.output_dir = d.trim().to_string();
+        }
+    }
+    let default_out = if app.cfg().out_dir.trim().is_empty() {
+        sj_core::data_dir().join("output")
+    } else {
+        PathBuf::from(&app.cfg().out_dir)
+    };
+    let out_dir = if cfg.output_dir.trim().is_empty() {
+        default_out
+    } else {
+        PathBuf::from(cfg.output_dir.trim())
+    };
+    let _ = cfg.save();
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let mut results = Vec::new();
+    let mut ok_count = 0;
+    let mut fail = 0;
+    for (i, input) in inputs.iter().enumerate() {
+        let p = Path::new(input);
+        match sj_pipeline::quchong_pages::wuli_process(
+            &tools.ffmpeg,
+            &tools.ffprobe,
+            p,
+            &out_dir,
+            &cfg,
+            tools.encoder,
+            seed + i as u64,
+        )
+        .await
+        {
+            Ok(r) => {
+                ok_count += 1;
+                results.push(json!({
+                    "ok": true,
+                    "input": input,
+                    "name": file_name_of(input),
+                    "output": r.output,
+                    "url": format!("/api/file?path={}", urlenc(&r.output)),
+                    "segments": r.segments,
+                    "speed": r.speed,
+                    "fps": r.fps,
+                    "bitrate_kbps": r.bitrate_kbps,
+                    "width": r.width,
+                    "height": r.height,
+                    "effects": r.effects,
+                }));
+            }
+            Err(e) => {
+                fail += 1;
+                results.push(json!({"ok": false, "input": input, "name": file_name_of(input), "error": format!("{e:#}")}));
+            }
+        }
+    }
+    Json(json!({"ok": true, "dir": out_dir.to_string_lossy(), "success": ok_count, "failed": fail, "results": results}))
+}
+
+async fn api_quchong_heikeji(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    let inputs = str_list(&body, "inputs");
+    if inputs.is_empty() {
+        return Json(json!({"ok": false, "error": "请先导入待处理的视频"}));
+    }
+    // 原版 SaveMode：0 = 与源文件同目录，1 = 自定义目录
+    let same_dir = body.get("same_dir").and_then(|v| v.as_bool()).unwrap_or(true);
+    let custom = body.get("out_dir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if !same_dir && custom.is_empty() {
+        return Json(json!({"ok": false, "error": "请先设置文件保存目录"}));
+    }
+    let default_out = if app.cfg().out_dir.trim().is_empty() {
+        sj_core::data_dir().join("output")
+    } else {
+        PathBuf::from(&app.cfg().out_dir)
+    };
+    let mut results = Vec::new();
+    let mut ok_count = 0;
+    let mut fail = 0;
+    for input in inputs.iter() {
+        let p = Path::new(input);
+        let out_dir = if same_dir {
+            p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| default_out.clone())
+        } else {
+            PathBuf::from(&custom)
+        };
+        match sj_pipeline::quchong_pages::heikeji_process(&tools.ffmpeg, &tools.ffprobe, p, &out_dir).await {
+            Ok(out) => {
+                ok_count += 1;
+                let o = out.to_string_lossy().to_string();
+                results.push(json!({
+                    "ok": true,
+                    "input": input,
+                    "name": file_name_of(input),
+                    "output": o,
+                    "url": format!("/api/file?path={}", urlenc(&o)),
+                }));
+            }
+            Err(e) => {
+                fail += 1;
+                results.push(json!({"ok": false, "input": input, "name": file_name_of(input), "error": format!("{e:#}")}));
+            }
+        }
+    }
+    Json(json!({"ok": true, "success": ok_count, "failed": fail, "results": results}))
+}
+
 async fn api_open(Json(body): Json<Value>) -> impl IntoResponse {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let p = Path::new(path);
@@ -2862,6 +3013,10 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/products", get(api_products))
         .route("/api/product/create", post(api_product_create))
         .route("/api/product/delete", post(api_product_delete))
+        .route("/api/quchong/wuli/config", get(api_quchong_wuli_config))
+        .route("/api/quchong/wuli/save", post(api_quchong_wuli_save))
+        .route("/api/quchong/wuli", post(api_quchong_wuli))
+        .route("/api/quchong/heikeji", post(api_quchong_heikeji))
         .route("/api/file", get(api_file))
         .route("/api/open", post(api_open))
         .layer(middleware::from_fn(same_origin_guard))
