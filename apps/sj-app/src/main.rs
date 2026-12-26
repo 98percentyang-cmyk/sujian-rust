@@ -2931,6 +2931,74 @@ async fn api_quchong_heikeji(State(app): State<Arc<App>>, Json(body): Json<Value
     Json(json!({"ok": true, "success": ok_count, "failed": fail, "results": results}))
 }
 
+// ---------------------------------------------------------------- 导出剪映草稿（原版 ToolsJianyingExport）
+
+async fn api_jianying_drafts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let mut dir = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if dir.is_empty() {
+        dir = app.settings().jianying.jianying_dir.trim().to_string();
+    }
+    if dir.is_empty() {
+        return Json(json!({"ok": false, "error": "请先输入剪映草稿目录路径。"}));
+    }
+    match sj_pipeline::draft_export::scan_drafts(Path::new(&dir)) {
+        Ok(list) => {
+            if list.is_empty() {
+                return Json(json!({"ok": false, "error": "该目录下没有找到草稿文件夹。"}));
+            }
+            // 原版：扫描成功后把草稿目录写回配置（kamiConfig.jypath）
+            let mut s = app.settings();
+            if s.jianying.jianying_dir != dir {
+                s.jianying.jianying_dir = dir.clone();
+                let _ = s.save();
+                *app.settings.write().unwrap() = s;
+            }
+            let count = list.len();
+            Json(json!({"ok": true, "dir": dir, "count": count, "drafts": list}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
+async fn api_jianying_export_draft(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let draft = body.get("draft").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if draft.is_empty() {
+        return Json(json!({"ok": false, "error": "请先选择一个草稿。"}));
+    }
+    let export_dir = body
+        .get("export_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if export_dir.is_empty() {
+        return Json(json!({"ok": false, "error": "请先选择导出目录。"}));
+    }
+    let tools = match ensure_tools(&app).await {
+        Ok(t) => t,
+        Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+    };
+    match sj_pipeline::draft_export::export_draft(&tools.ffmpeg, Path::new(&draft), Path::new(&export_dir)).await {
+        Ok(r) => {
+            let outs: Vec<Value> = r
+                .outputs
+                .iter()
+                .map(|p| json!({"path": p, "url": format!("/api/file?path={}", urlenc(p)), "name": file_name_of(p)}))
+                .collect();
+            Json(json!({
+                "ok": true,
+                "out_dir": r.out_dir,
+                "total": r.total,
+                "success": r.success,
+                "failed": r.fail,
+                "outputs": outs,
+                "errors": r.errors,
+            }))
+        }
+        Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
+    }
+}
+
 async fn api_open(Json(body): Json<Value>) -> impl IntoResponse {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let p = Path::new(path);
@@ -3017,6 +3085,8 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/quchong/wuli/save", post(api_quchong_wuli_save))
         .route("/api/quchong/wuli", post(api_quchong_wuli))
         .route("/api/quchong/heikeji", post(api_quchong_heikeji))
+        .route("/api/jianying/drafts", post(api_jianying_drafts))
+        .route("/api/jianying/export_draft", post(api_jianying_export_draft))
         .route("/api/file", get(api_file))
         .route("/api/open", post(api_open))
         .layer(middleware::from_fn(same_origin_guard))

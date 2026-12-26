@@ -704,6 +704,72 @@ async function heikStart() {
   toast(HEIK.msg, r.failed ? 'err' : 'ok');
 }
 
+// ---------------------------------------------------------- 导出剪映草稿（原版 ToolsJianyingExport）
+let JY = { dir: '', msg: '', drafts: [], sel: '', exportDir: '', resultHtml: '' };
+function jyReset() {
+  const jy = (S.settings && S.settings.jianying) || {};
+  JY = { dir: jy.jianying_dir || '', msg: '', drafts: [], sel: '', exportDir: '', resultHtml: '' };
+}
+function jyDraftsHtml() {
+  if (!JY.drafts.length) {
+    return `<div class="hint" style="padding:4px 0">${esc(JY.msg || '先填草稿目录并点「扫描草稿」')}</div>`;
+  }
+  return JY.drafts.map((d, i) => `<div class="jy-card${d.path === JY.sel ? ' on' : ''}" title="${esc(d.path)}" onclick="jySelect(${i})">
+    <div class="n">${esc(d.name.length > 16 ? d.name.slice(0, 16) + '...' : d.name)}</div>
+    <div class="t">${esc(d.time)}</div>
+    ${d.has_content ? '' : '<div class="w">无数据</div>'}
+  </div>`).join('');
+}
+function jySelect(i) {
+  const d = JY.drafts[i] || {};
+  JY.sel = d.path || '';
+  const g = document.getElementById('jyDrafts');
+  if (g) g.innerHTML = jyDraftsHtml();
+  const st = document.getElementById('jyStatus');
+  if (st && JY.sel) st.textContent = `已选择草稿：${JY.sel.split('\\').pop()}`;
+}
+async function jyScan() {
+  const dir = (document.getElementById('jyDir') || {}).value || '';
+  const st = document.getElementById('jyStatus');
+  if (st) st.textContent = '正在扫描…';
+  const r = await api('/api/jianying/drafts', { dir });
+  const g = document.getElementById('jyDrafts');
+  if (!r.ok) {
+    JY.drafts = []; JY.sel = ''; JY.msg = r.error || '扫描失败';
+    if (st) st.textContent = JY.msg;
+    if (g) g.innerHTML = jyDraftsHtml();
+    toast(JY.msg, 'err');
+    return;
+  }
+  JY.dir = r.dir; JY.drafts = r.drafts || []; JY.sel = ''; JY.msg = `已扫描到 ${r.count} 个草稿`;
+  if (st) st.textContent = JY.msg;
+  if (g) g.innerHTML = jyDraftsHtml();
+  toast(JY.msg, 'ok');
+}
+async function jyExport() {
+  if (!JY.sel) { toast('请先选择一个草稿。', 'err'); return; }
+  const dir = ((document.getElementById('jyExportDir') || {}).value || '').trim();
+  if (!dir) { toast('请先选择导出目录。', 'err'); return; }
+  JY.exportDir = dir;
+  const st = document.getElementById('jyStatus');
+  const box = document.getElementById('jyResult');
+  if (st) st.textContent = '正在导出…';
+  if (box) box.innerHTML = '<div class="hint">导出中，请勿关闭窗口…</div>';
+  const r = await api('/api/jianying/export_draft', { draft: JY.sel, export_dir: dir });
+  if (!r.ok) {
+    JY.resultHtml = `<div class="hint" style="color:#ff6b6b">${esc(r.error || '导出失败')}</div>`;
+  } else {
+    const ok = (r.outputs || []).map(o =>
+      `<div style="padding:2px 0"><a class="link" href="${o.url}" target="_blank">${esc(o.name)}</a></div>`).join('');
+    const bad = (r.errors || []).map(e => `<div class="hint" style="color:#ff6b6b">${esc(e)}</div>`).join('');
+    JY.resultHtml = `<div class="hint" style="margin-bottom:6px">共 ${r.total} 个片段 · 成功 ${r.success} · 失败 ${r.failed}<br>输出目录：${esc(r.out_dir)}</div>${ok}${bad}`;
+    if (st) st.textContent = `导出完成！成功 ${r.success} 个，失败 ${r.failed} 个。`;
+  }
+  const b2 = document.getElementById('jyResult');
+  if (b2) b2.innerHTML = JY.resultHtml;
+  toast(r.ok ? `导出完成：成功 ${r.success}，失败 ${r.failed}` : (r.error || '导出失败'), r.ok && !r.failed ? 'ok' : 'err');
+}
+
 function renderJobs() {
   const el = $('#jobList');
   if (!el) return;
@@ -1648,7 +1714,8 @@ const TOOLS = [
     { n: '消重专家', d: '随机缩放/变速/色相/帧率 + 同码率重编码，逐文件参数都不同', c: 'red', ic: '⧗', k: 'dedupexpert' },
     { n: '批量视频去重', d: '亮度/对比/饱和/锐化/缩放/旋转/镜像/帧率逐段随机 + 固定或倍率码率', c: 'blue', ic: '⧈', k: 'dedup' },
     { n: '短剧生成开头', d: '导入正片，AI 生成狗血开头解说剧本并拼接导出剪映', c: 'blue', ic: '❝', k: 'opening' },
-    { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' }
+    { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' },
+    { n: '导出剪映草稿', d: '扫描剪映草稿目录，把草稿主轨道片段逐段导出为 mp4', c: 'green', ic: '⇱', k: 'jyexport' }
   ]},
   { g: 'AI相关', items: [
     { n: '文案改写', d: '把原始台词改写成可直接朗读的解说稿', c: 'blue', ic: '✎', k: 'rewrite' },
@@ -2573,6 +2640,7 @@ function syncFileStatus() {
 
 // ------------------------------------------------------------------ 工具调用
 function useTool(kind, name) {
+  if (kind === 'jyexport') jyReset();
   const need = {
     text: { input: true, hint: '选择视频，自动抽音识别 → 导出 TXT' },
     sub: { input: true, hint: '选择视频，识别后生成 SRT + TXT' },
@@ -2592,6 +2660,7 @@ function useTool(kind, name) {
     split: { text: true, hint: '粘贴长文案，按字数分行' },
     opening: { none: true },
     chat: { none: true },
+    jyexport: { jy: true, hint: '扫描剪映草稿目录 → 选一个草稿 → 把主轨道片段逐段导出为 mp4（libx264 / crf18）' },
     dl: { none: true }
   }[kind] || {};
 
@@ -2692,11 +2761,27 @@ function useTool(kind, name) {
         <input class="input" id="wmH" placeholder="h" style="width:70px" value="120"></div>` : ''}
     ${kind === 'qual' ? `<div class="row"><label class="k">放大倍数</label>
         <select class="input" id="qualScale" style="width:120px"><option>2</option><option>1</option></select></div>` : ''}
+    ${need.jy ? `
+      <div class="row"><label class="k">草稿目录</label>
+        <input class="input grow" id="jyDir" value="${esc(JY.dir)}" placeholder="剪映草稿存放目录（如 …\\Documents\\JianyingPro\\User Data\\Projects\\com.lveditor.draft）">
+        <button class="btn ghost" onclick="pickDir('jyDir')">选择</button>
+        <button class="btn primary" onclick="jyScan()">扫描草稿</button>
+      </div>
+      <div class="hint" id="jyStatus">${esc(JY.msg || '')}</div>
+      <div class="jy-grid" id="jyDrafts">${jyDraftsHtml()}</div>
+      <div class="row" style="margin-top:8px"><label class="k">导出目录</label>
+        <input class="input grow" id="jyExportDir" value="${esc(JY.exportDir)}" placeholder="片段导出到这里（必填）">
+        <button class="btn ghost" onclick="pickDir('jyExportDir')">选择</button>
+      </div>
+      <div class="row" style="margin-top:8px"><button class="btn primary" onclick="jyExport()">导出</button></div>
+      <div id="jyResult" style="margin-top:8px">${JY.resultHtml || ''}</div>` : ''}
     <div id="toolResult" style="margin-top:10px"></div>
-  `, [
-    { t: '开始', cls: 'primary', fn: () => runTool(kind) },
-    { t: '关闭', cls: 'ghost', fn: closeModal }
-  ]);
+  `, kind === 'jyexport'
+    ? [{ t: '关闭', cls: 'ghost', fn: closeModal }]
+    : [
+      { t: '开始', cls: 'primary', fn: () => runTool(kind) },
+      { t: '关闭', cls: 'ghost', fn: closeModal }
+    ]);
 }
 
 let toolFiles = [];

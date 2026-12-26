@@ -457,3 +457,12 @@ select.input { cursor: pointer; }
 .hk-kernel.on{border-color:#00e5ff;background:#0e5a66;box-shadow:0 0 0 1px #00e5ff inset}
 .hk-kernel.on .t{color:#eafcff}
 .hk-kernel:hover{border-color:#2f4a63}
+
+/* ---- 导出剪映草稿（原版 ToolsJianyingExport） ---- */
+.jy-grid{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0 2px}
+.jy-card{width:150px;height:100px;background:#14141a;border:1px solid #2a2a34;border-radius:8px;padding:12px;cursor:pointer;transition:.15s;overflow:hidden}
+.jy-card:hover{border-color:#2f4a63}
+.jy-card.on{background:#1e2e4a;border-color:#4c83ff}
+.jy-card .n{font-size:13px;font-weight:600;color:#e0e0e0;line-height:1.4;word-break:break-all}
+.jy-card .t{font-size:11px;color:#8b8b8b;margin-top:6px}
+.jy-card .w{font-size:10px;color:#e85b5b;margin-top:4px}
