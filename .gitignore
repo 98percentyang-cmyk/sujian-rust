@@ -8,3 +8,11 @@ dist/
 .vscode/
 .idea/
 Cargo.lock.bak
+
+# 原版 UI 抓取取证（截图 + UIA 快照，属于临时测试数据，不入库）
+docs/ui-grab/
+
+# 本地测试产物
+out-test/
+test-out/
+*.tmp
