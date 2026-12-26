@@ -1731,7 +1731,8 @@ const TOOLS = [
     { n: '文案改写', d: '把原始台词改写成可直接朗读的解说稿', c: 'blue', ic: '✎', k: 'rewrite' },
     { n: 'AI 生成标题', d: '根据文案生成带钩子的短视频标题', c: 'green', ic: '★', k: 'title' },
     { n: '字幕分行', d: '按「字幕最多字数」把长文案切成一句一行', c: 'cyan', ic: '≡', k: 'split' },
-    { n: '反推提示词', d: '导入视频，AI 反推可直接复用的视频生成提示词', c: 'purple', ic: '↺', k: 'revprompt' }
+    { n: '反推提示词', d: '导入视频，AI 反推可直接复用的视频生成提示词', c: 'purple', ic: '↺', k: 'revprompt' },
+    { n: '帧识别', d: '导入视频，切镜头后逐镜头抽帧识别画面，生成 _hua.json（可选背景与剧情）', c: 'cyan', ic: '▦', k: 'framerec' }
   ]}
 ];
 
@@ -2672,6 +2673,7 @@ function useTool(kind, name) {
     opening: { none: true },
     chat: { none: true },
     revprompt: { input: true, hint: '选择视频，先压到短边 480 再由 AI 反推提示词（需先在首页配置算力 AIKey）' },
+    framerec: { multi: true, hint: '导入视频，切镜头后逐镜头抽 4~12 帧做画面识别，结果写 <原名>_hua.json（需程序目录有 video_split.exe）' },
     jyexport: { jy: true, hint: '扫描剪映草稿目录 → 选一个草稿 → 把主轨道片段逐段导出为 mp4（libx264 / crf18）' },
     dl: { none: true }
   }[kind] || {};
@@ -2752,6 +2754,11 @@ function useTool(kind, name) {
         <button class="btn ghost sm" onclick="renamePreview()">预览新文件名</button>
       </div>
       <div id="renamePreview"></div>` : ''}
+    ${kind === 'framerec' ? `
+      <div class="row" style="margin-top:6px">
+        <label class="k"><input type="checkbox" id="frameStory"> 同时识别背景与剧情（写 _background.json / _juqing.json）</label>
+      </div>
+      <div class="hint" style="margin-top:4px">画面识别固定用 qwen3-vl-flash；剧情用「AI模型配置 · 分析剧情」槽位。</div>` : ''}
     ${kind === 'vinfo' ? `
       <div class="row"><label class="k">保存目录</label>
         <input class="input grow" id="toolDir" placeholder="留空则输出到任务输出目录">
@@ -2905,6 +2912,26 @@ async function runTool(kind) {
     out.innerHTML = `<div class="hint green">反推完成</div>
       <textarea class="input" id="revText" style="width:100%;height:200px;margin-top:8px">${esc(r.text)}</textarea>
       <div class="row"><span class="link" onclick="copyRevText()">复制</span></div>`;
+    return;
+  }
+
+  // 帧识别（原版 ToolsFrameRecognition）
+  if (kind === 'framerec') {
+    if (!toolFiles.length) { out.innerHTML = '<span class="hint red">请先导入视频文件</span>'; return; }
+    out.innerHTML = '<span class="hint">正在切镜头、抽帧识别画面，长视频较慢…</span>';
+    const r = await api('/api/tool', {
+      tool: 'frame_recog', files: toolFiles,
+      auto_story: !!($('#frameStory') && $('#frameStory').checked)
+    });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const rows = (r.items || []).map(it => {
+      if (!it.ok) return `<div class="hint red">${esc(it.name)}：${esc(it.error)}</div>`;
+      const bg = it.background ? ` · <span class="link" onclick="openPath('${esc(it.background)}')">背景</span>` : '';
+      const jq = it.juqing ? ` · <span class="link" onclick="openPath('${esc(it.juqing)}')">剧情</span>` : '';
+      const note = it.note ? `<div class="hint">${esc(it.note)}</div>` : '';
+      return `<div class="hint">${esc(it.name)}：完成 · ${it.count} 段 · <a class="link" href="${esc(it.url)}" target="_blank">_hua.json</a>${bg}${jq}</div>${note}`;
+    }).join('');
+    out.innerHTML = `<div class="hint green">批量识别完成！成功 ${r.success} 个，失败 ${r.failed} 个，共 ${r.total} 个</div>${rows}`;
     return;
   }
 

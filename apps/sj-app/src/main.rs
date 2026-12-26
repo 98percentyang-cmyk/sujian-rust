@@ -2246,6 +2246,96 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 Err(e) => Json(json!({"ok": false, "error": format!("反推失败：{e:#}")})),
             }
         }
+        "frame_recog" => {
+            // 帧识别（原版 ToolsFrameRecognition）：分段 → 镜头 → 抽帧 → 多模态识别 → _hua.json
+            let mut files: Vec<PathBuf> = str_list(&body, "files")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if files.is_empty() {
+                if let Some(i) = body.get("input").and_then(|v| v.as_str()) {
+                    if Path::new(i).is_file() {
+                        files.push(PathBuf::from(i));
+                    }
+                }
+            }
+            if files.is_empty() {
+                return Json(json!({"ok": false, "error": "请先导入视频文件。"}));
+            }
+            let split_exe = tools
+                .ffmpeg
+                .parent()
+                .map(|d| d.join("video_split.exe"))
+                .unwrap_or_else(|| PathBuf::from("video_split.exe"));
+            if !tools.ffmpeg.is_file() || !split_exe.is_file() {
+                return Json(json!({"ok": false, "error": "缺少 ffmpeg.exe 或 video_split.exe，请放置在程序根目录。"}));
+            }
+            if s.api_key.trim().is_empty() {
+                return Json(json!({"ok": false, "error": "请先配置 AI Key。"}));
+            }
+            let opt = sj_pipeline::frame_recog::FrameRecogOpts {
+                auto_story: body.get("auto_story").and_then(|v| v.as_bool()).unwrap_or(false),
+                api_key: s.api_key.clone(),
+                frame_prompt: sj_pipeline::prompts::FRAME_FENXI_VIDEO.to_string(),
+                bg_prompt: sj_pipeline::prompts::SEARCH_BACKGROUND.to_string(),
+                juqing1_prompt: sj_pipeline::prompts::FENXI_JUQING1.to_string(),
+                juqing2_prompt: sj_pipeline::prompts::FENXI_JUQING2.to_string(),
+            };
+            let cfg = app.cfg();
+            // 原版 `Config.GetAiModelSelect().FenxiJuqing` → 本版剧情槽位
+            let model = s.models.plot.model.clone();
+            let total = files.len();
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            let mut items: Vec<Value> = Vec::new();
+            for (i, p) in files.iter().enumerate() {
+                let w = work.join(format!("f{}", i));
+                let name = file_name_of(&p.to_string_lossy());
+                match sj_pipeline::frame_recog::run_file(
+                    &cfg,
+                    &model,
+                    &tools.ffmpeg,
+                    &tools.ffprobe,
+                    &split_exe,
+                    p,
+                    &opt,
+                    &w,
+                    None,
+                )
+                .await
+                {
+                    Ok(o) => {
+                        ok_n += 1;
+                        let count = serde_json::from_str::<Vec<sj_pipeline::frame_recog::HuaRow>>(&o.hua_json)
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        items.push(json!({
+                            "file": o.file,
+                            "name": name,
+                            "ok": true,
+                            "hua": o.hua,
+                            "count": count,
+                            "background": o.background_json,
+                            "juqing": o.juqing_json,
+                            "note": o.note,
+                            "url": format!("/api/file?path={}", urlenc(&o.hua)),
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({"file": p.to_string_lossy(), "name": name, "ok": false, "error": format!("{e:#}")}));
+                    }
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "total": total,
+                "success": ok_n,
+                "failed": fail_n,
+                "items": items,
+            }))
+        }
         "watermark" => {
             let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let regions: Vec<(u32, u32, u32, u32)> = body

@@ -32,3 +32,13 @@ pub const DUANJU_SEND_WEN: &str = include_str!("../prompts/duanju/DuanjuSendWen.
 pub const DUANJU_SHENHE_WENAN: &str = include_str!("../prompts/duanju/DuanjuShenheWenan.txt");
 pub const DUANJU_SHENHE_WENAN1: &str = include_str!("../prompts/duanju/DuanjuShenheWenan1.txt");
 pub const DUANJU_XUANZE_JINGTOU: &str = include_str!("../prompts/duanju/DuanjuXuanzeJingtou.txt");
+
+// ── 画面识别/剧情（服务端 `GetTipList` 抓取，落盘 `prompts/huamian/*.txt`）──
+/// `code=fenxi_video`：原版帧识别的画面描述提示词
+pub const FRAME_FENXI_VIDEO: &str = include_str!("../prompts/huamian/FrameFenxiVideo.txt");
+/// `code=SearchBackground`：影片背景搜索（含 `{0}` 占位）
+pub const SEARCH_BACKGROUND: &str = include_str!("../prompts/huamian/SearchBackground.txt");
+/// `code=FenxiJuqing1`：剧情节点切分
+pub const FENXI_JUQING1: &str = include_str!("../prompts/huamian/FenxiJuqing1.txt");
+/// `code=FenxiJuqing2`：逐场景剧情补充
+pub const FENXI_JUQING2: &str = include_str!("../prompts/huamian/FenxiJuqing2.txt");

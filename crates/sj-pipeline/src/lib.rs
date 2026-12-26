@@ -21,6 +21,7 @@ pub mod cover;
 pub mod direct;
 pub mod draft_export;
 pub mod duanju;
+pub mod frame_recog;
 pub mod huazi;
 pub mod jianying_draft;
 pub mod products;

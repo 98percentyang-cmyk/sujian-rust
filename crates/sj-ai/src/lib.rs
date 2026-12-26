@@ -1922,3 +1922,78 @@ async fn fenxi_submit_and_poll(model: &str, key: &str, file_url: &str, prompt: &
     }
     bail!("视频识别超时");
 }
+
+// ── 画面识别（原版 `ToolsFrameRecognition` → `Api.CreateTaskIdAsync` / `AnalyzeFramesAsync`）──
+const CREATE_TASK_URL: &str = "https://api.xinruiai.cn/AIModel/CreateTaskId";
+const FRAMES_B64_URL: &str = "https://api.xinruiai.cn/AIModel/Video_FenxiFileBase64";
+
+/// 画面理解模型（原版硬编码 `qwen3-vl-flash`）
+pub const FRAMES_MODEL: &str = "qwen3-vl-flash";
+
+fn extract_task_id(v: &serde_json::Value) -> String {
+    if let Some(s) = v.get("data").and_then(|x| x.as_str()) {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    for p in ["/data/task_id", "/data/taskId", "/data/id"] {
+        if let Some(s) = v.pointer(p).and_then(|x| x.as_str()) {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 原版 `Api.CreateTaskIdAsync`：请求体 `{model_code:"qwen3-vl-flash", key, balance:200}`，返回 task_id
+pub async fn create_task_id(key: &str, _scene_count: usize) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    let c = client(60)?;
+    let body = serde_json::json!({
+        "model_code": FRAMES_MODEL,
+        "key": key.trim(),
+        "balance": 200
+    });
+    let r = c.post(CREATE_TASK_URL).json(&body).send().await.context("创建画面识别任务失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("创建任务返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    if code != 1 {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("创建画面识别任务失败");
+        bail!("{msg}");
+    }
+    Ok(extract_task_id(&v))
+}
+
+/// 原版 `Api.AnalyzeFramesAsync`：`{model_code, key, vieo_url:[base64...], prompt, task_id}` → `data.content`
+pub async fn analyze_frames(key: &str, imgs: &[String], prompt: &str, task_id: &str) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    if imgs.is_empty() {
+        bail!("没有可识别的画面帧");
+    }
+    let c = client(300)?;
+    let body = serde_json::json!({
+        "model_code": FRAMES_MODEL,
+        "key": key.trim(),
+        "vieo_url": imgs,
+        "prompt": prompt,
+        "task_id": task_id
+    });
+    let r = c.post(FRAMES_B64_URL).json(&body).send().await.context("画面识别请求失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("画面识别返回解析失败")?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    if code != 1 {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("画面识别失败");
+        bail!("{msg}");
+    }
+    Ok(v
+        .pointer("/data/content")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("data").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string())
+}
