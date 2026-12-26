@@ -210,7 +210,37 @@ pub fn jobs_path() -> PathBuf {
     data_dir().join("jobs.json")
 }
 
+/// 查找本机 python 服务（CosyVoice / Whisper）`BaseData` 的候选根目录
+///
+/// 原版取程序目录下的 `BaseData`；我们额外允许从「本地样音目录（`PeiYinDemo`）的上级」
+/// 和 exe 所在目录推出来，这样把原版运行目录整个拷过来也能直接用。
+pub fn local_service_roots(voice_sample_dir: &str) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    let sample = voice_sample_dir.trim();
+    if !sample.is_empty() {
+        if let Some(parent) = Path::new(sample).parent() {
+            push(parent.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push(dir.to_path_buf());
+            if let Some(up) = dir.parent() {
+                push(up.to_path_buf());
+            }
+        }
+    }
+    push(data_dir());
+    roots
+}
+
 pub fn default_out_dir() -> PathBuf {
+
     let home = std::env::var("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());

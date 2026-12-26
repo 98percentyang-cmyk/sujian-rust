@@ -1487,27 +1487,84 @@ pub async fn dub_items(
     tts: &crate::tts_block::TtsKind,
     work: &Path,
 ) -> Result<Vec<Option<DubClip>>, String> {
-    tokio::fs::create_dir_all(work).await.map_err(|e| format!("创建工作目录失败: {e}"))?;
+    tokio::fs::create_dir_all(work)
+        .await
+        .map_err(|e| format!("创建工作目录失败: {e}"))?;
+    // 原版 `DuanJuJieshuo:2743` 的并发档：本机 CosyVoice 克隆独占 1 路，其它平台 2 路
+    let conc = if matches!(tts, crate::tts_block::TtsKind::Cosy { .. }) { 1 } else { 2 };
+    let tts = std::sync::Arc::new(tts.clone());
+    let all = std::sync::Arc::new(items.to_vec());
     let mut out: Vec<Option<DubClip>> = vec![None; items.len()];
-    for (i, it) in items.iter().enumerate() {
-        if it.kind != "narration" || it.text.trim().is_empty() || it.end - it.sta <= 0.01 {
-            continue;
+    let mut errs: Vec<String> = Vec::new();
+
+    // 原版 `DubVerifyHelper.VerifyAndRetryAsync`：把「该配没配上」的段整批重配，最多 5 轮
+    for attempt in 1..=5u32 {
+        let todo: Vec<usize> = (0..items.len())
+            .filter(|&i| {
+                let it = &items[i];
+                out[i].is_none()
+                    && it.kind == "narration"
+                    && !it.text.trim().is_empty()
+                    && it.end - it.sta > 0.01
+            })
+            .collect();
+        if todo.is_empty() {
+            break;
         }
-        let n = i + 1;
-        let bytes = tts
-            .synth(it.text.trim())
-            .await
-            .map_err(|e| format!("{} 配音失败（#{}）: {e:#}", tts.name(), it.id))?;
-        let src = work.join(format!("tts_{:04}.src", n));
-        tokio::fs::write(&src, &bytes).await.map_err(|e| format!("写配音缓存失败: {e}"))?;
-        let clip_wav = work.join(format!("tts_{:04}.wav", n));
-        let d = crate::tts_block::finalize_clip_wav(ffmpeg, &src, &clip_wav)
-            .await
-            .map_err(|e| format!("配音后处理失败（#{}）: {e:#}", it.id))?;
-        let _ = tokio::fs::remove_file(&src).await;
-        if d > 0.0 {
-            out[i] = Some(DubClip { wav: clip_wav, dur: d });
+        if attempt > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         }
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(conc));
+        let mut handles = Vec::new();
+        for i in todo {
+            let gate = gate.clone();
+            let tts = tts.clone();
+            let items = all.clone();
+            let ffmpeg = ffmpeg.to_path_buf();
+            let work = work.to_path_buf();
+            handles.push(tokio::spawn(async move {
+                let _permit = match gate.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return (i, Err("并发闸门已关闭".to_string())),
+                };
+                let it = &items[i];
+                let n = i + 1;
+                let bytes = match tts.synth(it.text.trim()).await {
+                    Ok(b) => b,
+                    Err(e) => return (i, Err(format!("{} 配音失败（#{}）: {e:#}", tts.name(), it.id))),
+                };
+                let src = work.join(format!("tts_{:04}.src", n));
+                if let Err(e) = tokio::fs::write(&src, &bytes).await {
+                    return (i, Err(format!("写配音缓存失败: {e}")));
+                }
+                let clip_wav = work.join(format!("tts_{:04}.wav", n));
+                let d = match crate::tts_block::finalize_clip_wav(&ffmpeg, &src, &clip_wav).await {
+                    Ok(d) => d,
+                    Err(e) => return (i, Err(format!("配音后处理失败（#{}）: {e:#}", it.id))),
+                };
+                let _ = tokio::fs::remove_file(&src).await;
+                if d <= 0.0 {
+                    return (i, Err(format!("配音时长为 0（#{}）", it.id)));
+                }
+                (i, Ok(DubClip { wav: clip_wav, dur: d }))
+            }));
+        }
+        for h in handles {
+            match h.await {
+                Ok((i, Ok(clip))) => out[i] = Some(clip),
+                Ok((_, Err(e))) => errs.push(e),
+                Err(e) => errs.push(format!("配音任务异常终止: {e}")),
+            }
+        }
+    }
+    // 原版只把失败写进 `log/peiyin.txt` 然后继续出片（缺配音的段走原片时长）；
+    // 这里同样不中断导出，但把失败原因带到 stderr，方便定位。
+    for e in &errs {
+        eprintln!("[duanju] 配音重试后仍失败: {e}");
+    }
+    let missing = out.iter().filter(|d| d.is_none()).count();
+    if missing > 0 {
+        eprintln!("[duanju] 有 {missing} 段最终没有配音，按原版降级用原片时长");
     }
     Ok(out)
 }

@@ -36,6 +36,7 @@ const TAIL_PAD_SEC: f64 = 0.10;
 ///
 /// 主流程（task.rs）自己按平台并发合成；短剧导出（`duanju::dub_items`）走这里，
 /// 保证「配音管理」里选哪个平台，短剧成片就用哪个平台。
+#[derive(Clone)]
 pub enum TtsKind {
     Edge(EdgeTts),
     Volcano {
@@ -55,6 +56,33 @@ pub enum TtsKind {
         ref_wav: String,
         prompt: String,
         speed: f32,
+    },
+    /// 阿里云 NLS（原版「阿里配音」，语音合成 RESTful，mp3/16000）
+    Aliyun {
+        access_key_id: String,
+        access_key_secret: String,
+        appkey: String,
+        voice: String,
+        speed: f32,
+        pitch: f32,
+        volume: f32,
+    },
+    /// 腾讯云语音合成（原版「腾讯配音」，TC3 签名 TextToVoice）
+    Tencent {
+        secret_id: String,
+        secret_key: String,
+        voice: String,
+        speed: f32,
+        volume: f32,
+    },
+    /// 云端阿里克隆（原版「云端阿里克隆」，算力平台 cosyvoice-v3.5-plus）
+    CloudClone {
+        base: String,
+        key: String,
+        voice_id: String,
+        model_code: String,
+        speed: f32,
+        volume: f32,
     },
 }
 
@@ -94,6 +122,64 @@ impl TtsKind {
                 prompt,
                 speed,
             } => sj_ai::tts(url, text, ref_wav, prompt, *speed).await,
+            TtsKind::Aliyun {
+                access_key_id,
+                access_key_secret,
+                appkey,
+                voice,
+                speed,
+                pitch,
+                volume,
+            } => {
+                let p = sj_ai::AliyunTts {
+                    access_key_id: access_key_id.clone(),
+                    access_key_secret: access_key_secret.clone(),
+                    appkey: appkey.clone(),
+                    voice: voice.clone(),
+                    speed: *speed,
+                    pitch: *pitch,
+                    volume: *volume,
+                };
+                sj_ai::aliyun_tts(&p, text).await
+            }
+            TtsKind::Tencent {
+                secret_id,
+                secret_key,
+                voice,
+                speed,
+                volume,
+            } => {
+                let (lang, model, rate) = sj_ai::tencent_voice_meta(voice);
+                let p = sj_ai::TencentTts {
+                    secret_id: secret_id.clone(),
+                    secret_key: secret_key.clone(),
+                    voice_type: voice.clone(),
+                    speed: *speed,
+                    volume: *volume,
+                    primary_language: lang,
+                    model_type: model,
+                    sample_rate: rate,
+                };
+                sj_ai::tencent_tts(&p, text).await
+            }
+            TtsKind::CloudClone {
+                base,
+                key,
+                voice_id,
+                model_code,
+                speed,
+                volume,
+            } => {
+                let p = sj_ai::CloudCloneTts {
+                    base: base.clone(),
+                    key: key.clone(),
+                    voice_id: voice_id.clone(),
+                    model_code: model_code.clone(),
+                    speed: *speed,
+                    volume: *volume,
+                };
+                sj_ai::cloud_clone_tts(&p, text).await
+            }
         }
     }
 
@@ -103,6 +189,9 @@ impl TtsKind {
             TtsKind::Edge(_) => "微软 EdgeTTS",
             TtsKind::Volcano { .. } => "火山 TTS",
             TtsKind::Cosy { .. } => "CosyVoice",
+            TtsKind::Aliyun { .. } => "阿里配音",
+            TtsKind::Tencent { .. } => "腾讯配音",
+            TtsKind::CloudClone { .. } => "云端阿里克隆",
         }
     }
 }

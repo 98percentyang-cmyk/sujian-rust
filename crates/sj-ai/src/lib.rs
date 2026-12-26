@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
+mod catalog_vendors;
+mod clone_voices;
+mod hash;
+mod local_svc;
+mod vendors;
+
+pub use catalog_vendors::{aliyun_voice_catalog, tencent_voice_catalog, tencent_voice_meta};
+pub use clone_voices::{clone_voices, find_clone_voice, scan_clone_dir, CloneVoice};
+pub use hash::{hmac_sha1, hmac_sha256, sha1, sha256};
+pub use local_svc::{ensure_local_clone, health_ok};
+pub use vendors::{aliyun_token, aliyun_tts, cloud_clone_tts, tencent_tts, AliyunTts, CloudCloneTts, TencentTts};
+
 fn norm(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }

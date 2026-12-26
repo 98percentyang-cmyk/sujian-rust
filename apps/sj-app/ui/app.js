@@ -48,6 +48,10 @@ const S = {
   settings: null,
   voices: [],
   edgeVoices: [],
+  aliyunVoices: [],
+  tencentVoices: [],
+  cloneVoices: [],
+  cloudCloneVoices: [],
   jobs: [],
   files: [],
   current: 'home',
@@ -1634,7 +1638,7 @@ function renderFileRows() {
   const tb = $('#fileRows');
   if (!tb) return;
   if (!S.files.length) {
-    tb.innerHTML = `<tr><td colspan="9" class="empty">暂无文件，点「导入视频」选择，或直接选一个文件夹批量导入</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" class="empty">暂无文件，点「导入视频」选择，或直接选一个文件夹批量导入</td></tr>`;
     return;
   }
   tb.innerHTML = S.files.map((f, i) => {
@@ -1879,8 +1883,7 @@ async function saveModels() {
 // ------------------------------------------------------------------ 配音管理
 function renderVoice() {
   const s = S.settings, t = s.task;
-  const isEdge = isEdgePlatform(t.voice_platform);
-  const list = isEdge ? (S.edgeVoices || []) : (S.voices.length ? S.voices : []);
+  const list = platformVoices(t.voice_platform);
   $('#view').innerHTML = `
   <div class="setting-sub" style="margin:0 0 12px">选择配音方式与配音员，输入文案一键生成配音。</div>
   <div class="voice-wrap">
@@ -1892,19 +1895,7 @@ function renderVoice() {
             ${VOICE_PLATFORMS.map(([v, n]) => `<option value="${esc(v)}" ${t.voice_platform === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}
           </select>
         </div>
-        <div class="hint" style="margin:10px 0 0;line-height:1.7">
-          ${isEdge
-      ? '微软 Edge「大声朗读」在线配音：免 Key、免登录，10 个中文音色（含方言），每句 2 秒内合成。'
-      : t.voice_platform === '火山配音'
-        ? '豆包语音合成，效果自然，仅需配置火山 APIKey。'
-        : t.voice_platform === '阿里配音'
-          ? '阿里 NLS 语音合成：本机还没有阿里 AccessKey / Token 通道，选中后任务会明确报「尚未接入」。'
-          : t.voice_platform === '腾讯配音'
-            ? '腾讯云语音合成：本机还没有腾讯 SecretId / SecretKey 通道，选中后任务会明确报「尚未接入」。'
-            : t.voice_platform === '云端阿里克隆'
-              ? '阿里云端声音克隆：本机还没有对应凭据通道，选中后任务会明确报「尚未接入」。'
-              : '本地 CosyVoice2 克隆，需指定 3~10 秒参考音（本机识别 + 克隆，不花钱）。'}
-        </div>
+        <div class="hint" style="margin:10px 0 0;line-height:1.7">${platformHint(t.voice_platform)}</div>
         <div style="margin-top:10px"><span class="link" onclick="voiceParams()">参数配置 ⌄</span></div>
       </div>
 
@@ -1945,11 +1936,40 @@ function renderVoice() {
 function isEdgePlatform(p) {
   return !!p && (p.includes('微软') || p.toLowerCase().includes('edge'));
 }
+function isCloudClonePlatform(p) {
+  return !!p && (p.includes('云端') || p.toLowerCase().includes('cloud'));
+}
+function isAliyunPlatform(p) {
+  return !!p && !isCloudClonePlatform(p) && (p.includes('阿里') || p.toLowerCase().includes('aliyun'));
+}
+function isTencentPlatform(p) {
+  return !!p && (p.includes('腾讯') || p.toLowerCase().includes('tencent'));
+}
+// 取当前配音方式的音色表（原版每个平台各一份，不能串用 code）
+function platformVoices(p) {
+  if (isEdgePlatform(p)) return S.edgeVoices || [];
+  if (isCloudClonePlatform(p)) return S.cloudCloneVoices || [];
+  if (isAliyunPlatform(p)) return S.aliyunVoices || [];
+  if (isTencentPlatform(p)) return S.tencentVoices || [];
+  if (isLocalClonePlatform(p)) return S.cloneVoices || [];
+  return S.voices || [];
+}
+// 各平台说明（文案与原版配音页一致：只讲通道与凭据，不再标示「未接入」）
+function platformHint(p) {
+  if (isEdgePlatform(p)) return '微软 Edge「大声朗读」在线配音：免 Key、免登录，10 个中文音色（含方言），每句 2 秒内合成。（本版新增平台，原版没有）';
+  if (isCloudClonePlatform(p)) return '阿里云端声音克隆：走算力平台 cosyvoice-v3.5-plus，需在「参数配置」填平台 Key 与克隆 voice_id。';
+  if (isAliyunPlatform(p)) return '阿里云 NLS 语音合成：需在「参数配置」填 AccessKeyId / AccessKeySecret / Appkey，音色表与原版 149 个一致。';
+  if (isTencentPlatform(p)) return '腾讯云语音合成：需在「参数配置」填 SecretId / SecretKey，音色表与原版 60 个一致。';
+  if (isLocalClonePlatform(p)) return '本地 CosyVoice2 克隆，需指定 3~10 秒参考音（本机识别 + 克隆，不花钱）；服务没起会自动拉起。';
+  return '豆包语音合成 2.0（原版同一条单向流式通道、同 85 个音色），仅需配置火山 APIKey。';
+}
+function isLocalClonePlatform(p) {
+  return !!p && (p.toLowerCase().includes('cosy') || p.includes('克隆'));
+}
 
 // 切换配音方式：除了存平台，还要把音色切到该平台的第一项，否则 code 会串平台
 async function switchVoicePlatform(p) {
-  const edge = isEdgePlatform(p);
-  const list = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const list = platformVoices(p);
   const cur = (S.settings.task.voice_code || '').trim();
   const stillValid = list.some(v => v.code === cur);
   const patch = { voice_platform: p };
@@ -1993,14 +2013,12 @@ function favFirst(list) {
 }
 
 function filterVoice(q) {
-  const edge = isEdgePlatform(S.settings.task.voice_platform);
-  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const src = platformVoices(S.settings.task.voice_platform);
   const list = src.filter(v => !q || v.name.includes(q) || v.code.includes(q));
   $('#voiceList').innerHTML = favFirst(list).map(v => voiceItem(v, S.settings.task.voice_name)).join('');
 }
 function chooseVoice(name) {
-  const edge = isEdgePlatform(S.settings.task.voice_platform);
-  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const src = platformVoices(S.settings.task.voice_platform);
   const v = src.find(x => x.name === name);
   onTask('voice_name', name);
   if (v) onTask('voice_code', v.code);
@@ -2011,14 +2029,14 @@ function chooseVoice(name) {
 // 原版 7 个任务页统一是「选择配音员」按钮 + 内嵌面板：配音方式下拉 / 搜索 / 配音员列表 /
 // 语速·语调·音量 / 取消·确认。选定后写回 S.settings.task，导出时后端按 voice_platform 分发。
 // [存盘值, 显示名]：与原版「配音方式」下拉一致（火山 / 阿里 / 腾讯 / 本地CosyVoice2克隆 / 云端阿里克隆）。
-// 存盘值保持历史写法不变，避免老配置失效；阿里 / 腾讯 / 云端克隆未接入，选中后任务会明确报「尚未接入」。
+// 存盘值保持历史写法不变，避免老配置失效。微软是本版新增平台，原版没有。
 const VOICE_PLATFORMS = [
-  ['本机 CosyVoice', '本地CosyVoice2克隆'],
   ['火山配音', '火山配音'],
-  ['微软在线配音', '微软在线配音'],
-  ['阿里配音', '阿里配音（未接入）'],
-  ['腾讯配音', '腾讯配音（未接入）'],
-  ['云端阿里克隆', '云端阿里克隆（未接入）']
+  ['阿里配音', '阿里配音'],
+  ['腾讯配音', '腾讯配音'],
+  ['本机 CosyVoice', '本地CosyVoice2克隆'],
+  ['云端阿里克隆', '云端阿里克隆'],
+  ['微软在线配音', '微软在线配音（本版新增）']
 ];
 const VOICE_LABELS = Object.fromEntries(VOICE_PLATFORMS.map(([v, n]) => [v, n]));
 function voicePlatformLabel(p) { return VOICE_LABELS[p] || p || ''; }
@@ -2035,8 +2053,7 @@ function openVoicePicker() { VPK.q = ''; VPK.sel = null; vpRender(); }
 
 function vpList() {
   const t = S.settings.task;
-  const edge = isEdgePlatform(t.voice_platform);
-  const src = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const src = platformVoices(t.voice_platform);
   return favFirst(src.filter(v => !VPK.q || (v.name || '').includes(VPK.q) || (v.code || '').includes(VPK.q)));
 }
 
@@ -2078,8 +2095,7 @@ function vpChoose(name) {
 }
 
 async function vpPlatform(p) {
-  const edge = isEdgePlatform(p);
-  const list = edge ? (S.edgeVoices || []) : (S.voices || []);
+  const list = platformVoices(p);
   const cur = (S.settings.task.voice_code || '').trim();
   const patch = { voice_platform: p };
   if (list.length && !list.some(v => v.code === cur)) {
@@ -2197,6 +2213,18 @@ function voiceParams() {
       <button class="btn blue" onclick="startSvc('cosyvoice','本机配音服务')">启动</button></div>
     <div class="row"><label class="k">参考音 wav</label><input class="input grow" id="vRef" value="${esc(s.voice_ref_wav || '')}" placeholder="3~10 秒干净人声"><button class="btn ghost" onclick="pickFileInto('vRef',false,[])">选择</button></div>
     <div class="row"><label class="k">样音目录</label><input class="input grow" id="vSmp" value="${esc(s.voice_sample_dir || '')}" placeholder="原版运行目录下的 PeiYinDemo，留空自动在程序目录找"><button class="btn ghost" onclick="pickDir('vSmp',null,'voice_sample_dir')">浏览</button></div>
+    <div class="hr"></div>
+    <div class="row"><label class="k">阿里 AK ID</label><input class="input grow" id="vAliId" value="${esc(s.aliyun_access_key_id || '')}" placeholder="原版 Config/aliyun.txt 的 AccessKeyId"></div>
+    <div class="row"><label class="k">阿里 AK 密钥</label><input class="input grow" id="vAliSec" value="${esc(s.aliyun_access_key_secret || '')}" placeholder="AccessKeySecret（换 Token 用，HMAC-SHA1）"></div>
+    <div class="row"><label class="k">阿里 Appkey</label><input class="input grow" id="vAliApp" value="${esc(s.aliyun_nls_appkey || '')}" placeholder="NLS 项目 appkey（合成用）"></div>
+    <div class="hr"></div>
+    <div class="row"><label class="k">腾讯 SecretId</label><input class="input grow" id="vTenId" value="${esc(s.tencent_secret_id || '')}" placeholder="原版 Config/tencent.txt 的 SecretId"></div>
+    <div class="row"><label class="k">腾讯 SecretKey</label><input class="input grow" id="vTenKey" value="${esc(s.tencent_secret_key || '')}" placeholder="SecretKey（TC3-HMAC-SHA256 签名）"></div>
+    <div class="hr"></div>
+    <div class="row"><label class="k">克隆网关</label><input class="input grow" id="vClBase" value="${esc(s.clone_api_base || '')}" placeholder="留空用原版 https://api.xinruiai.cn"></div>
+    <div class="row"><label class="k">克隆 Key</label><input class="input grow" id="vClKey" value="${esc(s.clone_api_key || '')}" placeholder="算力平台 Key"></div>
+    <div class="row"><label class="k">克隆模型</label><input class="input grow" id="vClModel" value="${esc(s.clone_model_code || 'cosyvoice-v3.5-plus')}" placeholder="cosyvoice-v3.5-plus"></div>
+    <div class="row"><label class="k">克隆 voice_id</label><input class="input grow" id="vClVoice" value="${esc(s.clone_voice_id || '')}" placeholder="云端克隆出来的声音 ID，留空则用当前音色 code"></div>
     <div class="hint">火山配音：填 APIKey 走豆包语音 2.0（与原版同一条通道、同音色），旧的 AppID/Token 只在没填 APIKey 时兜底。试听优先播本地预置样音（原版同款），没有才现场合成。</div>
   `, [
     { t: '保存', cls: 'primary', fn: async () => {
@@ -2204,7 +2232,12 @@ function voiceParams() {
           volcanoTtsAppId: $('#vApp').value.trim(), volcanoTtsToken: $('#vTok').value.trim(),
           volcanoCluster: $('#vClu').value.trim(), ttsUrl: $('#vUrl').value.trim(),
           volcanoTtsApiKey: $('#vKey').value.trim(), volcanoTtsUid: $('#vUid').value.trim(),
-          voiceSampleDir: $('#vSmp').value.trim()
+          voiceSampleDir: $('#vSmp').value.trim(),
+          aliyunAccessKeyId: $('#vAliId').value.trim(), aliyunAccessKeySecret: $('#vAliSec').value.trim(),
+          aliyunNlsAppkey: $('#vAliApp').value.trim(),
+          tencentSecretId: $('#vTenId').value.trim(), tencentSecretKey: $('#vTenKey').value.trim(),
+          cloneApiBase: $('#vClBase').value.trim(), cloneApiKey: $('#vClKey').value.trim(),
+          cloneModelCode: $('#vClModel').value.trim(), cloneVoiceId: $('#vClVoice').value.trim()
         };
         const r = await api('/api/settings', patch);
         const r2 = await api('/api/config', { voice_ref_wav: $('#vRef').value.trim() });
@@ -4187,6 +4220,10 @@ async function boot() {
   S.settings = r.settings;
   S.voices = r.voices || [];
   S.edgeVoices = r.edge_voices || [];
+  S.aliyunVoices = r.aliyun_voices || [];
+  S.tencentVoices = r.tencent_voices || [];
+  S.cloneVoices = r.clone_voices || [];
+  S.cloudCloneVoices = r.cloud_clone_voices || [];
   S.jobs = r.jobs || [];
   S.machine = r.machine || '';
   S.baseData = r.base_data || '';

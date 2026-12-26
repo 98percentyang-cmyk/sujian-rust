@@ -539,6 +539,27 @@ pub struct SettingsFile {
     /// 本地预置试听样音根目录（原版 `PeiYinDemo`，留空自动在程序目录/数据目录找）
     #[serde(default)]
     pub voice_sample_dir: String,
+    /// 阿里云 NLS 凭据（原版 `Config/aliyun.txt`：AccessKeyId / AccessKeySecret / Appkey）
+    #[serde(default)]
+    pub aliyun_access_key_id: String,
+    #[serde(default)]
+    pub aliyun_access_key_secret: String,
+    #[serde(default)]
+    pub aliyun_nls_appkey: String,
+    /// 腾讯云凭据（原版 `Config/tencent.txt`：SecretId / SecretKey）
+    #[serde(default)]
+    pub tencent_secret_id: String,
+    #[serde(default)]
+    pub tencent_secret_key: String,
+    /// 云端阿里克隆（原版算力平台：网关基址 + Key + 克隆 voice_id）
+    #[serde(default)]
+    pub clone_api_base: String,
+    #[serde(default)]
+    pub clone_api_key: String,
+    #[serde(default = "default_clone_model")]
+    pub clone_model_code: String,
+    #[serde(default)]
+    pub clone_voice_id: String,
     /// 算力平台 / 自有 API
     pub api_base: String,
     pub api_key: String,
@@ -572,6 +593,15 @@ impl Default for SettingsFile {
             volcano_tts_api_key: String::new(),
             volcano_tts_uid: String::new(),
             voice_sample_dir: String::new(),
+            aliyun_access_key_id: String::new(),
+            aliyun_access_key_secret: String::new(),
+            aliyun_nls_appkey: String::new(),
+            tencent_secret_id: String::new(),
+            tencent_secret_key: String::new(),
+            clone_api_base: String::new(),
+            clone_api_key: String::new(),
+            clone_model_code: default_clone_model(),
+            clone_voice_id: String::new(),
             api_base: String::new(),
             api_key: String::new(),
             whisper_url: "http://127.0.0.1:6020".into(),
@@ -594,6 +624,11 @@ fn default_asr_engine() -> String {
 
 fn default_zimu_resource_id() -> String {
     "volc.seedasr.auc".into()
+}
+
+/// 云端阿里克隆默认模型（原版 `Api.cs` 固定 cosyvoice-v3.5-plus）
+fn default_clone_model() -> String {
+    "cosyvoice-v3.5-plus".into()
 }
 
 fn default_sensevoice_url() -> String {

@@ -497,6 +497,16 @@ async fn api_state(State(app): State<Arc<App>>) -> impl IntoResponse {
         "jobs": jobs,
         "voices": sj_ai::voice_catalog(),
         "edge_voices": sj_ai::edge_voice_catalog(),
+        "aliyun_voices": sj_ai::aliyun_voice_catalog(),
+        "tencent_voices": sj_ai::tencent_voice_catalog(),
+        "clone_voices": sj_ai::clone_voices(&voice_sample_roots(&s), "CosyVoiceCopy")
+            .iter()
+            .map(|v| v.to_item("CosyVoiceCopy"))
+            .collect::<Vec<_>>(),
+        "cloud_clone_voices": sj_ai::clone_voices(&voice_sample_roots(&s), "AliCopy")
+            .iter()
+            .map(|v| v.to_item("AliCopy"))
+            .collect::<Vec<_>>(),
         "machine": machine_id(),
         "base_data": cfg.base_data_dir().map(|p| p.to_string_lossy().to_string()),
         "paths": {
@@ -1329,16 +1339,35 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
     let cfg = app.cfg();
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("这是一句配音测试").to_string();
     let voice = body.get("voice").and_then(|v| v.as_str()).map(|x| x.to_string()).unwrap_or(s.task.voice_name.clone());
-    let code = sj_ai::voice_catalog()
+    // 平台判定与原版下拉一致：微软 / 火山 / 阿里 / 腾讯 / 本地克隆 / 云端阿里克隆
+    let plat = s.task.voice_platform.clone();
+    let plat_low = plat.to_lowercase();
+    let is_edge = plat.contains("微软") || plat_low.contains("edge");
+    let is_cloud = plat.contains("云端") || plat_low.contains("cloud");
+    let is_ali = !is_cloud && (plat.contains("阿里") || plat_low.contains("aliyun"));
+    let is_ten = plat.contains("腾讯") || plat_low.contains("tencent");
+    // 当前平台的音色表（试听/合成的 code 必须从本平台表里查，不能拿火山的 code 去阿里合成）
+    let catalog = if is_edge {
+        sj_ai::edge_voice_catalog()
+    } else if is_ali {
+        sj_ai::aliyun_voice_catalog()
+    } else if is_ten {
+        sj_ai::tencent_voice_catalog()
+    } else {
+        sj_ai::voice_catalog()
+    };
+    let code = catalog
         .into_iter()
         .find(|v| v.name == voice)
         .map(|v| v.code)
         .unwrap_or_else(|| s.task.voice_code.clone());
 
     let t = std::time::Instant::now();
-    let is_edge = s.task.voice_platform.contains("微软") || s.task.voice_platform.to_ascii_lowercase().contains("edge");
     let need_volcano = !is_edge
-        && s.task.voice_platform.contains("火山")
+        && !is_ali
+        && !is_ten
+        && !is_cloud
+        && plat.contains("火山")
         && (!s.volcano_tts_api_key.trim().is_empty()
             || (!s.volcano_tts_app_id.trim().is_empty() && !s.volcano_tts_token.trim().is_empty()));
 
@@ -1416,12 +1445,81 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
             Ok(b) => b,
             Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
         }
+    } else if is_ali {
+        let p = sj_ai::AliyunTts {
+            access_key_id: s.aliyun_access_key_id.clone(),
+            access_key_secret: s.aliyun_access_key_secret.clone(),
+            appkey: s.aliyun_nls_appkey.clone(),
+            voice: code,
+            speed: s.task.speed,
+            pitch: s.task.pitch,
+            volume: s.task.volume,
+        };
+        match sj_ai::aliyun_tts(&p, &text).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        }
+    } else if is_ten {
+        let (lang, model, rate) = sj_ai::tencent_voice_meta(&code);
+        let p = sj_ai::TencentTts {
+            secret_id: s.tencent_secret_id.clone(),
+            secret_key: s.tencent_secret_key.clone(),
+            voice_type: code,
+            speed: s.task.speed,
+            volume: s.task.volume,
+            primary_language: lang,
+            model_type: model,
+            sample_rate: rate,
+        };
+        match sj_ai::tencent_tts(&p, &text).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        }
+    } else if is_cloud {
+        // 原版云端克隆：voice_id 取 `PeiYinDemo\AliCopy\<名字>.json` 的 voiceId（只有全局配置时才回落）
+        let roots = voice_sample_roots(&s);
+        let cv = sj_ai::find_clone_voice(&roots, "AliCopy", &voice);
+        let vid = cv
+            .as_ref()
+            .and_then(|c| c.voice_id.clone())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                if s.clone_voice_id.trim().is_empty() { code } else { s.clone_voice_id.clone() }
+            });
+        let p = sj_ai::CloudCloneTts {
+            base: if s.clone_api_base.trim().is_empty() { "https://api.xinruiai.cn".into() } else { s.clone_api_base.clone() },
+            key: s.clone_api_key.clone(),
+            voice_id: vid,
+            model_code: if s.clone_model_code.trim().is_empty() { "cosyvoice-v3.5-plus".into() } else { s.clone_model_code.clone() },
+            speed: s.task.speed,
+            volume: s.task.volume,
+        };
+        match sj_ai::cloud_clone_tts(&p, &text).await {
+            Ok(b) => b,
+            Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
+        }
     } else {
-        if cfg.voice_ref_wav.trim().is_empty() {
+        // 原版本地克隆：每个克隆音色自带参考音与提示文本，选谁就用谁的（没有才回落到全局参考音）
+        let roots = voice_sample_roots(&s);
+        let chosen = sj_ai::find_clone_voice(&roots, "CosyVoiceCopy", &voice)
+            .or_else(|| sj_ai::find_clone_voice(&roots, "CosyVoiceCopy", &s.task.voice_name));
+        let (ref_wav, prompt) = match chosen {
+            Some(c) => (
+                c.audio_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| cfg.voice_ref_wav.clone()),
+                c.prompt_text.unwrap_or_else(|| cfg.voice_prompt_text.clone()),
+            ),
+            None => (cfg.voice_ref_wav.clone(), cfg.voice_prompt_text.clone()),
+        };
+        if ref_wav.trim().is_empty() {
             return Json(json!({"ok": false,
                 "error": "当前是 CosyVoice 本机配音，请先在「配音管理 → 参数配置」填参考音 wav；或配置火山 appid/token"}));
         }
-        match sj_ai::tts(&cfg.cosyvoice_url, &text, &cfg.voice_ref_wav, &cfg.voice_prompt_text, s.task.speed).await {
+        // 原版进配音页就 `/health` 探一次、没起就拉 `service.py`；我们在这里确保一次
+        let roots = sj_core::local_service_roots(&s.voice_sample_dir);
+        if let Err(e) = sj_ai::ensure_local_clone(&cfg.cosyvoice_url, &roots, 180).await {
+            return Json(json!({"ok": false, "error": format!("{e:#}")}));
+        }
+        match sj_ai::tts(&cfg.cosyvoice_url, &text, &ref_wav, &prompt, s.task.speed).await {
             Ok(b) => b,
             Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
         }
@@ -1466,10 +1564,31 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
 
 /// 原版试听样音的位置：`PeiYinDemo\<平台目录>\<code>.mp3`（原版运行目录里 294 个，与音色一一对应）。
 ///
-/// 查找顺序：设置里指定的「样音目录」→ 程序目录 → 程序目录的上一级（能直接指向原版「运行版」）
-/// → 本程序数据目录。命中即返回，未命中返回 None 交回现场合成。
+/// 样音 / 克隆音色目录的候选根（设置里指定 → 程序目录向上 3 级 → 数据目录）
+fn voice_sample_roots(s: &sj_core::SettingsFile) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if !s.voice_sample_dir.trim().is_empty() {
+        roots.push(std::path::PathBuf::from(s.voice_sample_dir.trim()));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..3 {
+            let Some(d) = cur else { break };
+            roots.push(d.clone());
+            cur = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    roots.push(sj_core::data_dir());
+    roots
+}
+
+/// 找与音色一一对应的本地预置样音 `PeiYinDemo\<平台>\<code>.mp3`（原版试听就是播这个文件）
+///
+/// 查找顺序见 `voice_sample_roots`；命中即返回，未命中返回 None 交回现场合成。
 fn find_voice_sample(s: &sj_core::SettingsFile, platform: &str, code: &str) -> Option<std::path::PathBuf> {
-    if code.trim().is_empty() || !code.is_ascii() {
+    let c = code.trim();
+    // 音色 code 直接拼文件名：只挡路径分隔符与越界，克隆音色的名字是中文，必须放行
+    if c.is_empty() || c.contains('/') || c.contains('\\') || c.contains("..") {
         return None;
     }
     let sub = if platform.contains("火山") {
@@ -1486,20 +1605,7 @@ fn find_voice_sample(s: &sj_core::SettingsFile, platform: &str, code: &str) -> O
         return None; // 微软是本版新增平台，原版没有样音目录
     };
     let file = format!("{}.mp3", code.trim());
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if !s.voice_sample_dir.trim().is_empty() {
-        roots.push(std::path::PathBuf::from(s.voice_sample_dir.trim()));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..3 {
-            let Some(d) = cur else { break };
-            roots.push(d.clone());
-            cur = d.parent().map(|p| p.to_path_buf());
-        }
-    }
-    roots.push(sj_core::data_dir());
-    for r in roots {
+    for r in voice_sample_roots(s) {
         for base in [r.join("PeiYinDemo"), r.clone()] {
             let p = base.join(sub).join(&file);
             if p.is_file() {
@@ -1603,11 +1709,60 @@ fn build_tts_kind(cfg: &sj_core::Config, s: &sj_core::SettingsFile) -> sj_pipeli
         };
     }
     if low.contains("cosy") || p.contains("克隆") {
+        // 选中的是哪个克隆音色就用它自己的参考音（原版 `PeiYinDemo\CosyVoiceCopy\<名字>.json`）
+        let roots = voice_sample_roots(s);
+        let chosen = sj_ai::find_clone_voice(&roots, "CosyVoiceCopy", &s.task.voice_name)
+            .or_else(|| sj_ai::find_clone_voice(&roots, "CosyVoiceCopy", &s.task.voice_code));
+        let (ref_wav, prompt) = match chosen {
+            Some(c) => (
+                c.audio_path.map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| cfg.voice_ref_wav.clone()),
+                c.prompt_text.unwrap_or_else(|| cfg.voice_prompt_text.clone()),
+            ),
+            None => (cfg.voice_ref_wav.clone(), cfg.voice_prompt_text.clone()),
+        };
         return TtsKind::Cosy {
             url: cfg.cosyvoice_url.clone(),
-            ref_wav: cfg.voice_ref_wav.clone(),
-            prompt: cfg.voice_prompt_text.clone(),
+            ref_wav,
+            prompt,
             speed: s.task.speed,
+        };
+    }
+    // 原版配音方式还有三条：阿里配音 / 腾讯配音 / 云端阿里克隆（顺序同原版下拉）
+    if p.contains("云端") || low.contains("cloud") {
+        let roots = voice_sample_roots(s);
+        let vid = sj_ai::find_clone_voice(&roots, "AliCopy", &s.task.voice_name)
+            .and_then(|c| c.voice_id)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                if s.clone_voice_id.trim().is_empty() { s.task.voice_code.clone() } else { s.clone_voice_id.clone() }
+            });
+        return TtsKind::CloudClone {
+            base: if s.clone_api_base.trim().is_empty() { "https://api.xinruiai.cn".into() } else { s.clone_api_base.clone() },
+            key: s.clone_api_key.clone(),
+            voice_id: vid,
+            model_code: if s.clone_model_code.trim().is_empty() { "cosyvoice-v3.5-plus".into() } else { s.clone_model_code.clone() },
+            speed: s.task.speed,
+            volume: s.task.volume,
+        };
+    }
+    if p.contains("阿里") || low.contains("aliyun") {
+        return TtsKind::Aliyun {
+            access_key_id: s.aliyun_access_key_id.clone(),
+            access_key_secret: s.aliyun_access_key_secret.clone(),
+            appkey: s.aliyun_nls_appkey.clone(),
+            voice: s.task.voice_code.clone(),
+            speed: s.task.speed,
+            pitch: s.task.pitch,
+            volume: s.task.volume,
+        };
+    }
+    if p.contains("腾讯") || low.contains("tencent") {
+        return TtsKind::Tencent {
+            secret_id: s.tencent_secret_id.clone(),
+            secret_key: s.tencent_secret_key.clone(),
+            voice: s.task.voice_code.clone(),
+            speed: s.task.speed,
+            volume: s.task.volume,
         };
     }
     TtsKind::Edge(sj_ai::EdgeTts {
