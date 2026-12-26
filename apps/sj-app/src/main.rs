@@ -2336,6 +2336,82 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 "items": items,
             }))
         }
+        "duanju_parse" => {
+            // 短剧批量解析（原版 ToolsDuanjuParseBatch）：>100MB 先压 480p → 识别 → 场景组落盘
+            let skip_done = body.get("only_pending").and_then(|v| v.as_bool()).unwrap_or(false);
+            let files: Vec<PathBuf> = str_list(&body, "files")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if files.is_empty() {
+                return Json(json!({"ok": false, "error": "请先导入短剧视频。"}));
+            }
+            if s.api_key.trim().is_empty() {
+                return Json(json!({"ok": false, "error": "请先配置 AI Key。"}));
+            }
+            let model = if s.models.video_analysis.model.trim().is_empty() {
+                "qwen3.8-max-econ".to_string()
+            } else {
+                s.models.video_analysis.model.clone()
+            };
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            let mut items: Vec<Value> = Vec::new();
+            for (i, p) in files.iter().enumerate() {
+                let name = file_name_of(&p.to_string_lossy());
+                if skip_done && sj_pipeline::duanju_parse::is_parsed(p) {
+                    items.push(json!({"file": p.to_string_lossy(), "name": name, "ok": true, "skipped": true, "status": "已解析"}));
+                    continue;
+                }
+                let w = work.join(format!("d{}", i));
+                match sj_pipeline::duanju_parse::run_file(&tools.ffmpeg, p, &s.api_key, &model, &w).await {
+                    Ok((_json, cache, sibling)) => {
+                        ok_n += 1;
+                        let groups = std::fs::read_to_string(&sibling)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Vec<sj_pipeline::duanju::SceneGroup>>(&t).ok())
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        items.push(json!({
+                            "file": p.to_string_lossy(),
+                            "name": name,
+                            "ok": true,
+                            "status": "已解析",
+                            "groups": groups,
+                            "cache": cache.to_string_lossy(),
+                            "sibling": sibling.to_string_lossy(),
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({"file": p.to_string_lossy(), "name": name, "ok": false, "status": format!("失败：{e:#}")}));
+                    }
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "total": files.len(),
+                "success": ok_n,
+                "failed": fail_n,
+                "items": items,
+            }))
+        }
+        "duanju_parse_status" => {
+            let files: Vec<PathBuf> = str_list(&body, "files").into_iter().map(PathBuf::from).collect();
+            let items: Vec<Value> = files
+                .iter()
+                .map(|p| {
+                    json!({
+                        "file": p.to_string_lossy(),
+                        "name": file_name_of(&p.to_string_lossy()),
+                        "parsed": sj_pipeline::duanju_parse::is_parsed(p),
+                    })
+                })
+                .collect();
+            let done = items.iter().filter(|v| v.get("parsed").and_then(|x| x.as_bool()) == Some(true)).count();
+            Json(json!({"ok": true, "total": items.len(), "done": done, "items": items}))
+        }
         "watermark" => {
             let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let regions: Vec<(u32, u32, u32, u32)> = body
