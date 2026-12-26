@@ -2273,6 +2273,70 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 Err(e) => Json(json!({"ok": false, "error": format!("{e:#}")})),
             }
         }
+        "dedup" => {
+            // 视频去重：逐文件随机 eq/锐化/缩放/旋转/镜像/帧率 + 固定或倍率码率，音频直接 copy
+            let files: Vec<PathBuf> = str_list(&body, "files")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if files.is_empty() {
+                return Json(json!({"ok": false, "error": "请先导入要处理的视频"}));
+            }
+            let cfg: sj_pipeline::tools_extra::DedupCfg = body
+                .get("cfg")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let dir = pick_dir(&body, &out_dir);
+            std::fs::create_dir_all(&dir).ok();
+            let mut occupied: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut ok_n = 0usize;
+            let mut fail_n = 0usize;
+            let mut items: Vec<Value> = Vec::new();
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(7777);
+            for p in &files {
+                let old = file_name_of(&p.to_string_lossy());
+                let stem = p
+                    .file_stem()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "video".into());
+                let name = format!("{}_去重.mp4", sj_core::safe_name(&stem));
+                let target = sj_pipeline::tools_extra::unique_target(&dir, &name, &occupied);
+                occupied.insert(target.to_string_lossy().to_lowercase());
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                match sj_pipeline::tools_extra::dedup_video(
+                    &tools.ffmpeg,
+                    &tools.ffprobe,
+                    p,
+                    &target,
+                    tools.encoder,
+                    &cfg,
+                    seed,
+                )
+                .await
+                {
+                    Ok(prm) => {
+                        ok_n += 1;
+                        items.push(json!({
+                            "old": old,
+                            "new": target.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                            "status": "已处理",
+                            "params": prm,
+                            "file": target.to_string_lossy(),
+                            "url": format!("/api/file?path={}", urlenc(&target.to_string_lossy())),
+                        }));
+                    }
+                    Err(e) => {
+                        fail_n += 1;
+                        items.push(json!({"old": old, "status": "失败", "error": format!("{e:#}")}));
+                    }
+                }
+            }
+            Json(json!({"ok": true, "done": ok_n, "failed": fail_n, "items": items}))
+        }
         "dedup_expert" => {
             // 消重专家：逐文件随机缩放/变速/色相/帧率 + 同码率量级重编码
             let files: Vec<PathBuf> = str_list(&body, "files")

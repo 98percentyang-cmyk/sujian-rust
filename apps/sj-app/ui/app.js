@@ -1129,6 +1129,7 @@ const TOOLS = [
     { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'mergebatch' },
     { n: '视频信息提取', d: '检查识别缓存，把视频与字幕/画面/剧情缓存一起导出', c: 'green', ic: 'ⓘ', k: 'vinfo' },
     { n: '消重专家', d: '随机缩放/变速/色相/帧率 + 同码率重编码，逐文件参数都不同', c: 'red', ic: '⧗', k: 'dedupexpert' },
+    { n: '批量视频去重', d: '亮度/对比/饱和/锐化/缩放/旋转/镜像/帧率逐段随机 + 固定或倍率码率', c: 'blue', ic: '⧈', k: 'dedup' },
     { n: '短剧生成开头', d: '导入正片，AI 生成狗血开头解说剧本并拼接导出剪映', c: 'blue', ic: '❝', k: 'opening' },
     { n: '短剧 AI 对话', d: '导入短剧，与 AI 对话分析剧情、台词与解说思路', c: 'green', ic: '✉', k: 'chat' }
   ]},
@@ -2062,6 +2063,7 @@ function useTool(kind, name) {
     transcode: { input: true, dir: true, hint: '选择视频，统一转成 H.264；音频直接复制不重编码' },
     rename: { multi: true, hint: '导入要重命名的文件（可多次选择，也可添加整个文件夹）' },
     dedupexpert: { multi: true, dir: true, hint: '导入多个视频，逐个随机缩放/变速/色相/帧率处理（输出参数互不相同）' },
+    dedup: { multi: true, dir: true, hint: '导入视频，按参数区间逐文件随机处理后重编码（音频原样复制）' },
     rewrite: { text: true, hint: '粘贴原始台词，选改写强度' },
     title: { text: true, hint: '粘贴文案，生成标题' },
     split: { text: true, hint: '粘贴长文案，按字数分行' },
@@ -2111,6 +2113,29 @@ function useTool(kind, name) {
     ` : ''}
     ${kind === 'dedupexpert' ? `<div class="row" style="margin-top:6px">
         <label class="k"><input type="checkbox" id="dedupTitle"> AI 改标题（每个文件单独生成，30 字内）</label></div>` : ''}
+    ${kind === 'dedup' ? `
+      <div class="hint" style="margin:6px 0 4px">参数区间（每次随机取值，留默认即原版默认）</div>
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <span>亮度<input class="input" id="ddBriMin" style="width:64px" value="-0.05">~<input class="input" id="ddBriMax" style="width:64px" value="0.05"></span>
+        <span>对比<input class="input" id="ddConMin" style="width:64px" value="0.95">~<input class="input" id="ddConMax" style="width:64px" value="1.05"></span>
+        <span>饱和<input class="input" id="ddSatMin" style="width:64px" value="0.95">~<input class="input" id="ddSatMax" style="width:64px" value="1.05"></span>
+        <span>锐化<input class="input" id="ddShaMin" style="width:64px" value="1.0">~<input class="input" id="ddShaMax" style="width:64px" value="1.2"></span>
+      </div>
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:4px">
+        <span>缩放<input class="input" id="ddZoomMin" style="width:64px" value="0.02">~<input class="input" id="ddZoomMax" style="width:64px" value="0.15"></span>
+        <span>旋转<input class="input" id="ddRotMin" style="width:64px" value="-1.5">~<input class="input" id="ddRotMax" style="width:64px" value="1.5">度</span>
+        <span>帧率<input class="input" id="ddFpsMin" style="width:64px" value="24">~<input class="input" id="ddFpsMax" style="width:64px" value="30"></span>
+      </div>
+      <div class="row" style="gap:6px;margin-top:4px">
+        <label class="k"><input type="checkbox" id="ddFlip"> 随机水平镜像</label>
+        <label class="k"><input type="checkbox" id="ddSplit"> 按镜头分段处理（需 video_split.exe）</label>
+      </div>
+      <div class="row" style="gap:6px;margin-top:4px">
+        <label class="k"><input type="radio" name="ddBr" value="1" checked> 码率倍率</label>
+        <input class="input" id="ddMultMin" style="width:64px" value="1.05">~<input class="input" id="ddMultMax" style="width:64px" value="1.95">
+        <label class="k"><input type="radio" name="ddBr" value="2"> 固定码率</label>
+        <input class="input" id="ddFixed" style="width:80px" value="3000">k
+      </div>` : ''}
     ${kind === 'rename' ? `
       <div class="hint" style="margin-top:6px">规则：去掉 #话题 串、去空格，只保留汉字/字母数字/-/_</div>
       <div class="row" style="margin-top:6px">
@@ -2283,6 +2308,39 @@ async function runTool(kind) {
       return;
     }
     kind = 'merge';
+  }
+
+  // 视频去重（参数区间随机 + 码率模式）
+  if (kind === 'dedup') {
+    if (!toolFiles.length) { out.innerHTML = '<span class="hint red">请先导入视频</span>'; return; }
+    const num = (id, d) => { const el = $('#' + id); const v = el ? parseFloat(el.value) : NaN; return isNaN(v) ? d : v; };
+    const br = (document.querySelector('input[name="ddBr"]:checked') || {}).value === '2' ? 2 : 1;
+    const cfg = {
+      brightness_min: num('ddBriMin', -0.05), brightness_max: num('ddBriMax', 0.05),
+      contrast_min: num('ddConMin', 0.95), contrast_max: num('ddConMax', 1.05),
+      saturation_min: num('ddSatMin', 0.95), saturation_max: num('ddSatMax', 1.05),
+      sharpen_min: num('ddShaMin', 1.0), sharpen_max: num('ddShaMax', 1.2),
+      zoom_min: num('ddZoomMin', 0.02), zoom_max: num('ddZoomMax', 0.15),
+      rotate_min: num('ddRotMin', -1.5), rotate_max: num('ddRotMax', 1.5),
+      fps_min: num('ddFpsMin', 24), fps_max: num('ddFpsMax', 30),
+      flip_enabled: !!($('#ddFlip') && $('#ddFlip').checked),
+      split_mode: ($('#ddSplit') && $('#ddSplit').checked) ? 2 : 1,
+      bitrate_mode: br,
+      bitrate_mult_min: num('ddMultMin', 1.05), bitrate_mult_max: num('ddMultMax', 1.95),
+      bitrate_fixed: num('ddFixed', 3000)
+    };
+    const r = await api('/api/tool', { tool: 'dedup', files: toolFiles, dir: $('#toolDir') ? $('#toolDir').value.trim() : '', cfg });
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    const rows = (r.items || []).map(it => {
+      const p = it.params;
+      const info = p ? `亮度 ${p.brightness.toFixed(3)} · 对比 ${p.contrast.toFixed(3)} · 饱和 ${p.saturation.toFixed(3)} · 锐化 ${p.sharpen.toFixed(2)} · 缩放 ${(p.zoom * 100).toFixed(1)}% · 旋转 ${p.rotate.toFixed(2)}° · ${p.flip ? '镜像 ' : ''}${p.fps.toFixed(1)}fps · ${p.bitrate_kbps}k` : esc(it.error || '');
+      return `<tr><td style="padding:3px 6px">${esc(it.old)}</td>
+        <td style="padding:3px 6px;color:#8ab4f8">${esc(it.new || '')}</td>
+        <td style="padding:3px 6px;color:#888;font-size:11px">${info}</td></tr>`;
+    }).join('');
+    out.innerHTML = `<div class="hint green">成功 ${r.done}，失败 ${r.failed}</div>
+      <div style="max-height:260px;overflow:auto;margin-top:6px"><table style="font-size:12px;width:100%">${rows}</table></div>`;
+    return;
   }
 
   // 消重专家：多文件逐个随机化处理

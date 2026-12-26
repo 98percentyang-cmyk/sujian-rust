@@ -709,6 +709,203 @@ pub async fn dedup_expert(
     Ok(params)
 }
 
+// ---------------------------------------------------------------- 视频去重（ToolsVideoDedup）
+
+/// 原版 `ToolsVideoDedup` 的参数区间（默认值逐项对齐 DedupConfig）
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct DedupCfg {
+    pub brightness_min: f64,
+    pub brightness_max: f64,
+    pub contrast_min: f64,
+    pub contrast_max: f64,
+    pub saturation_min: f64,
+    pub saturation_max: f64,
+    pub sharpen_min: f64,
+    pub sharpen_max: f64,
+    pub zoom_min: f64,
+    pub zoom_max: f64,
+    pub rotate_min: f64,
+    pub rotate_max: f64,
+    pub flip_enabled: bool,
+    pub fps_min: f64,
+    pub fps_max: f64,
+    /// 1 = 码率倍率模式，2 = 固定码率
+    pub bitrate_mode: u8,
+    pub bitrate_mult_min: f64,
+    pub bitrate_mult_max: f64,
+    pub bitrate_fixed: u32,
+    /// 2 = 按镜头分段处理（原版依赖外部 video_split.exe）
+    pub split_mode: u8,
+}
+
+impl Default for DedupCfg {
+    fn default() -> Self {
+        DedupCfg {
+            brightness_min: -0.05,
+            brightness_max: 0.05,
+            contrast_min: 0.95,
+            contrast_max: 1.05,
+            saturation_min: 0.95,
+            saturation_max: 1.05,
+            sharpen_min: 1.0,
+            sharpen_max: 1.2,
+            zoom_min: 0.02,
+            zoom_max: 0.15,
+            rotate_min: -1.5,
+            rotate_max: 1.5,
+            flip_enabled: false,
+            fps_min: 24.0,
+            fps_max: 30.0,
+            bitrate_mode: 1,
+            bitrate_mult_min: 1.05,
+            bitrate_mult_max: 1.95,
+            bitrate_fixed: 3000,
+            split_mode: 1,
+        }
+    }
+}
+
+/// 单次处理滚动出来的具体参数
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DedupRolled {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub sharpen: f64,
+    pub zoom: f64,
+    pub rotate: f64,
+    pub flip: bool,
+    pub fps: f64,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn range(rng: &mut Rng, min: f64, max: f64) -> f64 {
+    if max <= min {
+        min
+    } else {
+        min + rng.unit() * (max - min)
+    }
+}
+
+/// 原版 `BuildVideoFilter`：eq → unsharp → crop+scale(zoom) → hflip → scale+rotate+crop → fps → yuv420p
+fn dedup_filter(p: &DedupRolled) -> String {
+    let mut v: Vec<String> = Vec::new();
+    v.push(format!(
+        "eq=brightness={:.4}:contrast={:.4}:saturation={:.4}",
+        p.brightness, p.contrast, p.saturation
+    ));
+    let amt = (0.2 + (p.sharpen - 0.5) * 0.8).max(0.0);
+    v.push(format!("unsharp=5:5:{amt:.4}"));
+    if p.zoom > 0.0001 && p.width > 0 && p.height > 0 {
+        let z = 1.0 - p.zoom;
+        v.push(format!("crop=trunc(iw*{z:.4}/2)*2:trunc(ih*{z:.4}/2)*2"));
+        v.push(format!("scale={}:{}", p.width, p.height));
+    }
+    if p.flip {
+        v.push("hflip".into());
+    }
+    if p.rotate.abs() > 0.001 && p.width > 0 && p.height > 0 {
+        let rad = p.rotate.abs() * std::f64::consts::PI / 180.0;
+        let (co, si) = (rad.cos(), rad.sin());
+        let (w, h) = (p.width as f64, p.height as f64);
+        let s1 = w / (w * co + h * si);
+        let s2 = h / (h * co + w * si);
+        let s = s1.max(s2) * 1.02;
+        let mut sw = (w * s).ceil() as u32;
+        let mut sh = (h * s).ceil() as u32;
+        if sw % 2 != 0 {
+            sw += 1;
+        }
+        if sh % 2 != 0 {
+            sh += 1;
+        }
+        let r = p.rotate * std::f64::consts::PI / 180.0;
+        v.push(format!(
+            "scale={sw}:{sh},rotate={r:.6}:fillcolor=black,crop={}:{}:(iw-{})/2:(ih-{})/2",
+            p.width, p.height, p.width, p.height
+        ));
+    }
+    v.push(format!("fps={:.3}", p.fps));
+    v.push("format=yuv420p".into());
+    v.join(",")
+}
+
+/// 原版 `ToolsVideoDedup.ProcessOneFile` 的非分段分支：
+/// 逐文件参数随机 + `-c:a copy` + 固定/倍率码率，输出 `<原名>_去重.mp4`
+pub async fn dedup_video(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    input: &Path,
+    out: &Path,
+    enc: Encoder,
+    cfg: &DedupCfg,
+    seed: u64,
+) -> Result<DedupRolled> {
+    if cfg.split_mode == 2 {
+        // 原版用外部 video_split.exe 做镜头检测；本机与运行版都没有该程序，行为保持一致：直接报错
+        bail!("按镜头分段需要 video_split.exe（原版外部工具），当前环境未提供，请改用不分段模式");
+    }
+    let info = sj_media::probe(ffprobe, input)?;
+    let mut rng = Rng::new(seed);
+    let src_kbps = if info.duration > 0.0 && info.size_bytes > 0 {
+        (info.size_bytes as f64 * 8.0 / info.duration / 1000.0) as f64
+    } else {
+        0.0
+    };
+    let bitrate = if cfg.bitrate_mode == 2 {
+        cfg.bitrate_fixed
+    } else if src_kbps > 0.0 {
+        (src_kbps * range(&mut rng, cfg.bitrate_mult_min, cfg.bitrate_mult_max)).round() as u32
+    } else {
+        3000
+    };
+    let p = DedupRolled {
+        brightness: range(&mut rng, cfg.brightness_min, cfg.brightness_max),
+        contrast: range(&mut rng, cfg.contrast_min, cfg.contrast_max),
+        saturation: range(&mut rng, cfg.saturation_min, cfg.saturation_max),
+        sharpen: range(&mut rng, cfg.sharpen_min, cfg.sharpen_max),
+        zoom: range(&mut rng, cfg.zoom_min, cfg.zoom_max),
+        rotate: range(&mut rng, cfg.rotate_min, cfg.rotate_max),
+        flip: cfg.flip_enabled && (rng.next() % 2 == 0),
+        fps: range(&mut rng, cfg.fps_min, cfg.fps_max),
+        bitrate_kbps: bitrate.max(100),
+        width: info.width,
+        height: info.height,
+    };
+    let vf = dedup_filter(&p);
+    let enc_args: Vec<&str> = match enc {
+        Encoder::Nvenc => vec!["h264_nvenc", "-preset", "p1"],
+        Encoder::Qsv => vec!["h264_qsv"],
+        _ => vec!["libx264", "-preset", "medium"],
+    };
+    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), input.to_string_lossy().to_string()];
+    args.push("-vf".into());
+    args.push(vf);
+    args.push("-c:v".into());
+    args.extend(enc_args.iter().map(|s| s.to_string()));
+    args.push("-b:v".into());
+    args.push(format!("{}k", p.bitrate_kbps));
+    args.push("-pix_fmt".into());
+    args.push("yuv420p".into());
+    if info.has_audio {
+        args.push("-c:a".into());
+        args.push("copy".into());
+    } else {
+        args.push("-an".into());
+    }
+    args.push("-movflags".into());
+    args.push("+faststart".into());
+    args.push(out.to_string_lossy().to_string());
+    sj_media::run_ffmpeg(ffmpeg, &args, info.duration, |_| {}).await?;
+    if !out.exists() {
+        bail!("视频去重未生成输出文件");
+    }
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +945,44 @@ mod tests {
     #[test]
     fn file_name_sanitize() {
         assert_eq!(sanitize_file_name("A_第一集-01.mp4"), "A第一集01mp4");
+    }
+
+    #[test]
+    fn dedup_filter_order() {
+        let p = DedupRolled {
+            brightness: 0.01,
+            contrast: 1.0,
+            saturation: 1.02,
+            sharpen: 1.1,
+            zoom: 0.05,
+            rotate: 0.0,
+            flip: true,
+            fps: 26.0,
+            bitrate_kbps: 3000,
+            width: 1080,
+            height: 1920,
+        };
+        let f = dedup_filter(&p);
+        let parts: Vec<&str> = f.split(',').collect();
+        assert!(f.starts_with("eq=brightness=0.0100:contrast=1.0000:saturation=1.0200"));
+        assert!(f.contains("unsharp=5:5:"));
+        assert!(f.contains("crop=trunc(iw*0.9500/2)*2:trunc(ih*0.9500/2)*2"));
+        assert!(f.contains("scale=1080:1920"));
+        assert!(f.contains("hflip"));
+        assert!(f.ends_with("fps=26.000,format=yuv420p"));
+        // 色相/旋转关掉时不应出现 rotate
+        assert!(!f.contains("rotate="));
+        assert!(parts.len() >= 6);
+    }
+
+    #[test]
+    fn dedup_cfg_defaults() {
+        let c = DedupCfg::default();
+        assert_eq!(c.bitrate_mode, 1);
+        assert_eq!(c.bitrate_fixed, 3000);
+        assert!((c.zoom_min - 0.02).abs() < 1e-9);
+        assert!((c.rotate_max - 1.5).abs() < 1e-9);
+        assert!(!c.flip_enabled);
+        assert_eq!(c.split_mode, 1);
     }
 }
