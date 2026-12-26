@@ -23,6 +23,7 @@ pub mod draft_export;
 pub mod duanju;
 pub mod duanju_parse;
 pub mod text_tools;
+pub mod lip_sync;
 pub mod frame_recog;
 pub mod huazi;
 pub mod jianying_draft;

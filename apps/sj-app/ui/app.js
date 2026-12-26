@@ -1716,7 +1716,9 @@ const TOOLS = [
     { n: '批量对视频进行画质增强', d: '导入多个视频，AI 批量进行画质增强处理', c: 'purple', ic: '◈', k: 'qual' },
     { n: '批量压缩视频', d: '短边压到 480p、AAC 96k，硬件编码优先，体积大幅缩小', c: 'cyan', ic: '⤵', k: 'compress' },
     { n: '批量视频转码', d: '统一转成 H.264（音频原样保留），解决播放器不兼容', c: 'blue', ic: '⇄', k: 'transcode' },
-    { n: '批量重命名文件', d: '清理文件名（去话题串、空格、特殊符号），可选 AI 改标题', c: 'yellow', ic: '✍', k: 'rename' }
+    { n: '批量重命名文件', d: '清理文件名（去话题串、空格、特殊符号），可选 AI 改标题', c: 'yellow', ic: '✍', k: 'rename' },
+    { n: '图片对口型', d: '一张人物图 + 一段音频，生成数字人口播视频（标准版/高清版）', c: 'purple', ic: '☺', k: 'lipimg' },
+    { n: '视频对口型', d: '人物口播视频 + 一段音频，生成口型对齐的新视频', c: 'cyan', ic: '☻', k: 'lipvideo' }
   ]},
   { g: '短剧相关', items: [
     { n: '批量合并多部短剧', d: '导入多个短剧文件夹，按集数顺序自动合并为整部视频', c: 'purple', ic: '⧉', k: 'mergebatch' },
@@ -2327,8 +2329,8 @@ function pickFiles(multi) {
   pickerMode = { multi, kind: 'video', cb: null, target: null, key: null };
   showBrowser(prevDir || '', true);
 }
-function pickFileInto(targetId, multi, accept, key = null) {
-  pickerMode = { multi, kind: 'video', cb: null, target: targetId, key };
+function pickFileInto(targetId, multi, accept, key = null, kind = 'video') {
+  pickerMode = { multi, kind, cb: null, target: targetId, key };
   showBrowser(prevDir || '', multi);
 }
 function pickDir(targetId, taskKey, jyKey = null) {
@@ -2377,8 +2379,8 @@ async function showBrowser(dir, multi, dirMode = false, targetId = null, taskKey
   const drives = (r.drives || []).map(d => `<span class="path-item" onclick="browseInto('${d.replace(/\\/g, '\\\\')}')">${d}</span>`).join('');
   const dirs = (r.dirs || []).slice(0, 200).map(d => `<div class="path-item" onclick="browseInto('${esc(joinPath(r.path, d)).replace(/\\/g, '\\\\')}')">📁 ${esc(d)}</div>`).join('');
   const files = (r.files || []).map(f => `<div class="path-item" onclick="choosePath('${esc(joinPath(r.path, f.name)).replace(/\\/g, '\\\\')}', ${multi})">
-      ${dirMode ? '🗂' : (pickerMode.kind === 'image' ? '🖼' : '🎬')} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
-  showPicker(dirMode ? '选择目录' : (pickerMode.kind === 'image' ? '选择图片' : '选择视频'), `
+      ${dirMode ? '🗂' : (pickerMode.kind === 'image' ? '🖼' : (pickerMode.kind === 'audio' ? '🎵' : '🎬'))} ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></div>`).join('');
+  showPicker(dirMode ? '选择目录' : (pickerMode.kind === 'image' ? '选择图片' : (pickerMode.kind === 'audio' ? '选择音频' : '选择视频')), `
     ${crumb}
     <div class="row" style="margin:0 0 8px">
       <button class="btn ghost sm" onclick="browseInto('${esc(r.parent).replace(/\\/g, '\\\\')}')">↑ 上级</button>
@@ -2679,6 +2681,8 @@ function useTool(kind, name) {
     revprompt: { input: true, hint: '选择视频，先压到短边 480 再由 AI 反推提示词（需先在首页配置算力 AIKey）' },
     framerec: { multi: true, hint: '导入视频，切镜头后逐镜头抽 4~12 帧做画面识别，结果写 <原名>_hua.json（需程序目录有 video_split.exe）' },
     djparse: { multi: true, hint: '导入短剧视频（可多选；>100MB 的 mp4 会先压到短边 480），批量识别后写 <原名>_duanju_scene.json' },
+    lipimg: { custom: true, hint: '导入一张核心人物图片 + 一段驱动音频（或切到文本驱动填文案），生成数字人口播视频（按音频时长计费）' },
+    lipvideo: { custom: true, hint: '导入人物口播视频 + 一段音频，生成口型对齐的新视频（模型号留空自动取该功能第一个可用模型）' },
     jyexport: { jy: true, hint: '扫描剪映草稿目录 → 选一个草稿 → 把主轨道片段逐段导出为 mp4（libx264 / crf18）' },
     dl: { none: true }
   }[kind] || {};
@@ -2770,6 +2774,29 @@ function useTool(kind, name) {
         <label class="k"><input type="checkbox" id="frameStory"> 同时识别背景与剧情（写 _background.json / _juqing.json）</label>
       </div>
       <div class="hint" style="margin-top:4px">画面识别固定用 qwen3-vl-flash；剧情用「AI模型配置 · 分析剧情」槽位。</div>` : ''}
+    ${kind === 'lipimg' || kind === 'lipvideo' ? `
+      <div class="row"><label class="k">${kind === 'lipimg' ? '人物图片' : '人物视频'}</label>
+        <input class="input grow" id="lipPerson" placeholder="点右侧选择">
+        <button class="btn ghost" onclick="pickFileInto('lipPerson', false, '${kind === 'lipimg' ? 'image' : 'video'}', null, '${kind === 'lipimg' ? 'image' : 'video'}')">选择</button>
+      </div>
+      <div class="row" style="margin-top:6px"><label class="k">${kind === 'lipimg' ? '驱动音频' : '音频文件'}</label>
+        <input class="input grow" id="lipAudio" placeholder="mp3 / wav / m4a / aac / flac">
+        <button class="btn ghost" onclick="pickFileInto('lipAudio', false, 'audio', null, 'audio')">选择</button>
+      </div>
+      ${kind === 'lipimg' ? `
+        <div class="row" style="margin-top:6px;gap:10px">
+          <label class="k">驱动方式</label>
+          <select class="input" id="lipMode" style="width:130px"><option value="audio">音频驱动</option><option value="text">文本驱动</option></select>
+          <label class="k">版本</label>
+          <select class="input" id="lipQuality" style="width:110px"><option value="standard">标准版 0.06 元/秒</option><option value="max">高清版 0.08 元/秒</option></select>
+        </div>
+        <div class="row" style="margin-top:6px"><label class="k">提示词</label>
+          <input class="input grow" id="lipPrompt" placeholder="可选，画面/动作描述"></div>
+        <div class="row" style="margin-top:6px"><label class="k">配音文案</label>
+          <input class="input grow" id="lipContent" placeholder="文本驱动时必填"></div>` : `
+        <div class="row" style="margin-top:6px"><label class="k">模型号</label>
+          <input class="input grow" id="lipModel" placeholder="留空自动取对口型功能第一个可用模型"></div>`}
+      <div id="lipStatus" class="hint" style="margin-top:6px"></div>` : ''}
     ${kind === 'djparse' ? `
       <div class="row" style="margin-top:6px">
         <label class="k"><input type="checkbox" id="djOnlyPending" checked> 只解析未解析过的（已有缓存跳过）</label>
@@ -2964,6 +2991,44 @@ async function runTool(kind) {
       ? `<div class="hint">${esc(it.name)}：${it.skipped ? '已解析（跳过）' : `已解析 · ${it.groups} 个场景组 · <span class="link" onclick="openPath('${esc(it.sibling || '')}')">_duanju_scene.json</span>`}</div>`
       : `<div class="hint red">${esc(it.name)}：${esc(it.status)}</div>`).join('');
     out.innerHTML = `<div class="hint green">批量解析完成！成功 ${r.success} 个，失败 ${r.failed} 个，共 ${r.total} 个</div>${rows}`;
+    return;
+  }
+
+  // 图片/视频对口型（原版 ToolsImgDuiKouXing / ToolsVideoDuiKouXing）
+  if (kind === 'lipimg' || kind === 'lipvideo') {
+    const person = ($('#lipPerson') ? $('#lipPerson').value : '').trim();
+    const audio = ($('#lipAudio') ? $('#lipAudio').value : '').trim();
+    if (!person) {
+      out.innerHTML = `<span class="hint red">${kind === 'lipimg' ? '请先导入核心人物图片。' : '请先上传人物口播视频。'}</span>`;
+      return;
+    }
+    const mode = kind === 'lipimg' && $('#lipMode') ? $('#lipMode').value : 'audio';
+    const content = $('#lipContent') ? $('#lipContent').value.trim() : '';
+    if (mode === 'text' && !content) { out.innerHTML = '<span class="hint red">文本驱动模式请先输入配音文案内容。</span>'; return; }
+    if (mode !== 'text' && !audio) { out.innerHTML = `<span class="hint red">${kind === 'lipimg' ? '请先上传驱动音频/参考音色。' : '请先上传音频文件。'}</span>`; return; }
+    if (kind === 'lipimg' && !window.__lipForce) {
+      const cf = await api('/api/tool', { tool: 'lip_confirm', quality: $('#lipQuality') ? $('#lipQuality').value : 'standard', mode });
+      if (cf.ok) {
+        out.innerHTML = `<div class="hint" style="white-space:pre-line">${esc(cf.text)}</div>
+          <div class="row" style="margin-top:8px"><button class="btn primary" onclick="window.__lipForce=1;runTool('lipimg')">确认开始生成</button></div>`;
+        return;
+      }
+    }
+    window.__lipForce = 0;
+    out.innerHTML = '<span class="hint">正在上传素材并排队生成（5 秒查询一次，可能几分钟）…</span>';
+    const body = {
+      tool: 'lip_sync', kind: kind === 'lipimg' ? 'img' : 'video',
+      person, audio, mode, content,
+      prompt: $('#lipPrompt') ? $('#lipPrompt').value.trim() : '',
+      quality: $('#lipQuality') ? $('#lipQuality').value : 'standard',
+      model: $('#lipModel') ? $('#lipModel').value.trim() : ''
+    };
+    const r = await api('/api/tool', body);
+    if (!r.ok) { out.innerHTML = `<span class="hint red">${esc(r.error)}</span>`; return; }
+    out.innerHTML = `<div class="hint green">${esc(r.status || '生成完成')}</div>
+      ${r.cover ? `<img src="${r.cover}" style="width:180px;border-radius:8px;border:1px solid #333;margin:6px 0">` : ''}
+      <div class="row"><span class="link" onclick="openPath('${esc(r.file)}')">打开成片</span>
+      <span class="link" onclick="window.open('${r.url}')">在线预览</span></div>`;
     return;
   }
 

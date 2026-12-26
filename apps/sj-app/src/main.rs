@@ -725,6 +725,7 @@ async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
         return Json(json!({"ok": false, "error": format!("不是目录: {base}")}));
     }
     let want_image = req.kind == "image";
+    let want_audio = req.kind == "audio";
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&p) {
@@ -740,6 +741,8 @@ async fn api_browse(Json(req): Json<BrowseReq>) -> impl IntoResponse {
                 let lower = name.to_lowercase();
                 let ok = if want_image {
                     [".jpg", ".jpeg", ".png", ".webp", ".bmp"].iter().any(|x| lower.ends_with(x))
+                } else if want_audio {
+                    [".mp3", ".wav", ".m4a", ".aac", ".flac"].iter().any(|x| lower.ends_with(x))
                 } else {
                     [".mp4", ".mov", ".mkv", ".avi", ".flv", ".ts", ".webm", ".m4v", ".wmv"]
                         .iter()
@@ -2442,6 +2445,63 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
                 }
             }
             Json(json!({"ok": true, "total": files.len(), "success": ok_n, "failed": fail_n, "items": items}))
+        }
+        "lip_sync" => {
+            // 图片/视频对口型（原版 ToolsImgDuiKouXing / ToolsVideoDuiKouXing）
+            let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("img").to_string();
+            let person = body.get("person").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if person.trim().is_empty() || !Path::new(&person).is_file() {
+                return Json(json!({"ok": false, "error": if kind == "video" { "请先上传人物口播视频。" } else { "请先导入核心人物图片。" }}));
+            }
+            let audio = body.get("audio").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let opts = sj_pipeline::lip_sync::LipSyncOpts {
+                kind: kind.clone(),
+                quality: body.get("quality").and_then(|v| v.as_str()).unwrap_or("standard").to_string(),
+                mode: body.get("mode").and_then(|v| v.as_str()).unwrap_or("audio").to_string(),
+                prompt: body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                content: body.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            };
+            if s.api_key.trim().is_empty() {
+                return Json(json!({"ok": false, "error": "请先配置 AI Key。"}));
+            }
+            let audio_pb = if audio.trim().is_empty() { None } else { Some(PathBuf::from(&audio)) };
+            if opts.mode != "text" && audio_pb.is_none() {
+                return Json(json!({"ok": false, "error": if kind == "video" { "请先上传音频文件。" } else { "请先上传驱动音频/参考音色。" }}));
+            }
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let model_hint = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let inp = sj_pipeline::lip_sync::LipSyncIn {
+                key: &s.api_key,
+                person: Path::new(&person),
+                audio: audio_pb.as_deref(),
+            };
+            match sj_pipeline::lip_sync::run_lip_sync(&inp, &opts, &exe_dir, model_hint).await {
+                Ok((local, url)) => {
+                    let cover = sj_pipeline::lip_sync::extract_cover(&tools.ffmpeg, &local).await;
+                    Json(json!({
+                        "ok": true,
+                        "file": local.to_string_lossy(),
+                        "url": format!("/api/file?path={}", urlenc(&local.to_string_lossy())),
+                        "remote": url,
+                        "cover": cover.as_ref().map(|c| format!("/api/file?path={}", urlenc(&c.to_string_lossy()))),
+                        "status": sj_pipeline::lip_sync::status_text(0.0, 0.0),
+                    }))
+                }
+                Err(e) => Json(json!({"ok": false, "error": format!("生成失败：{e:#}")})),
+            }
+        }
+        "lip_confirm" => {
+            let opts = sj_pipeline::lip_sync::LipSyncOpts {
+                kind: "img".into(),
+                quality: body.get("quality").and_then(|v| v.as_str()).unwrap_or("standard").to_string(),
+                mode: body.get("mode").and_then(|v| v.as_str()).unwrap_or("audio").to_string(),
+                prompt: String::new(),
+                content: String::new(),
+            };
+            Json(json!({"ok": true, "text": sj_pipeline::lip_sync::confirm_text(&opts)}))
         }
         "duanju_parse" => {
             // 短剧批量解析（原版 ToolsDuanjuParseBatch）：>100MB 先压 480p → 识别 → 场景组落盘

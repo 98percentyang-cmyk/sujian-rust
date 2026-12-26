@@ -1837,8 +1837,154 @@ pub async fn reverse_video_prompt(key: &str, file: &Path) -> Result<String> {
 }
 
 
-const TEXT_EXTRACT_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_TextExtract";
-const TEXT_EXTRACT_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetTextExtract";
+// ---------------------------------------------------------------- 对口型（原版 ToolsImgDuiKouXing / ToolsVideoDuiKouXing）
+const IMG_DUIKOU_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_ImgDuiKouXing";
+const IMG_DUIKOU_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetImgDuiKouXing";
+const DUIKOU_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_DuiKouXing";
+const DUIKOU_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetDuiKouXing";
+const AI_MODEL_LIST_URL: &str = "https://api.xinruiai.cn/AIModel/GetAiModelList";
+
+fn submit_task_id(v: &serde_json::Value, what: &str) -> Result<String> {
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let task_id = v.pointer("/data/task_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if code != 1 || task_id.is_empty() {
+        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("提交失败");
+        bail!("{what}失败：{msg}");
+    }
+    Ok(task_id)
+}
+
+/// 原版 `Api.Fcuntion_ImgDuiKouXing`：图片数字人口播（mode=`audio` 音频驱动 / `text` 文本驱动）
+pub async fn submit_img_duikou(
+    model_code: &str,
+    key: &str,
+    audio_url: &str,
+    img_url: &str,
+    prompt: &str,
+    mode: &str,
+    content: &str,
+) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    let c = client(300)?;
+    let r = c
+        .post(IMG_DUIKOU_SUBMIT_URL)
+        .form(&[
+            ("model_code", model_code.trim()),
+            ("key", key.trim()),
+            ("audio_url", audio_url),
+            ("img_url", img_url),
+            ("prompt", prompt),
+            ("mode", mode),
+            ("content", content),
+        ])
+        .send()
+        .await
+        .context("提交失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("提交返回解析失败")?;
+    submit_task_id(&v, "提交")
+}
+
+/// 原版 `Api.Fcuntion_GetImgDuiKouXing`：返回 `Some(video_url)` 表示完成；`code=0` 继续轮询、`code=-1` 失败
+pub async fn query_img_duikou(task_id: &str) -> Result<Option<String>> {
+    let c = client(300)?;
+    let r = c.post(IMG_DUIKOU_QUERY_URL).form(&[("task_id", task_id)]).send().await.context("查询结果失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    if code == -1 {
+        bail!("{}", v.get("msg").and_then(|x| x.as_str()).unwrap_or("生成失败"));
+    }
+    let url = v.pointer("/data/video_url").and_then(|x| x.as_str()).unwrap_or("");
+    if !url.is_empty() {
+        return Ok(Some(url.to_string()));
+    }
+    Ok(None)
+}
+
+/// 原版 `Api.Fcuntion_DuiKouXing`：人物视频对口型
+pub async fn submit_duikou(model_code: &str, key: &str, audio_url: &str, video_url: &str) -> Result<String> {
+    if key.trim().is_empty() {
+        bail!("请先配置 AI Key。");
+    }
+    let c = client(300)?;
+    let r = c
+        .post(DUIKOU_SUBMIT_URL)
+        .form(&[
+            ("model_code", model_code.trim()),
+            ("key", key.trim()),
+            ("audio_url", audio_url),
+            ("video_url", video_url),
+        ])
+        .send()
+        .await
+        .context("提交失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("提交返回解析失败")?;
+    submit_task_id(&v, "提交")
+}
+
+pub async fn query_duikou(task_id: &str) -> Result<Option<String>> {
+    let c = client(300)?;
+    let r = c.post(DUIKOU_QUERY_URL).form(&[("task_id", task_id)]).send().await.context("查询结果失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    if code == -1 {
+        bail!("{}", v.get("msg").and_then(|x| x.as_str()).unwrap_or("生成失败"));
+    }
+    let url = v.pointer("/data/video_url").and_then(|x| x.as_str()).unwrap_or("");
+    if !url.is_empty() {
+        return Ok(Some(url.to_string()));
+    }
+    Ok(None)
+}
+
+/// 原版 `Api.GetAiModelList`：视频对口型没有固定模型号，取该功能可用列表第一个
+pub async fn ai_model_list(function_code: &str) -> Result<Vec<String>> {
+    let c = client(60)?;
+    let r = c
+        .post(AI_MODEL_LIST_URL)
+        .form(&[("function_code", function_code)])
+        .send()
+        .await
+        .context("获取模型列表失败")?;
+    let text = r.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).context("模型列表解析失败")?;
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+        for m in arr {
+            if let Some(code) = m.get("model_code").and_then(|x| x.as_str()) {
+                if !code.trim().is_empty() {
+                    out.push(code.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 原版 `Api.DownloadFileAsync`：把远端成片下载到本地
+pub async fn download_file(url: &str, save: &Path) -> Result<()> {
+    let c = client(600)?;
+    let r = c.get(url).send().await.context("下载成片失败")?;
+    let bytes = r.bytes().await.context("读取成片失败")?;
+    if let Some(d) = save.parent() {
+        std::fs::create_dir_all(d).ok();
+    }
+    std::fs::write(save, &bytes).map_err(|e| anyhow::anyhow!("写入 {} 失败：{e}", save.display()))?;
+    Ok(())
+}
+
+const TEXT_EXTRACT_SUBMIT_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_TextExtract";const TEXT_EXTRACT_QUERY_URL: &str = "https://api.xinruiai.cn/AIModel/Fcuntion_GetTextExtract";
 
 /// 原版 `Api.Fcuntion_TextExtract`：提交视频链接提取文案任务，返回 task_id。
 pub async fn text_extract_submit(model_code: &str, key: &str, video_url: &str) -> Result<String> {
