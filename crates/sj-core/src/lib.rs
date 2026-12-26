@@ -345,6 +345,15 @@ pub fn timestamp() -> String {
     Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
+/// 毫秒时间戳 → 本地时间 `yyyy-MM-dd HH:mm`（文件/目录时间用于界面展示）
+pub fn fmt_ms(ms: u128) -> String {
+    use chrono::TimeZone;
+    match Local.timestamp_millis_opt(ms as i64) {
+        chrono::LocalResult::Single(d) => d.format("%Y-%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
 /// 去掉 Windows 文件名非法字符
 pub fn safe_name(s: &str) -> String {
     let bad = ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\t'];

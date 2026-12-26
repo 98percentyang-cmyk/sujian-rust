@@ -22,6 +22,7 @@ pub mod direct;
 pub mod duanju;
 pub mod huazi;
 pub mod jianying_draft;
+pub mod products;
 pub mod prompts;
 pub mod task;
 pub mod timeline;

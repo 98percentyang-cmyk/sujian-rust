@@ -257,6 +257,23 @@ select.input { cursor: pointer; }
 .fn-actions { display: flex; gap: 8px; }
 .lock { font-size: 11px; opacity: .75; }
 
+/* ---------------------------------------------------------------- 作品列表 */
+.prod-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 14px; }
+.prod-card {
+  position: relative; background: #202020; border: 1px solid #2c2c2c; border-radius: 8px;
+  padding: 14px; min-height: 118px;
+}
+.prod-card.sel { border-color: #3b7dd8; background: #182130; }
+.prod-card .pn { font-size: 15px; font-weight: 600; color: #f2f2f2; margin-bottom: 8px; word-break: break-all; padding-right: 20px; }
+.prod-card .meta { color: #8b8b8b; font-size: 12px; line-height: 1.8; word-break: break-all; }
+.prod-card .cbox { position: absolute; right: 10px; top: 12px; }
+.prod-add {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  border: 1px dashed #3a3a3a; background: transparent; color: #8f8f8f; cursor: pointer; font-size: 13px;
+}
+.prod-add:hover { border-color: #4f8ef7; color: #dbe8ff; }
+.prod-add .plus { font-size: 28px; line-height: 1; margin-bottom: 6px; }
+
 /* ---------------------------------------------------------------- 工具页 */
 .tool-group { margin-bottom: 26px; }
 .tool-group h2 { font-size: 17px; font-weight: 600; color: #fff; margin: 0 0 14px; }

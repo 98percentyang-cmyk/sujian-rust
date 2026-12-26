@@ -2740,6 +2740,46 @@ async fn api_file(Query(q): Query<FileQ>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+// ---------------------------------------------------------------- 作品列表（原版 ProductListPage / CreateProductPage）
+
+async fn api_products() -> impl IntoResponse {
+    let items = sj_pipeline::products::list();
+    Json(json!({
+        "ok": true,
+        "dir": sj_pipeline::products::products_dir().to_string_lossy(),
+        "types": sj_pipeline::products::VIDEO_TYPES.iter().map(|(c, n)| json!({"code": c, "name": n})).collect::<Vec<_>>(),
+        "items": items,
+    }))
+}
+
+async fn api_product_create(Json(body): Json<Value>) -> impl IntoResponse {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let video = body.get("video_path").and_then(|v| v.as_str()).unwrap_or("");
+    let code = body.get("type_code").and_then(|v| v.as_str()).unwrap_or("qita");
+    match sj_pipeline::products::create(name, video, code) {
+        Ok((item, notes)) => Json(json!({"ok": true, "item": item, "notes": notes})),
+        Err(e) => Json(json!({"ok": false, "error": format!("{e}")})),
+    }
+}
+
+async fn api_product_delete(Json(body): Json<Value>) -> impl IntoResponse {
+    let names: Vec<String> = body
+        .get("names")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.is_empty() {
+        return Json(json!({"ok": false, "error": "没有选中项目"}));
+    }
+    let (ok, errs) = sj_pipeline::products::delete(&names);
+    Json(json!({"ok": ok > 0 || errs.is_empty(), "deleted": ok, "errors": errs}))
+}
+
 async fn api_open(Json(body): Json<Value>) -> impl IntoResponse {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let p = Path::new(path);
@@ -2819,6 +2859,9 @@ async fn serve(port: u16, no_open: bool) -> Result<()> {
         .route("/api/ai/test", post(api_ai_test))
         .route("/api/ai/models", post(api_ai_models))
         .route("/api/tool", post(api_tool))
+        .route("/api/products", get(api_products))
+        .route("/api/product/create", post(api_product_create))
+        .route("/api/product/delete", post(api_product_delete))
         .route("/api/file", get(api_file))
         .route("/api/open", post(api_open))
         .layer(middleware::from_fn(same_origin_guard))

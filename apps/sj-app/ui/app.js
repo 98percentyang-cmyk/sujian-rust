@@ -22,6 +22,7 @@ const ICONS = {
 
 const PAGES = [
   { id: 'home', title: '首页', icon: 'home' },
+  { id: 'products', title: '作品列表', icon: 'batch' },
   { id: 'queue', title: '任务队列', icon: 'queue' },
   { group: '内容创作' },
   { id: 'duanju', title: '短剧解说', icon: 'duanju', profile: 'duanju', kind: 'single' },
@@ -110,6 +111,7 @@ function go(id) {
   v.classList.toggle('tight', false);
   v.scrollTop = 0;
   if (id === 'home') renderHome();
+  else if (id === 'products') renderProducts();
   else if (id === 'queue') renderQueue();
   else if (id === 'duanju') renderDuanju();
   else if (id === 'yingshi') renderYingshi();
@@ -185,6 +187,210 @@ function fnCard(title, tag, tagCls, desc, btns) {
     <p>${desc}</p>
     <div class="fn-actions">${btns.map(b => `<button class="btn ${b.cls} sm" onclick="go('${b.go}')">${b.t}</button>`).join('')}</div>
   </div>`;
+}
+
+// ------------------------------------------------------------------ 作品列表（原版 ProductListPage / CreateProductPage）
+// 一个作品 = 任务目录下一个子目录（内含 config.txt），卡片显示 目录名/分类/创建时间
+const PROD_TYPES = [
+  { code: 'dianying', name: '电影', desc: '电影原片生成原创解说' },
+  { code: 'duanju', name: '短剧/漫剧', desc: '短剧/漫剧生成原创解说' },
+  { code: 'dianshiju', name: '电视剧', desc: '电视剧单集原片生成原创解说' },
+  { code: 'jilupian', name: '记录片', desc: '记录片/综艺等视频生成原创解说' },
+  { code: 'wusheng', name: '无声视频', desc: '拍摄素材无声视频自动生成解说视频' },
+  { code: 'gaixie', name: '一键改写', desc: '对搬运视频素材进行改写去重' }
+];
+let prodState = { items: [], dir: '', keyword: '', batch: false, sel: new Set() };
+let prodForm = { video: '' };
+
+function renderProducts() {
+  $('#view').innerHTML = `
+  <div class="card" style="padding:12px 16px">
+    <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+      <input class="input" id="prodSearch" style="max-width:260px" placeholder="搜索作品名称"
+        value="${esc(prodState.keyword)}" oninput="prodState.keyword=this.value;renderProdGrid()">
+      <button class="btn ghost sm" onclick="loadProducts()">刷新</button>
+      <button class="btn ghost sm" onclick="toggleProdBatch()">${prodState.batch ? '退出批量' : '批量管理'}</button>
+      <button class="btn red sm" id="prodDelBtn" style="display:${prodState.batch ? '' : 'none'}" onclick="confirmProdDelete()">删除</button>
+      <span class="hint" id="prodSelAll" style="display:${prodState.batch ? '' : 'none'}">
+        <span class="link" onclick="prodSelectAll()">全选</span></span>
+      <span class="hint" id="prodDir">${esc(prodState.dir)}</span>
+    </div>
+  </div>
+  <div class="prod-grid" id="prodGrid" style="margin-top:14px"></div>`;
+  renderProdGrid();
+  loadProducts();
+}
+
+async function loadProducts() {
+  const r = await api('/api/products');
+  if (!r.ok) { toast(r.error || '读取作品列表失败', 'err'); return; }
+  prodState.items = r.items || [];
+  prodState.dir = r.dir ? `任务目录：${r.dir}` : '';
+  renderProdGrid();
+}
+
+function prodBtnTxt() {
+  const n = prodState.sel.size;
+  return n ? `删除  (${n})` : '删除';
+}
+
+function renderProdGrid() {
+  const g = $('#prodGrid');
+  if (!g) return;
+  const kw = (prodState.keyword || '').trim().toLowerCase();
+  const items = prodState.items.filter(it => !kw || String(it.name || '').toLowerCase().includes(kw));
+  const add = `<div class="prod-card prod-add" onclick="showCreateProduct()">
+      <div class="plus">＋</div><div>创建新项目</div></div>`;
+  g.innerHTML = add + items.map(it => {
+    const sel = prodState.sel.has(it.name);
+    const enc = encodeURIComponent(it.name);
+    const vid = String(it.video_path || '').split(/[\\/]/).pop();
+    return `<div class="prod-card ${sel ? 'sel' : ''}" onclick="onProdCardClick(decodeURIComponent('${enc}'))">
+      ${prodState.batch ? `<label class="chk cbox" onclick="event.stopPropagation()">
+        <input type="checkbox" ${sel ? 'checked' : ''} onchange="toggleProdSel(decodeURIComponent('${enc}'), this.checked)">
+        <span class="box"></span></label>` : ''}
+      <div class="pn">${esc(it.name)}</div>
+      <div class="meta">分类：${esc(it.category || '其他')}<br>
+        创建：${esc(it.created || '—')}<br>
+        视频：${esc(vid || '—')}</div>
+    </div>`;
+  }).join('');
+  const d = $('#prodDir');
+  if (d) d.textContent = prodState.dir;
+  const btn = $('#prodDelBtn');
+  if (btn) btn.textContent = prodBtnTxt();
+}
+
+function onProdCardClick(name) {
+  // 原版卡片点击只抛 ProjectCardClicked 事件，主窗口并未订阅（点卡片无动作），这里保持一致
+  if (prodState.batch) toggleProdSel(name, !prodState.sel.has(name));
+}
+
+function toggleProdSel(name, on) {
+  if (on) prodState.sel.add(name); else prodState.sel.delete(name);
+  renderProdGrid();
+}
+
+function toggleProdBatch() {
+  prodState.batch = !prodState.batch;
+  prodState.sel.clear();
+  renderProducts();
+}
+
+function prodSelectAll() {
+  const kw = (prodState.keyword || '').trim().toLowerCase();
+  const shown = prodState.items.filter(it => !kw || String(it.name || '').toLowerCase().includes(kw));
+  if (prodState.sel.size >= shown.length) prodState.sel.clear();
+  else shown.forEach(it => prodState.sel.add(it.name));
+  renderProdGrid();
+}
+
+function confirmProdDelete() {
+  const n = prodState.sel.size;
+  if (!n) { toast('请先选择要删除的项目', 'err'); return; }
+  showModal('删除确认', `<div class="hint" style="line-height:1.9;color:#d0d0d0">
+      确定要删除选中的 ${n} 个项目吗？<br>删除后将无法恢复！</div>`, [
+    { t: '取消', cls: 'ghost', fn: closeModal },
+    { t: '确定删除', cls: 'red', fn: doProdDelete }
+  ]);
+}
+
+async function doProdDelete() {
+  const names = Array.from(prodState.sel);
+  closeModal();
+  const r = await api('/api/product/delete', { names });
+  if (!r.ok) { toast(r.error || '删除失败', 'err'); return; }
+  toast(`已删除 ${r.deleted || 0} 个项目` + ((r.errors || []).length ? `，${r.errors.length} 个失败` : ''), (r.errors || []).length ? 'err' : 'ok');
+  prodState.sel.clear();
+  await loadProducts();
+}
+
+function showCreateProduct() {
+  prodForm = { video: '' };
+  showModal('创建新项目', `
+    <div class="row" style="gap:10px;margin-bottom:10px;align-items:center">
+      <span style="width:72px;color:#9a9a9a;font-size:13px">项目名称</span>
+      <input class="input" id="prodName" style="flex:1" placeholder="项目名称">
+    </div>
+    <div class="row" style="gap:10px;margin-bottom:10px;align-items:center">
+      <span style="width:72px;color:#9a9a9a;font-size:13px">影片文件</span>
+      <input class="input" id="prodVideo" style="flex:1" readonly placeholder="选择视频文件">
+      <button class="btn ghost sm" onclick="pickProdVideo()">选择文件</button>
+    </div>
+    <div class="row" style="gap:10px;margin-bottom:10px;align-items:center">
+      <span style="width:72px;color:#9a9a9a;font-size:13px">视频类型</span>
+      <select class="input" id="prodType" style="flex:1">
+        ${PROD_TYPES.map(t => `<option value="${t.code}">${esc(t.name)}　${esc(t.desc)}</option>`).join('')}
+      </select>
+    </div>
+    <div class="hint" id="prodVideoInfo">支持导入 MP4 / MOV 等常见格式；AV1、HEVC 编码会提示先转码为 H.264。</div>
+  `, [
+    { t: '取消', cls: 'ghost', fn: closeModal },
+    { t: '创建', cls: 'primary', fn: createProduct }
+  ]);
+}
+
+function pickProdVideo() {
+  pickerMode = { multi: false, kind: 'video', cb: onProdVideoPicked, target: null, key: null };
+  showBrowser(prevDir || '', false);
+}
+
+async function onProdVideoPicked(p) {
+  prodForm.video = p;
+  const inp = $('#prodVideo');
+  if (inp) inp.value = p;
+  const nameEl = $('#prodName');
+  if (nameEl && !nameEl.value.trim()) {
+    nameEl.value = String(p).split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+  }
+  const info = $('#prodVideoInfo');
+  if (info) info.textContent = '正在校验视频文件…';
+  const r = await api('/api/probe', { path: p });
+  if (!r.ok) { if (info) info.textContent = `读取视频信息失败：${r.error || ''}`; return; }
+  const codec = String((r.info && r.info.vcodec) || '').toLowerCase();
+  if (info) info.textContent = r.brief || '';
+  if (codec === 'av1' || codec === 'hevc') {
+    const label = codec === 'av1' ? 'AV1' : 'HEVC';
+    showModal(`${label} 编码不支持`, `<div class="hint" style="line-height:1.9;color:#d0d0d0">
+        你当前视频的编码格式为[${codec}]。当前软件不支持。<br><br>
+        是否需要帮你直接转码为 H.264？<br><br>
+        （推荐用剪映导出为 H.264 编码，处理速度更快，转完再来导入。）</div>`, [
+      { t: '不用了', cls: 'ghost', fn: closeModal },
+      { t: '转码为 H.264', cls: 'primary', fn: () => prodTranscode(p) }
+    ]);
+  }
+}
+
+async function prodTranscode(p) {
+  closeModal();
+  toast('正在转码为 H.264…', 'ok');
+  const dir = String(p).replace(/[\\/][^\\/]+$/, '');
+  const stem = String(p).split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+  const r = await api('/api/tool', { tool: 'transcode', input: p, out_dir: dir, name: `${stem}_转码H264` });
+  if (!r.ok) { toast(r.error || '转码失败', 'err'); return; }
+  const out = r.file;
+  if (!out) { toast('转码未产出文件', 'err'); return; }
+  prodForm.video = out;
+  const inp = $('#prodVideo');
+  if (inp) inp.value = out;
+  const info = $('#prodVideoInfo');
+  if (info) info.textContent = '转码完成';
+  toast('转码完成，可直接创建项目', 'ok');
+}
+
+async function createProduct() {
+  const name = ($('#prodName') || {}).value || '';
+  const video = prodForm.video || (($('#prodVideo') || {}).value || '');
+  const type = ($('#prodType') || {}).value || 'dianying';
+  if (!name.trim()) { toast('请输入项目名称', 'err'); return; }
+  if (!video.trim()) { toast('请至少选择一个影片文件', 'err'); return; }
+  const r = await api('/api/product/create', { name: name.trim(), video_path: video, type_code: type });
+  if (!r.ok) { toast(r.error || '创建项目失败', 'err'); return; }
+  closeModal();
+  const notes = r.notes || [];
+  toast(`项目「${name.trim()}」创建成功！` + (notes.length ? `（${notes.join('；')}）` : ''), 'ok');
+  prodState.keyword = '';
+  renderProducts();
 }
 
 function renderJobs() {
