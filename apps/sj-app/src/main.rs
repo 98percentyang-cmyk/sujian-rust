@@ -939,6 +939,8 @@ async fn api_task(State(app): State<Arc<App>>, Json(req): Json<JobReq>) -> impl 
     job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
     job.volcano_tts_token = s.volcano_tts_token.clone();
     job.volcano_cluster = s.volcano_cluster.clone();
+    job.volcano_tts_api_key = s.volcano_tts_api_key.clone();
+    job.volcano_tts_uid = s.volcano_tts_uid.clone();
     job.models = s.models.clone();
     job.subtitle_source = s.subtitle_source.clone();
     job.zimu_api_key = s.zimu_api_key.clone();
@@ -1337,8 +1339,21 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
     let is_edge = s.task.voice_platform.contains("微软") || s.task.voice_platform.to_ascii_lowercase().contains("edge");
     let need_volcano = !is_edge
         && s.task.voice_platform.contains("火山")
-        && !s.volcano_tts_app_id.trim().is_empty()
-        && !s.volcano_tts_token.trim().is_empty();
+        && (!s.volcano_tts_api_key.trim().is_empty()
+            || (!s.volcano_tts_app_id.trim().is_empty() && !s.volcano_tts_token.trim().is_empty()));
+
+    // 原版试听 = 直接播本地预置样音（`PeiYinDemo\<平台>\<code>.mp3`，原版 85/149/60 个一一对应），
+    // 点 ▶ 不联网、不合成。命中样音就按原版方式返回本地文件；没有才回落现场合成。
+    // 需要强制合成时前端传 `force_synth:true`。
+    let force_synth = body.get("force_synth").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !force_synth {
+        if let Some(p) = find_voice_sample(&s, &s.task.voice_platform, &code) {
+            let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            return Json(json!({"ok": true, "local": true, "file": p.to_string_lossy(),
+                "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
+                "bytes": len, "ms": t.elapsed().as_millis()}));
+        }
+    }
 
     let bytes = if is_edge {
         // 微软在线配音：返回 mp3，需转码成 wav 以保持 /api/tts 既有契约
@@ -1389,11 +1404,13 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
             app_id: s.volcano_tts_app_id.clone(),
             token: s.volcano_tts_token.clone(),
             cluster: if s.volcano_cluster.is_empty() { "volcano_tts".into() } else { s.volcano_cluster.clone() },
+            api_key: s.volcano_tts_api_key.clone(),
+            uid: if s.volcano_tts_uid.trim().is_empty() { s.volcano_tts_app_id.clone() } else { s.volcano_tts_uid.clone() },
             voice_type: code,
             speed: s.task.speed,
             pitch: s.task.pitch,
             volume: s.task.volume,
-            encoding: "wav".into(),
+            encoding: "mp3".into(),
         };
         match sj_ai::volcano_tts(&p, &text).await {
             Ok(b) => b,
@@ -1409,6 +1426,32 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
             Err(e) => return Json(json!({"ok": false, "error": format!("{e:#}")})),
         }
     };
+    // 上游给的是 mp3（火山 2.0 / 微软）就统一转 24k wav，保持 /api/tts 的 wav 契约
+    let bytes = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        bytes
+    } else {
+        let dir = sj_core::work_dir().join("tts");
+        let _ = std::fs::create_dir_all(&dir);
+        let mp3p = dir.join(format!("{}.mp3", sj_core::timestamp()));
+        if let Err(e) = std::fs::write(&mp3p, &bytes) {
+            return Json(json!({"ok": false, "error": format!("写入音频失败: {e}")}));
+        }
+        let Some(ff) = sj_core::find_tool("ffmpeg", &cfg.ffmpeg_dir) else {
+            return Json(json!({"ok": false, "error": "找不到 ffmpeg，无法把配音音频转成 wav"}));
+        };
+        let wavp = dir.join(format!("{}_c.wav", sj_core::timestamp()));
+        if let Err(e) = sj_media::transcode_audio(&ff, &mp3p, &wavp, 24000).await {
+            return Json(json!({"ok": false, "error": format!("{e:#}")}));
+        }
+        let _ = std::fs::remove_file(&mp3p);
+        match std::fs::read(&wavp) {
+            Ok(b) => {
+                let _ = std::fs::remove_file(&wavp);
+                b
+            }
+            Err(e) => return Json(json!({"ok": false, "error": format!("读取 wav 失败: {e}")})),
+        }
+    };
     let _ = std::fs::create_dir_all(sj_core::work_dir());
     let dir = sj_core::work_dir().join("tts");
     let _ = std::fs::create_dir_all(&dir);
@@ -1419,6 +1462,52 @@ async fn api_tts(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl I
     }
     Json(json!({"ok": true, "file": p.to_string_lossy(), "url": format!("/api/file?path={}", urlenc(&p.to_string_lossy())),
         "bytes": bytes.len(), "ms": t.elapsed().as_millis()}))
+}
+
+/// 原版试听样音的位置：`PeiYinDemo\<平台目录>\<code>.mp3`（原版运行目录里 294 个，与音色一一对应）。
+///
+/// 查找顺序：设置里指定的「样音目录」→ 程序目录 → 程序目录的上一级（能直接指向原版「运行版」）
+/// → 本程序数据目录。命中即返回，未命中返回 None 交回现场合成。
+fn find_voice_sample(s: &sj_core::SettingsFile, platform: &str, code: &str) -> Option<std::path::PathBuf> {
+    if code.trim().is_empty() || !code.is_ascii() {
+        return None;
+    }
+    let sub = if platform.contains("火山") {
+        "Huoshan"
+    } else if platform.contains("阿里") && platform.contains("克隆") {
+        "AliCopy"
+    } else if platform.contains("阿里") {
+        "Aliyun"
+    } else if platform.contains("腾讯") {
+        "Tencent"
+    } else if platform.contains("克隆") || platform.to_ascii_lowercase().contains("cosy") {
+        "CosyVoiceCopy"
+    } else {
+        return None; // 微软是本版新增平台，原版没有样音目录
+    };
+    let file = format!("{}.mp3", code.trim());
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if !s.voice_sample_dir.trim().is_empty() {
+        roots.push(std::path::PathBuf::from(s.voice_sample_dir.trim()));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..3 {
+            let Some(d) = cur else { break };
+            roots.push(d.clone());
+            cur = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    roots.push(sj_core::data_dir());
+    for r in roots {
+        for base in [r.join("PeiYinDemo"), r.clone()] {
+            let p = base.join(sub).join(&file);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn urlenc(s: &str) -> String {
@@ -1505,6 +1594,8 @@ fn build_tts_kind(cfg: &sj_core::Config, s: &sj_core::SettingsFile) -> sj_pipeli
             app_id: s.volcano_tts_app_id.clone(),
             token: s.volcano_tts_token.clone(),
             cluster: if s.volcano_cluster.trim().is_empty() { "volcano_tts".into() } else { s.volcano_cluster.clone() },
+            api_key: s.volcano_tts_api_key.clone(),
+            uid: if s.volcano_tts_uid.trim().is_empty() { s.volcano_tts_app_id.clone() } else { s.volcano_tts_uid.clone() },
             voice: s.task.voice_code.clone(),
             speed: s.task.speed,
             pitch: s.task.pitch,
@@ -3705,6 +3796,8 @@ async fn main() -> Result<()> {
             job.volcano_tts_app_id = s.volcano_tts_app_id.clone();
             job.volcano_tts_token = s.volcano_tts_token.clone();
             job.volcano_cluster = s.volcano_cluster.clone();
+            job.volcano_tts_api_key = s.volcano_tts_api_key.clone();
+            job.volcano_tts_uid = s.volcano_tts_uid.clone();
             job.models = s.models.clone();
             job.export_jianying = args.iter().any(|a| a == "--jianying");
             if args.iter().any(|a| a == "--dedup-only") {

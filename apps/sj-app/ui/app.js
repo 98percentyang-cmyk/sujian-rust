@@ -1912,7 +1912,7 @@ function renderVoice() {
         <h3>配音员 <span class="hint">收藏的排前面</span></h3>
         <input class="input" placeholder="输入配音员名字搜索" style="width:100%" oninput="filterVoice(this.value)">
         <div class="voice-list" id="voiceList">
-          ${list.map(v => voiceItem(v, t.voice_name)).join('') || '<div class="hint">未加载到配音员列表</div>'}
+          ${favFirst(list).map(v => voiceItem(v, t.voice_name)).join('') || '<div class="hint">未加载到配音员列表</div>'}
         </div>
       </div>
     </div>
@@ -1963,23 +1963,40 @@ async function switchVoicePlatform(p) {
 }
 
 function voiceItem(v, sel) {
+  const fav = (S.settings.fav_voices || []).includes(v.name);
   return `<div class="voice-item ${v.name === sel ? 'sel' : ''}" onclick="chooseVoice('${esc(v.name)}')">
     <div style="flex:1;min-width:0">
       <div class="vn">${esc(v.name)}</div>
       <div class="vd">${esc(v.desc)}</div>
     </div>
     <div class="act">
-      <span title="试听" onclick="event.stopPropagation();tryVoice('${esc(v.name)}')">▶</span>
-      <span class="fav on" title="收藏">♥</span>
+      <span title="试听（本地预置样音）" onclick="event.stopPropagation();tryVoice('${esc(v.name)}')">▶</span>
+      <span class="fav ${fav ? 'on' : ''}" title="${fav ? '取消收藏' : '收藏'}" onclick="event.stopPropagation();toggleFav('${esc(v.name)}')">♥</span>
     </div>
   </div>`;
+}
+
+/// 收藏（原版 `PeiyinFav`）：写回 settings.fav_voices，收藏的排在列表最前
+async function toggleFav(name) {
+  const cur = (S.settings.fav_voices || []).slice();
+  const i = cur.indexOf(name);
+  if (i >= 0) cur.splice(i, 1); else cur.push(name);
+  const r = await api('/api/settings', { favVoices: cur });
+  if (!r.ok) return toast(r.error, 'err');
+  S.settings = r.settings;
+  go('voice');
+}
+/// 收藏优先排序（原版列表「收藏的排前面」）
+function favFirst(list) {
+  const fav = S.settings.fav_voices || [];
+  return list.slice().sort((a, b) => (fav.includes(b.name) ? 1 : 0) - (fav.includes(a.name) ? 1 : 0));
 }
 
 function filterVoice(q) {
   const edge = isEdgePlatform(S.settings.task.voice_platform);
   const src = edge ? (S.edgeVoices || []) : (S.voices || []);
   const list = src.filter(v => !q || v.name.includes(q) || v.code.includes(q));
-  $('#voiceList').innerHTML = list.map(v => voiceItem(v, S.settings.task.voice_name)).join('');
+  $('#voiceList').innerHTML = favFirst(list).map(v => voiceItem(v, S.settings.task.voice_name)).join('');
 }
 function chooseVoice(name) {
   const edge = isEdgePlatform(S.settings.task.voice_platform);
@@ -2020,7 +2037,7 @@ function vpList() {
   const t = S.settings.task;
   const edge = isEdgePlatform(t.voice_platform);
   const src = edge ? (S.edgeVoices || []) : (S.voices || []);
-  return src.filter(v => !VPK.q || (v.name || '').includes(VPK.q) || (v.code || '').includes(VPK.q));
+  return favFirst(src.filter(v => !VPK.q || (v.name || '').includes(VPK.q) || (v.code || '').includes(VPK.q)));
 }
 
 function vpRowsHtml() {
@@ -2075,6 +2092,8 @@ async function vpPlatform(p) {
 }
 
 function vpConfirm() { closeModal(); go(S.current); }
+// 试听：与原版一致——先取本地预置样音（PeiYinDemo\<平台>\<code>.mp3），命中就秒播；
+// 没有样音才现场合成（并在状态栏说明），不做无声失败。
 async function tryVoice(name) {
   setStatus('正在试听…');
   const r = await api('/api/tts', { text: '这是配音试听，效果自然不自然听了就知道。', voice: name });
@@ -2082,7 +2101,18 @@ async function tryVoice(name) {
   const a = new Audio(r.url);
   a.play();
   addRec(r.url, name);
-  setStatus('试听完成 · ' + Math.round(r.bytes / 1024) + ' KB · ' + r.ms + ' ms');
+  setStatus(r.local
+    ? '试听完成 · 本地预置样音（原版同款）· ' + Math.round((r.bytes || 0) / 1024) + ' KB'
+    : '试听完成 · 现场合成 · ' + Math.round(r.bytes / 1024) + ' KB · ' + r.ms + ' ms');
+}
+// 强制走合成（本地没有样音、或想听自己配的语速语气时用）
+async function tryVoiceSynth(name) {
+  setStatus('正在合成试听…');
+  const r = await api('/api/tts', { text: '这是配音试听，效果自然不自然听了就知道。', voice: name, force_synth: true });
+  if (!r.ok) { setStatus('试听失败'); toast(r.error, 'err'); return; }
+  new Audio(r.url).play();
+  addRec(r.url, name);
+  setStatus('试听完成 · 现场合成 · ' + Math.round(r.bytes / 1024) + ' KB · ' + r.ms + ' ms');
 }
 async function genVoice() {
   const text = $('#ttsText').value.trim();
@@ -2156,6 +2186,8 @@ function clearRecs() {
 function voiceParams() {
   const s = S.settings;
   showModal('配音参数配置', `
+    <div class="row"><label class="k">火山 APIKey</label><input class="input grow" id="vKey" value="${esc(s.volcano_tts_api_key || '')}" placeholder="豆包语音 2.0 的 X-Api-Key（原版 Config/huoshan.txt 的 ApiKey）"></div>
+    <div class="row"><label class="k">火山 U_id</label><input class="input grow" id="vUid" value="${esc(s.volcano_tts_uid || '')}" placeholder="可留空，留空用 AppID 兜底"></div>
     <div class="row"><label class="k">火山 AppID</label><input class="input grow" id="vApp" value="${esc(s.volcano_tts_app_id)}"></div>
     <div class="row"><label class="k">火山 Token</label><input class="input grow" id="vTok" value="${esc(s.volcano_tts_token)}"></div>
     <div class="row"><label class="k">Cluster</label><input class="input grow" id="vClu" value="${esc(s.volcano_cluster || 'volcano_tts')}"></div>
@@ -2164,12 +2196,15 @@ function voiceParams() {
       <button class="btn ghost" onclick="testService('tts')">测试</button>
       <button class="btn blue" onclick="startSvc('cosyvoice','本机配音服务')">启动</button></div>
     <div class="row"><label class="k">参考音 wav</label><input class="input grow" id="vRef" value="${esc(s.voice_ref_wav || '')}" placeholder="3~10 秒干净人声"><button class="btn ghost" onclick="pickFileInto('vRef',false,[])">选择</button></div>
-    <div class="hint">参考音只在「本机 CosyVoice」配音方式下生效；火山配音只需 AppID/Token；微软在线配音无需任何 Key。</div>
+    <div class="row"><label class="k">样音目录</label><input class="input grow" id="vSmp" value="${esc(s.voice_sample_dir || '')}" placeholder="原版运行目录下的 PeiYinDemo，留空自动在程序目录找"><button class="btn ghost" onclick="pickDir('vSmp',null,'voice_sample_dir')">浏览</button></div>
+    <div class="hint">火山配音：填 APIKey 走豆包语音 2.0（与原版同一条通道、同音色），旧的 AppID/Token 只在没填 APIKey 时兜底。试听优先播本地预置样音（原版同款），没有才现场合成。</div>
   `, [
     { t: '保存', cls: 'primary', fn: async () => {
         const patch = {
           volcanoTtsAppId: $('#vApp').value.trim(), volcanoTtsToken: $('#vTok').value.trim(),
-          volcanoCluster: $('#vClu').value.trim(), ttsUrl: $('#vUrl').value.trim()
+          volcanoCluster: $('#vClu').value.trim(), ttsUrl: $('#vUrl').value.trim(),
+          volcanoTtsApiKey: $('#vKey').value.trim(), volcanoTtsUid: $('#vUid').value.trim(),
+          voiceSampleDir: $('#vSmp').value.trim()
         };
         const r = await api('/api/settings', patch);
         const r2 = await api('/api/config', { voice_ref_wav: $('#vRef').value.trim() });

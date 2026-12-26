@@ -42,6 +42,9 @@ pub enum TtsKind {
         app_id: String,
         token: String,
         cluster: String,
+        /// 火山 2.0 的 X-Api-Key，填了就走 v3 单向流式（与原版一致）
+        api_key: String,
+        uid: String,
         voice: String,
         speed: f32,
         pitch: f32,
@@ -64,6 +67,8 @@ impl TtsKind {
                 app_id,
                 token,
                 cluster,
+                api_key,
+                uid,
                 voice,
                 speed,
                 pitch,
@@ -73,11 +78,13 @@ impl TtsKind {
                     app_id: app_id.clone(),
                     token: token.clone(),
                     cluster: cluster.clone(),
+                    api_key: api_key.clone(),
+                    uid: uid.clone(),
                     voice_type: voice.clone(),
                     speed: *speed,
                     pitch: *pitch,
                     volume: *volume,
-                    encoding: "wav".into(),
+                    encoding: "mp3".into(),
                 };
                 sj_ai::volcano_tts(&p, text).await
             }

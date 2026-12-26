@@ -527,9 +527,18 @@ pub struct SettingsFile {
     pub zimu_api_key: String,
     #[serde(default = "default_zimu_resource_id")]
     pub zimu_resource_id: String,
-    /// 火山 TTS 凭据
+    /// 火山 TTS 凭据（1.0 老接口：appid + token）
     pub volcano_tts_app_id: String,
     pub volcano_tts_token: String,
+    /// 火山豆包语音 2.0：`X-Api-Key`（原版 `Config/huoshan.txt` 的 `ApiKey`）
+    #[serde(default)]
+    pub volcano_tts_api_key: String,
+    /// 火山豆包语音 2.0：`user.uid`（原版 `huoshan_U_id`，留空用 appid 兜底）
+    #[serde(default)]
+    pub volcano_tts_uid: String,
+    /// 本地预置试听样音根目录（原版 `PeiYinDemo`，留空自动在程序目录/数据目录找）
+    #[serde(default)]
+    pub voice_sample_dir: String,
     /// 算力平台 / 自有 API
     pub api_base: String,
     pub api_key: String,
@@ -560,6 +569,9 @@ impl Default for SettingsFile {
             zimu_resource_id: default_zimu_resource_id(),
             volcano_tts_app_id: String::new(),
             volcano_tts_token: String::new(),
+            volcano_tts_api_key: String::new(),
+            volcano_tts_uid: String::new(),
+            voice_sample_dir: String::new(),
             api_base: String::new(),
             api_key: String::new(),
             whisper_url: "http://127.0.0.1:6020".into(),

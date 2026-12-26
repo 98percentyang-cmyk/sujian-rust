@@ -46,6 +46,12 @@ pub struct TaskJob {
     /// 火山配音 cluster
     #[serde(default)]
     pub volcano_cluster: String,
+    /// 火山豆包语音 2.0 的 X-Api-Key（原版 Config/huoshan.txt 的 ApiKey）
+    #[serde(default)]
+    pub volcano_tts_api_key: String,
+    /// 火山豆包语音 2.0 的 user.uid（原版 huoshan_U_id）
+    #[serde(default)]
+    pub volcano_tts_uid: String,
     /// AI 模型槽位（原版「AI 模型分配」页：分析剧情/生成文案/匹配画面/改写分析 等各自可指定模型）
     #[serde(default)]
     pub models: sj_core::settings::AiModels,
@@ -81,6 +87,8 @@ impl TaskJob {
             volcano_tts_app_id: String::new(),
             volcano_tts_token: String::new(),
             volcano_cluster: String::new(),
+            volcano_tts_api_key: String::new(),
+            volcano_tts_uid: String::new(),
             models: Default::default(),
             srt_json: String::new(),
             subtitle_source: "local".into(),
@@ -1131,7 +1139,10 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         } else {
             match kind {
                 "edge" => true,
-                "volcano" => !job.volcano_tts_app_id.trim().is_empty() && !job.volcano_tts_token.trim().is_empty(),
+                "volcano" => {
+                    !job.volcano_tts_api_key.trim().is_empty()
+                        || (!job.volcano_tts_app_id.trim().is_empty() && !job.volcano_tts_token.trim().is_empty())
+                }
                 _ => !ctx.cfg.voice_ref_wav.trim().is_empty() && Path::new(&ctx.cfg.voice_ref_wav).is_file(),
             }
         };
@@ -1158,6 +1169,12 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
             };
             let v_app = job.volcano_tts_app_id.clone();
             let v_tok = job.volcano_tts_token.clone();
+            let v_key = job.volcano_tts_api_key.clone();
+            let v_uid = if job.volcano_tts_uid.trim().is_empty() {
+                job.volcano_tts_app_id.clone()
+            } else {
+                job.volcano_tts_uid.clone()
+            };
             let v_clu = if job.volcano_cluster.trim().is_empty() {
                 "volcano_tts".to_string()
             } else {
@@ -1192,6 +1209,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                         let edge2 = edge.clone();
                         let kind_s = kind.to_string();
                         let (a_app, a_tok, a_clu, a_code) = (v_app.clone(), v_tok.clone(), v_clu.clone(), v_code.clone());
+                        let (a_key, a_uid) = (v_key.clone(), v_uid.clone());
                         let (c_url, c_ref, c_pt) = (cosy_url.clone(), cosy_ref.clone(), cosy_pt.clone());
                         handles.push(tokio::spawn(async move {
                             let t0 = Instant::now();
@@ -1203,11 +1221,13 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                                             app_id: a_app,
                                             token: a_tok,
                                             cluster: a_clu,
+                                            api_key: a_key,
+                                            uid: a_uid,
                                             voice_type: a_code,
                                             speed,
                                             pitch,
                                             volume,
-                                            encoding: "wav".into(),
+                                            encoding: "mp3".into(),
                                         };
                                         sj_ai::volcano_tts(&vt, &text).await?
                                     }

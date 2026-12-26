@@ -412,6 +412,10 @@ pub struct VolcanoTts {
     pub app_id: String,
     pub token: String,
     pub cluster: String,
+    /// 火山 2.0 的 `X-Api-Key`（原版 `Config/huoshan.txt` 的 `ApiKey`）。填了就走 v3 单向流式
+    pub api_key: String,
+    /// 原版 `huoshan_U_id`（v3 请求体的 `user.uid`）
+    pub uid: String,
     pub voice_type: String,
     pub speed: f32,
     pub pitch: f32,
@@ -420,13 +424,31 @@ pub struct VolcanoTts {
     pub encoding: String,
 }
 
-/// 调用火山引擎语音合成（Bearer;token），返回音频字节
-pub async fn volcano_tts(p: &VolcanoTts, text: &str) -> Result<Vec<u8>> {
-    if p.app_id.trim().is_empty() || p.token.trim().is_empty() {
-        bail!("火山配音未配置 appid/token");
+impl VolcanoTts {
+    /// 是否走 2.0 单向流式（原版 `CreateMp3V2`）：有 ApiKey 就走，否则退回 1.0 的 Bearer 老接口
+    fn use_v3(&self) -> bool {
+        !self.api_key.trim().is_empty()
     }
+
+    /// 原版 `DuanJuJieshuo.DubOneItemAsync` 的换算：倍率 → ±100 / ±12 整数
+    fn v3_rates(&self) -> (i32, i32, i32) {
+        let sp = (((self.speed - 1.0) * 100.0).round() as i32).clamp(-50, 100);
+        let ld = (((self.volume - 1.0) * 100.0).round() as i32).clamp(-50, 100);
+        let pi = (((self.pitch - 1.0) * 12.0).round() as i32).clamp(-12, 12);
+        (sp, ld, pi)
+    }
+}
+
+/// 调用火山引擎语音合成，返回音频字节（按凭据自动选 2.0 单向流式 / 1.0 老接口）
+pub async fn volcano_tts(p: &VolcanoTts, text: &str) -> Result<Vec<u8>> {
     if text.trim().is_empty() {
         bail!("配音文本为空");
+    }
+    if p.use_v3() {
+        return volcano_tts_v3(p, text).await;
+    }
+    if p.app_id.trim().is_empty() || p.token.trim().is_empty() {
+        bail!("火山配音未配置：请填「火山 APIKey」（豆包语音 2.0），或旧的 appid + token");
     }
     let url = "https://openspeech.bytedance.com/api/v1/tts";
     let body = serde_json::json!({
@@ -465,6 +487,128 @@ pub async fn volcano_tts(p: &VolcanoTts, text: &str) -> Result<Vec<u8>> {
         bail!("火山配音返回音频过短（{} 字节）", bytes.len());
     }
     Ok(bytes)
+}
+
+/// 火山豆包语音 2.0 单向流式（原版 `Huoshan.CreateMp3V2` → `CreateMp3Unidirectional`）。
+///
+/// 与 1.0 老接口的区别是硬差异：2.0 的音色（`*_uranus_bigtts`）只在这条通道上有，
+/// 参数也换成了 `speaker` + `speech_rate/loudness_rate` 整数百分比 + `additions.post_process.pitch`，
+/// 返回是 SSE 行里逐片 base64，要按行拼起来再解一次。
+pub async fn volcano_tts_v3(p: &VolcanoTts, text: &str) -> Result<Vec<u8>> {
+    let (speech_rate, loudness_rate, pitch) = p.v3_rates();
+    let uid = if p.uid.trim().is_empty() { p.app_id.trim() } else { p.uid.trim() };
+    let additions = serde_json::json!({
+        "post_process": { "pitch": pitch },
+        "silence_duration": 0
+    })
+    .to_string();
+    let body = serde_json::json!({
+        "user": { "uid": uid },
+        "req_params": {
+            "text": text,
+            "speaker": p.voice_type,
+            "audio_params": {
+                "format": "mp3",
+                "sample_rate": 24000,
+                "speech_rate": speech_rate,
+                "loudness_rate": loudness_rate,
+            },
+            "additions": additions,
+        }
+    });
+    let req_id = format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        std::process::id(),
+        text.len() & 0xffff,
+        (text.len() * 7) & 0xfff,
+        (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis())
+            .unwrap_or(0)
+            & 0xffff) as u16,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            & 0xffff_ffff_ffff
+    );
+    let c = client(180)?;
+    let r = c
+        .post("https://openspeech.bytedance.com/api/v3/tts/unidirectional")
+        .header("X-Api-Key", p.api_key.trim())
+        .header("X-Api-Resource-Id", "seed-tts-2.0")
+        .header("X-Api-Request-Id", req_id)
+        .json(&body)
+        .send()
+        .await
+        .context("请求火山配音 2.0 失败")?;
+    let status = r.status();
+    let resp = r.text().await.context("读取火山配音 2.0 返回失败")?;
+    if !status.is_success() {
+        bail!("火山配音 2.0 请求失败({status}): {}", err_snippet(&resp));
+    }
+    let mut acc = String::new();
+    for line in resp.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let json = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            continue;
+        };
+        let (code, msg) = match v.get("header") {
+            Some(h) => (
+                h.get("code").and_then(|x| x.as_i64()).unwrap_or(0),
+                h.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ),
+            None => (
+                v.get("code").and_then(|x| x.as_i64()).unwrap_or(0),
+                v.get("message")
+                    .or_else(|| v.get("msg"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        };
+        if code != 0 && code != 20_000_000 {
+            bail!("火山配音 2.0 合成失败(code={code}): {msg}");
+        }
+        if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
+            if !d.is_empty() {
+                acc.push_str(d);
+            }
+        }
+    }
+    if acc.is_empty() {
+        bail!("火山配音 2.0 未返回音频数据: {}", err_snippet(&resp));
+    }
+    let bytes = b64_decode(&acc)?;
+    if bytes.len() < 100 {
+        bail!("火山配音 2.0 返回音频过短（{} 字节）", bytes.len());
+    }
+    Ok(bytes)
+}
+
+/// 从上游错误响应里抓一句人话（原版 `ExtractErrorMessage`）
+fn err_snippet(resp: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(resp.trim()) {
+        if let Some(m) = v
+            .get("header")
+            .and_then(|h| h.get("message"))
+            .and_then(|x| x.as_str())
+        {
+            return m.to_string();
+        }
+        if let Some(m) = v
+            .get("message")
+            .or_else(|| v.get("msg"))
+            .and_then(|x| x.as_str())
+        {
+            return m.to_string();
+        }
+    }
+    resp.chars().take(200).collect()
 }
 
 #[cfg(test)]
@@ -1213,17 +1357,94 @@ pub struct VoiceItem {
 
 /// 原版「配音管理」里的默认配音员列表（火山 voice_type）
 pub fn voice_catalog() -> Vec<VoiceItem> {
-    let d = "中文 · 支持30+语种识别";
-    let v = |n: &str, c: &str| VoiceItem { name: n.into(), code: c.into(), desc: d.into() };
+    // 原版 `Huoshan.GetVoiceList2()` 全表 85 个（中文 74 / 美式英语 3 / 日语 8），desc 取原版 `MapLanguageDesc`
+    let v = |n: &str, c: &str, d: &str| VoiceItem { name: n.into(), code: c.into(), desc: d.into() };
     vec![
-        v("小何 2.0", "zh_female_xiaohe_uranus_bigtts"),
-        v("Vivi 2.0", "zh_female_vv_uranus_bigtts"),
-        v("清新女声 2.0", "zh_female_qingxin_uranus_bigtts"),
-        v("甜美小源 2.0", "zh_female_tianmeixiaoyuan_uranus_bigtts"),
-        v("甜美桃子 2.0", "zh_female_tianmeitaozi_uranus_bigtts"),
-        v("爽快思思 2.0", "zh_female_shuangkuaisisi_uranus_bigtts"),
-        v("邻家女孩 2.0", "zh_female_linjianvhai_uranus_bigtts"),
-        v("魅力女友 2.0", "zh_female_meilinvyou_uranus_bigtts"),
+        v("小何 2.0", "zh_female_xiaohe_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("Vivi 2.0", "zh_female_vv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("清新女声 2.0", "zh_female_qingxinnvsheng_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("甜美小源 2.0", "zh_female_tianmeixiaoyuan_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("甜美桃子 2.0", "zh_female_tianmeitaozi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("爽快思思 2.0", "zh_female_shuangkuaisisi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("邻家女孩 2.0", "zh_female_linjianvhai_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("魅力女友 2.0", "zh_female_meilinvyou_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("流畅女声 2.0", "zh_female_liuchangnv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("知性灿灿 2.0", "zh_female_cancan_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("撒娇学妹 2.0", "zh_female_sajiaoxuemei_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("鸡汤女 2.0", "zh_female_jitangnv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("温柔妈妈 2.0", "zh_female_wenroumama_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("TVB女声 2.0", "zh_female_tvbnv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("俏皮女声 2.0", "zh_female_qiaopinv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("直率英子 2.0", "zh_female_zhishuaiyingzi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("亲切女声 2.0", "zh_female_qinqienv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("文静毛毛 2.0", "zh_female_wenjingmaomao_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("知性女声 2.0", "zh_female_zhixingnv_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("清澈梓梓 2.0", "zh_female_qingchezizi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("甜美悦悦 2.0", "zh_female_tianmeiyueyue_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("心灵鸡汤 2.0", "zh_female_xinlingjitang_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("柔美女友 2.0", "zh_female_roumeinvyou_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("温柔小雅 2.0", "zh_female_wenrouxiaoya_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("少儿故事 2.0", "zh_female_shaoergushi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("Tina老师 2.0", "zh_female_yingyujiaoxue_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("暖阳女声 2.0", "zh_female_kefunvsheng_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("儿童绘本 2.0", "zh_female_xiaoxue_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("黑猫侦探社咪仔 2.0", "zh_female_mizai_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("佩奇猪 2.0", "zh_female_peiqi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("樱桃丸子 2.0", "zh_female_yingtaowanzi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("婆婆 2.0", "zh_female_popo_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("高冷御姐 2.0", "zh_female_gaolengyujie_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("女雷神 2.0", "zh_female_nvleishen_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("武则天 2.0", "zh_female_wuzetian_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("顾姐 2.0", "zh_female_gujie_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("林潇", "zh_female_linxiao_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("玲玲姐姐", "zh_female_lingling_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("春日部姐姐", "zh_female_chunribu_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("感冒电音姐姐", "zh_female_ganmaodianyin_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("古风少御", "zh_female_gufengshaoyu_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("魅力苏菲 2.0", "zh_female_sophie_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("云舟 2.0", "zh_male_m191_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("小天 2.0", "zh_male_taocheng_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("刘飞 2.0", "zh_male_liufei_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("少年梓辛 2.0", "zh_male_shaonianzixin_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("猴哥 2.0", "zh_male_sunwukong_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("大壹 2.0", "zh_male_dayi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("儒雅逸辰 2.0", "zh_male_ruyayichen_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("解说小明 2.0", "zh_male_jieshuoxiaoming_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("译制片男 2.0", "zh_male_yizhipiannan_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("邻家男孩 2.0", "zh_male_linjiananhai_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("儒雅青年 2.0", "zh_male_ruyaqingnian_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("温暖阿虎 Alvin 2.0", "zh_male_wennuanahu_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("奶气萌娃 2.0", "zh_male_naiqimengwa_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("傲娇霸总 2.0", "zh_male_aojiaobazong_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("懒音绵宝 2.0", "zh_male_lanyinmianbao_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("快乐小东 2.0", "zh_male_kuailexiaodong_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("开朗学长 2.0", "zh_male_kailangxuezhang_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("悠悠君子 2.0", "zh_male_youyoujunzi_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("清爽男大 2.0", "zh_male_qingshuangnanda_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("渊博小叔 2.0", "zh_male_yuanboxiaoshu_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("阳光青年 2.0", "zh_male_yangguangqingnian_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("温柔小哥 2.0", "zh_male_wenrouxiaoge_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("东方浩然 2.0", "zh_male_dongfanghaoran_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("天才童声 2.0", "zh_male_tiancaitongsheng_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("广告解说 2.0", "zh_male_guanggaojieshuo_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("四郎 2.0", "zh_male_silang_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("擎苍 2.0", "zh_male_qingcang_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("熊二 2.0", "zh_male_xionger_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("鲁班七号", "zh_male_lubanqihao_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("唐僧", "zh_male_tangseng_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("庄周", "zh_male_zhuangzhou_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("猪八戒", "zh_male_zhubajie_uranus_bigtts", "中文 · 支持30+语种识别"),
+        v("Tim", "en_male_tim_uranus_bigtts", "美式英语"),
+        v("Dacey", "en_female_dacey_uranus_bigtts", "美式英语"),
+        v("Stokie", "en_female_stokie_uranus_bigtts", "美式英语"),
+        v("Minimi", "ja_female_minimi_uranus_bigtts", "日语"),
+        v("Bonnie", "ja_female_bv024_uranus_bigtts", "日语"),
+        v("Ken", "ja_male_bv524_uranus_bigtts", "日语"),
+        v("Hana", "ja_female_bv522_uranus_bigtts", "日语"),
+        v("Lily", "ja_female_bv523_uranus_bigtts", "日语"),
+        v("Shirou", "ja_female_shirou_uranus_bigtts", "日语"),
+        v("Poppy", "ja_female_bv520_uranus_bigtts", "日语"),
+        v("Aoi", "ja_female_bv521_uranus_bigtts", "日语"),
     ]
 }
 
