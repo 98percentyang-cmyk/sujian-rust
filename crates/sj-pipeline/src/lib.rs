@@ -5,6 +5,9 @@
 //!   * 每段独立计时，写入报告，可对比性能
 //!   * 硬件编码失败自动回退 x264，不因编码器问题中断任务
 #![recursion_limit = "512"]
+// 原版 C# 的若干方法本身就是 8~12 个参数的「上下文长签名」（如 RenderScene / ExportDraft /
+// QuChong 系列），这里保持一一对应便于比对本文件与原版，不拆成参数结构体。
+#![allow(clippy::too_many_arguments)]
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,7 @@ pub mod duanju;
 pub mod duanju_parse;
 pub mod text_tools;
 pub mod lip_sync;
+pub mod ff;
 pub mod frame_recog;
 pub mod huazi;
 pub mod jianying_draft;
@@ -167,7 +171,7 @@ pub async fn run_one(ctx: &Ctx<'_>, input: &Path, opts: &RunOptions) -> Result<R
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".into());
     let stem = sj_core::safe_name(&stem);
-    let work = sj_core::work_dir().join(format!("{}-{}", sj_core::timestamp(), &stem));
+    let work = sj_core::work_dir().join(format!("{}-{}", sj_core::timestamp(), stem));
     tokio::fs::create_dir_all(&work).await.ok();
 
     // ---- P0 探测
@@ -333,7 +337,7 @@ pub async fn run_one(ctx: &Ctx<'_>, input: &Path, opts: &RunOptions) -> Result<R
                 let sentences = sj_ai::split_sentences(&script, 40);
                 let mut segs: Vec<Segment> = Vec::new();
                 for (i, _p) in parts.iter().enumerate() {
-                    let d = if i == 0 { vinfo.duration / parts.len() as f64 } else { vinfo.duration / parts.len() as f64 };
+                    let d = vinfo.duration / parts.len() as f64;
                     let text = sentences.get(i).cloned().unwrap_or_default();
                     if !text.is_empty() {
                         segs.push(Segment { start: cur, end: cur + d, text });

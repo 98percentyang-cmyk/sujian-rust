@@ -284,8 +284,8 @@ pub async fn synth_segmented(
     }
 
     let mut pcms: Vec<Vec<u8>> = Vec::with_capacity(n);
-    for bi in 0..n {
-        let (mp3, _) = raws[bi].as_ref().expect("已检查");
+    for (bi, raw) in raws.iter().enumerate() {
+        let (mp3, _) = raw.as_ref().expect("已检查");
         let mp3p = work.join(format!("seg{:02}.mp3", bi));
         tokio::fs::write(&mp3p, mp3).await.with_context(|| format!("写 {}", mp3p.display()))?;
         let wavp = work.join(format!("seg{:02}.wav", bi));
@@ -496,7 +496,7 @@ pub fn pad_tail_24k(src: &Path, out: &Path, pad_sec: f64) -> Result<f64> {
     let buf = std::fs::read(src).with_context(|| format!("读 {}", src.display()))?;
     let mut pcm = wav_pcm(&buf)?.to_vec();
     let pad_n = ((pad_sec.max(0.0) * 24000.0).round() as usize) * 2;
-    pcm.extend(std::iter::repeat(0u8).take(pad_n));
+    pcm.extend(std::iter::repeat_n(0u8, pad_n));
     write_wav_24k(out, &pcm)?;
     Ok(pcm.len() as f64 / 2.0 / 24000.0)
 }
@@ -716,7 +716,7 @@ pub async fn synth_blocks(
                 filled += 1;
                 let d = sj_core::estimate_seconds(&lines[i]);
                 let m = (d * 24000.0).round().max(2400.0) as usize;
-                out.extend(std::iter::repeat(0u8).take(m * 2));
+                out.extend(std::iter::repeat_n(0u8, m * 2));
                 m as f64 / 24000.0
             };
             segments.push(Segment { start: cur_sec, end: cur_sec + dur, text: lines[i].clone() });

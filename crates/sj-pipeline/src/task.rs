@@ -188,14 +188,16 @@ pub struct ReviewItem {
     pub text: String,
 }
 
+/// 审核闸门返回的 future（原先内联写了一长串，抽别名消掉 complex-type 告警）
+pub type AskFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Vec<String>>>> + Send + 'a>,
+>;
+
 /// 手动审核闸门（原版 `ReviewCheck` → `BuildReviewList` / `ApplyReviewEdits`）：
 /// task 在 P3 文案（含字数审核）之后暂停，把解说文案交给前端弹窗编辑；
 /// `Ok(Some(texts))` = 用户确认（按顺序给出每段最终文案）；`Ok(None)` = 用户取消（任务终止）。
 pub trait ReviewGate: Send + Sync {
-    fn ask<'a>(
-        &'a self,
-        items: Vec<ReviewItem>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<String>>>> + Send + 'a>>;
+    fn ask<'a>(&'a self, items: Vec<ReviewItem>) -> AskFuture<'a>;
 }
 
 pub struct Ctx2<'a> {
@@ -531,7 +533,7 @@ pub fn hex_to_ass(hex: &str) -> String {
     let r = &h[0..2];
     let g = &h[2..4];
     let b = &h[4..6];
-    format!("&H00{}{}{}", b, g, r).to_uppercase().replace("&H00", "&H00")
+    format!("&H00{}{}{}", b, g, r).to_uppercase()
 }
 
 fn escape_ass(text: &str) -> String {
@@ -709,7 +711,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         sj_core::safe_name(job.out_name.trim())
     };
     let tag = job.tag_suffix();
-    let work = sj_core::work_dir().join(format!("{}-{}{}", sj_core::timestamp(), &stem, tag));
+    let work = sj_core::work_dir().join(format!("{}-{}{}", sj_core::timestamp(), stem, tag));
     tokio::fs::create_dir_all(&work).await.ok();
     ctx.log(
         "INFO",
@@ -979,7 +981,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                         }
                         // 字数审核（原版 disrupt 分支同样调用 AuditGaixieNarrationAsync）
                         let na = crate::clips::audit_clips(ctx.cfg, &model, &mut clips, cps, &task.language_code).await;
-                        ctx.log("INFO", &format!("{na}"));
+                        ctx.log("INFO", &na.to_string());
                         script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.trim().to_string()).collect::<Vec<_>>().join("");
                         note3 = format!("扰动改写 · {} 段（需配音 {} 段）", clips.len(), clips.iter().filter(|c| c.dubbed()).count());
                     }
@@ -1026,7 +1028,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                         }
                         // 字数审核（原版 AuditGaixieNarrationAsync）
                         let na = crate::clips::audit_clips(ctx.cfg, &model, &mut clips, cps, &task.language_code).await;
-                        ctx.log("INFO", &format!("{na}"));
+                        ctx.log("INFO", &na.to_string());
                         if na.contains("送重写") {
                             script = clips.iter().filter(|c| c.dubbed()).map(|c| c.text.clone()).collect::<Vec<_>>().join("");
                             for (i, c) in clips.iter().enumerate() {
@@ -1986,8 +1988,8 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
         }
 
         // 首帧底图版式（AI 未开、或 AI 失败时兜底）
-        if task.auto_cover && covers.is_empty() {
-            if frame_ok {
+        if task.auto_cover && covers.is_empty()
+            && frame_ok {
                 // 封面只出一行标题：多行样式共用同一句标题会重复三遍（旧版就是这个 bug）
                 let head = task.cover_title_line_settings.first().cloned();
                 let lines: Vec<sj_media::CoverText> = match head {
@@ -2011,7 +2013,6 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     }
                 }
             }
-        }
         timed("P7 标题封面", t, &format!("标题 {} · 封面 {} 张", if title.is_empty() { "无" } else { "已生成" }, covers.len()));
     }
 
@@ -2045,7 +2046,7 @@ pub async fn run_task(ctx: &Ctx2<'_>, input: &Path, job: &TaskJob) -> Result<Tas
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                format!("{}_{}_{}", prefix, base, format!("{:06x}", nanos & 0xFF_FFFF))
+                format!("{}_{}_{:06x}", prefix, base, nanos & 0xFF_FFFF)
             };
             let (bgm_arg, bgm_dur) = match bgm_path.as_deref() {
                 Some(b) => match sj_media::probe(&ctx.tools.ffprobe, b) {
@@ -2261,9 +2262,6 @@ fn collect_bgm(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-/// 原版剪映版 BGM：曲库为 `BaseData\JyBag\Bgm\<分类>\*.mp3`（递归）。
-/// `bgm_index == 0` 时原版走 AI 匹配；离线等价做法是按文件名哈希 + 当前时间随机挑一首（同类目轮换），
-/// `bgm_index > 0` 时按排序下标固定取。
 // ---------------------------------------------------------------- 直出版辅助（原版 JianyingExportHelper / ComputeBitrate）
 
 /// 原版 ComputeBitrate：ffprobe format=bit_rate → kbps，探测失败/unparse 返回 4000
@@ -2297,8 +2295,8 @@ fn clean_json(raw: &str) -> String {
         }
     }
     let t = t.trim();
-    let start = t.find(|c| c == '{' || c == '[');
-    let end = t.rfind(|c| c == '}' || c == ']');
+    let start = t.find(['{', '[']);
+    let end = t.rfind(['}', ']']);
     match (start, end) {
         (Some(a), Some(b)) if b >= a => t[a..=b].to_string(),
         _ => t.to_string(),
@@ -2357,7 +2355,7 @@ pub struct BgmEntry {
     pub path: PathBuf,
 }
 
-/// 枚举 BGM 曲库（目录名当类型/名称，与 pick_bgm_dir 同源）
+/// 枚举 BGM 曲库（目录名当类型/名称）
 pub(crate) fn list_bgm_dir(dir: &str) -> Vec<BgmEntry> {
     let d = if dir.trim().is_empty() {
         sj_core::data_dir().join("bgm")
@@ -2420,28 +2418,6 @@ pub(crate) async fn match_bgm_llm_lines(cfg: &sj_core::Config, model: &str, line
     }
     Ok(bgms.first().map(|b| b.path.clone()))
 }
-
-fn pick_bgm_dir(dir: &str, bgm_index: u32) -> Option<PathBuf> {
-    let d = if dir.trim().is_empty() {
-        sj_core::data_dir().join("bgm")
-    } else {
-        PathBuf::from(dir)
-    };
-    let mut list: Vec<PathBuf> = Vec::new();
-    collect_bgm(&d, &mut list, 0);
-    if list.is_empty() {
-        return None;
-    }
-    list.sort();
-    let n = list.len();
-    let idx = if bgm_index > 0 {
-        ((bgm_index as usize) - 1) % n
-    } else {
-        (sj_core::now_ms() as usize) % n
-    };
-    Some(list[idx].clone())
-}
-
 
 // ---------------------------------------------------------------- 剪映版封面视频（原版 QuChongJianYing.GenerateCoverVideoAsync）
 

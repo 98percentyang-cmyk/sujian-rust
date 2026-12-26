@@ -55,14 +55,10 @@ pub fn base_data_candidates() -> Vec<PathBuf> {
 
 /// 找一个真正可用的 BaseData（含 Whisper 或 CosyVoice 任一）
 pub fn detect_base_data() -> Option<PathBuf> {
-    for c in base_data_candidates() {
-        if c.join("Whisper").join("service.py").is_file()
+    base_data_candidates().into_iter().find(|c| {
+        c.join("Whisper").join("service.py").is_file()
             || c.join("CosyVoice").join("cosyvoice2").join("service.py").is_file()
-        {
-            return Some(c);
-        }
-    }
-    None
+    })
 }
 
 /// 端口是否有人在听

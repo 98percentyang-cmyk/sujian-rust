@@ -390,6 +390,7 @@ pub fn cluster(blocks: &[Block], max_blocks: usize) -> Vec<Block> {
 ///     `fps` 滤镜会自动重复上一帧补满，视觉上就是短暂定格，不会黑屏
 ///   * 原需求低于下限（要快放太多）→ `min()` 把值截在 `dst_start + dst_len`，
 ///     多出来的画面直接跳过，落在块边界上等同剪辑点
+///
 /// 两条都不会产生 PTS 回退。
 ///
 /// 深度上限实测 90 段可用 / 100 段报错，由调用方通过 [`cluster`] 压到 [`MAX_BLOCKS`] 以内。
@@ -574,6 +575,7 @@ pub fn build_pieces(pieces: &[Piece], src_dur: f64) -> Option<Timeline> {
 /// 刻意**不做**这两件事，之前试过、效果反而更差：
 ///   * `trim_gaps`：把原片停顿从画面里剔掉，会让可用画面变少，逼出大量定格补足（实测 18/28 块）
 ///   * `smooth`：强行合并极端块会把逐句跟踪抹平，且合并后仍可能越界
+///
 /// 原版是靠「居中裁」消化画面过多，靠「借间隙」消化画面不足，这里照它来。
 pub fn build(asr: &[Segment], dubbed: &[Segment], src_dur: f64) -> Option<Timeline> {
     let blocks = align(asr, dubbed, src_dur);

@@ -110,28 +110,13 @@ impl Rng {
     }
 }
 
-async fn run_ff(ff: &Path, cwd: Option<&Path>, args: &[String], what: &str) -> Result<()> {
-    let mut cmd = tokio::process::Command::new(ff);
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
-    cmd.args(args).stdin(Stdio::null());
-    let out = cmd.output().await.with_context(|| format!("启动 ffmpeg 失败（{what}）"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
-        bail!("{what} 失败：{}", tail.join("\n"));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------- 编码器候选（原版 BuildVideoCodecCandidates / RunCombinedEncodeAsync / RunVideoEncodeWithFallbackAsync）
 
 /// 原版 Tools.DetectHardwareAccel：逐个试编码器（nvenc → qsv → amf），探测一次缓存
 fn detect_hw_kind(ff: &Path) -> &'static str {
     use std::sync::OnceLock;
     static HW: OnceLock<&'static str> = OnceLock::new();
-    *HW.get_or_init(|| {
+    HW.get_or_init(|| {
         let check = |args: &[&str]| -> bool {
             std::process::Command::new(ff)
                 .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=320x240:d=0.1", "-c:v"])
@@ -177,7 +162,7 @@ fn codec_candidates(ff: &Path, crf: Option<i64>, br: Option<u32>) -> Vec<String>
         "amf" => {
             if let Some(k) = br {
                 list.push(format!("h264_amf -quality speed -usage transcoding -b:v {k}k"));
-            } else if let Some(c) = crf {
+            } else if crf.is_some() {
                 list.push("h264_amf -quality speed -usage transcoding -qp_i 23 -qp_p 23".into());
             }
         }
@@ -224,7 +209,7 @@ async fn run_ff_enc(
                     a.push(x.clone());
                 }
             }
-            match run_ff(ff, cwd, &a, what).await {
+            match crate::ff::run_ff(ff, cwd, &a, what).await {
                 Ok(()) => return Ok(()),
                 Err(e) => last = Some(format!("{e:#}")),
             }
@@ -346,7 +331,7 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 /// 原版 `ApplyKeywordStyle`：关键词按长度降序替换成 `{\rKeyword}词{\rDefault}`
 fn apply_keyword_style(text: &str, keywords: &[String]) -> String {
     let mut ks: Vec<String> = keywords.iter().filter(|k| !k.is_empty()).cloned().collect();
-    ks.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    ks.sort_by_key(|k| std::cmp::Reverse(k.chars().count()));
     let mut seen = std::collections::HashSet::new();
     ks.retain(|k| seen.insert(k.clone()));
     let mut out = text.to_string();
@@ -450,7 +435,7 @@ async fn mask_logo(req: &DirectReq<'_>, input: &Path) -> Result<PathBuf> {
         "-frames:v".into(), "1".into(),
         mask_png.to_string_lossy().to_string(),
     ];
-    run_ff(req.ffmpeg, None, &a, "生成 Logo 遮罩").await?;
+    crate::ff::run_ff(req.ffmpeg, None, &a, "生成 Logo 遮罩").await?;
     let out = req.work.join("masked_logo.mp4");
     let fc = "[1:v]format=gray,gblur=sigma=12.00[mask];[0:v]split=2[a][b];[b]gblur=sigma=20.00[blur];[blur][mask]alphamerge[over];[a][over]overlay=0:0[out]";
     let args: Vec<String> = vec![
@@ -784,7 +769,7 @@ async fn apply_sweep_pip(
             "-f".into(), "lavfi".into(), "-i".into(), format!("color=c=white:s={width}x{height}"),
             "-vf".into(), geq, "-frames:v".into(), "1".into(), mp.to_string_lossy().to_string(),
         ];
-        run_ff(req.ffmpeg, None, &a, "生成画中画蒙版").await?;
+        crate::ff::run_ff(req.ffmpeg, None, &a, "生成画中画蒙版").await?;
         let mut v = vec!["-loop".into(), "1".into()];
         if let Some(l) = &limit {
             v.push("-t".into());
@@ -818,7 +803,7 @@ async fn apply_sweep_pip(
             "-f".into(), "lavfi".into(), "-i".into(), format!("color=c=white@0.0:s={width}x{height}"),
             "-vf".into(), geq, "-frames:v".into(), "1".into(), bp.to_string_lossy().to_string(),
         ];
-        run_ff(req.ffmpeg, None, &a, "生成扫光光带").await?;
+        crate::ff::run_ff(req.ffmpeg, None, &a, "生成扫光光带").await?;
         let mut v = vec!["-loop".into(), "1".into()];
         if let Some(l) = &limit {
             v.push("-t".into());
@@ -1312,7 +1297,7 @@ pub async fn render(req: &DirectReq<'_>) -> Result<PathBuf> {
         "-ar".into(), "44100".into(), "-ac".into(), "2".into(),
         concat_out.to_string_lossy().to_string(),
     ];
-    run_ff(req.ffmpeg, Some(req.work), &a, "合并分段").await?;
+    crate::ff::run_ff(req.ffmpeg, Some(req.work), &a, "合并分段").await?;
     let main_dur = sj_media::probe(&req.ffmpeg.with_file_name("ffprobe.exe"), &concat_out)
         .map(|i| i.duration)
         .unwrap_or(0.0);

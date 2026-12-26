@@ -151,19 +151,19 @@ pub fn build_plan_args(p: &ComposePlan) -> Vec<String> {
 
     // 输入序号：配音/BGM 依次排后面
     let mut idx = 1u32;
-    let voice_idx = if p.voice.is_some() {
+    let voice_idx = if let Some(v) = p.voice.as_ref() {
         a.push("-i".into());
-        a.push(p.voice.as_ref().unwrap().to_string_lossy().to_string());
+        a.push(v.to_string_lossy().to_string());
         idx += 1;
         Some(idx - 1)
     } else {
         None
     };
-    let bgm_idx = if p.bgm.is_some() {
+    let bgm_idx = if let Some(b) = p.bgm.as_ref() {
         a.push("-stream_loop".into());
         a.push("-1".into());
         a.push("-i".into());
-        a.push(p.bgm.as_ref().unwrap().to_string_lossy().to_string());
+        a.push(b.to_string_lossy().to_string());
         Some(idx)
     } else {
         None

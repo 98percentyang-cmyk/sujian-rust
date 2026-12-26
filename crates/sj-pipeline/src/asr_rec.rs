@@ -212,19 +212,6 @@ pub fn describe(source: &str, zimu_api_key: &str, engine: &str) -> String {
     }
 }
 
-async fn run_ffmpeg(ffmpeg: &Path, args: &[String], what: &str) -> Result<()> {
-    use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    cmd.args(args).stdin(Stdio::null());
-    let out = cmd.output().await.with_context(|| format!("启动 ffmpeg 失败（{what}）"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
-        bail!("{what} 失败：{}", tail.join("\n"));
-    }
-    Ok(())
-}
-
 /// 识别一条视频：火山 / 本机，返回（时间段列表，引擎名）
 pub async fn recognize_file(ffmpeg: &Path, input: &Path, cfg: &AsrCfg<'_>, work: &Path) -> Result<(Vec<Segment>, String)> {
     std::fs::create_dir_all(work).ok();
@@ -237,7 +224,7 @@ pub async fn recognize_file(ffmpeg: &Path, input: &Path, cfg: &AsrCfg<'_>, work:
             "-vn".into(), "-acodec".into(), "mp3".into(),
             audio.to_string_lossy().to_string(),
         ];
-        run_ffmpeg(ffmpeg, &args, "提取音频（火山字幕识别）").await?;
+        crate::ff::run_ff(ffmpeg, None, &args, "提取音频（火山字幕识别）").await?;
         if !audio.is_file() {
             bail!("音频提取失败。");
         }

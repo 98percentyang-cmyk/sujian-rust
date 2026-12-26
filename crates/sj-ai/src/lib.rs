@@ -649,7 +649,7 @@ fn sha_digest(data: &[u8]) -> Vec<u8> {
     let mut padded = data[7..].to_vec();
     padded.push(0x80);
     let zeros = (55i64 - length as i64).rem_euclid(64) as usize;
-    padded.extend(std::iter::repeat(0u8).take(zeros));
+    padded.extend(std::iter::repeat_n(0u8, zeros));
     padded.extend_from_slice(&((length as u64) * 8).to_be_bytes());
 
     let mut state = sha_init(&data[..7]);
@@ -1117,7 +1117,7 @@ async fn edge_tts_meta_once(p: &EdgeTts, text: &str) -> Result<(Vec<u8>, Vec<Wor
 
     if audio.is_empty() {
         if !srv_msg.trim().is_empty() {
-            let one = srv_msg.replace('\r', " ").replace('\n', " ");
+            let one = srv_msg.replace(['\r', '\n'], " ");
             bail!("微软配音没有返回音频。服务端返回：{}", one.trim());
         }
         bail!("微软配音没有返回音频（音色名是否有效？试 zh-CN-YunxiNeural）");
@@ -1329,9 +1329,9 @@ pub fn data_url_jpeg(bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", b64_encode(bytes))
 }
 
-fn b64_encode(src: &[u8]) -> String {
+pub fn b64_encode(src: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((src.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(src.len().div_ceil(3) * 4);
     for chunk in src.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;

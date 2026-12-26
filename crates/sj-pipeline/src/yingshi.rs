@@ -134,7 +134,6 @@ pub fn build_segments(duration: f64, srt: &[Segment]) -> Vec<(f64, f64)> {
 
 /// 原版 `BuildFramePrompt`（逐字移植）
 pub fn frame_prompt(film: &str, srt: &[Segment], seg_start: f64, seg_dur: f64, prev_summary: &str) -> String {
-    let film = film;
     let mut text = "你是一名专业的影视镜头分析助手。你正在分析的内容是：一部影视作品《{filmName}》。请逐镜头观看视频，将画面切分成一个个「镜头」，结合字幕输出每个镜头的画面描述和对应台词。
 
 【重要安全合规与脱敏规则】（最高优先级）
@@ -749,7 +748,7 @@ pub fn match_prompt(_p: &YingshiParams, trim_start: f64, trim_end: f64) -> Strin
     if trim_end < f64::MAX && trim_end > trim_start {
         let _ = write!(
             s,
-            "6. 片头片尾画面绝对完全不能匹配：约 {:.1} 秒之前是片头（片方logo、预告花絮等），约 {:.1} 秒之后是片尾（演职员表、彩蛋字幕等），这类画面一律禁止输出；所有片段的 sta/end 必须落在可用画面时间范围 [{:.1}, {:.1}] 秒之内。\n",
+            "6. 片头片尾画面绝对完全不能匹配：约 {:.1} 秒之前是片头（片方logo、预告花絮等），约 {:.1} 秒之后是片尾（演职员表、彩蛋字幕等），这类画面一律禁止输出；所有片段的 sta/end 必须落在可用画面时间范围 [{:.1}, {:.1}] 秒之内。",
             trim_start, trim_end, trim_start, trim_end
         );
     }

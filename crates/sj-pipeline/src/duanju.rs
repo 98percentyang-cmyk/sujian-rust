@@ -258,7 +258,7 @@ pub fn split_event_text(raw: &str) -> (String, String) {
         let mut t = hua_desc.trim();
         if let Some(rest) = t.strip_prefix("[画面") {
             t = rest;
-            t = t.trim_start_matches(|c| matches!(c, ':' | '：' | ']' | ' ' | '\t'));
+            t = t.trim_start_matches([':', '：', ']', ' ', '\t']);
         }
         hua_desc = t.trim();
     }
@@ -291,7 +291,7 @@ pub fn build_scenes_from_groups(groups: &[SceneGroup]) -> Vec<DuanjuScene> {
             continue;
         }
         for ev in &g.events {
-            if !(ev.sta >= ev.end) {
+            if ev.sta < ev.end {
                 let is_hua = ev.kind.eq_ignore_ascii_case("hua");
                 let (line, hua_desc) = split_event_text(&ev.text);
                 out.push(DuanjuScene {
@@ -312,7 +312,7 @@ pub fn build_scenes_from_groups(groups: &[SceneGroup]) -> Vec<DuanjuScene> {
 }
 
 /// 原版 `FindGroupAt`：命中区间 [sta,end] 直接返回，否则取端点最近的分组。
-pub fn find_group_at<'a>(seconds: f64, groups: &'a [SceneGroup]) -> Option<&'a SceneGroup> {
+pub fn find_group_at(seconds: f64, groups: &[SceneGroup]) -> Option<&SceneGroup> {
     if groups.is_empty() {
         return None;
     }

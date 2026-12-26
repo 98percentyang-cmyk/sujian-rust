@@ -115,23 +115,12 @@ pub fn groups_json(groups: &[SceneGroup]) -> Result<String> {
     Ok(serde_json::to_string_pretty(groups)?)
 }
 
-/// 单文件解析：>100MB 的 mp4 先压到短边 480 → 上传 → 提交识别 → 轮询 → 场景组 → 落盘
+/// 统一走 `crate::ff::run_ff`（原先这里有一份独立的 ffmpeg 调用实现）
 async fn run_ff(ffmpeg: &Path, args: &[String]) -> Result<()> {
-    let out = tokio::process::Command::new(ffmpeg)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("启动 {} 失败", ffmpeg.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(3).collect();
-        anyhow::bail!("ffmpeg 退出码 {:?}：{}", out.status.code(), tail.into_iter().rev().collect::<Vec<_>>().join(" | "));
-    }
-    Ok(())
+    crate::ff::run_ff(ffmpeg, None, args, "压缩视频").await
 }
 
+/// 单文件解析：>100MB 的 mp4 先压到短边 480 → 上传 → 提交识别 → 轮询 → 场景组 → 落盘
 pub async fn run_file(
     ffmpeg: &Path,
     video: &Path,

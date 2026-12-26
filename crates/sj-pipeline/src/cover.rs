@@ -80,7 +80,7 @@ fn clean(s: &str, max: usize) -> String {
         .collect();
     let mut out: String = t.chars().take(max).collect();
     if t.chars().count() > max {
-        out = out.trim_end_matches(|c: char| c == '，' || c == '。' || c == '、').to_string();
+        out = out.trim_end_matches(['，', '。', '、']).to_string();
     }
     out
 }

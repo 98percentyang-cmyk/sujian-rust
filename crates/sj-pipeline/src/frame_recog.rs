@@ -12,6 +12,7 @@
 //! `FrameFenxiVideo`（`code=fenxi_video`）、`SearchBackground`、`FenxiJuqing1`、`FenxiJuqing2`。
 
 use anyhow::{bail, Context, Result};
+use sj_ai::b64_encode as b64;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,7 +131,7 @@ pub fn parse_scene_output(text: &str) -> Vec<(f64, f64)> {
 /// 原版：`frameCount = Math.Max(4, (int)Math.Ceiling(duration * 3.0))`，上限 12
 pub fn frame_count(duration: f64) -> usize {
     let n = (duration * 3.0).ceil() as i64;
-    n.max(4).min(12) as usize
+    n.clamp(4, 12) as usize
 }
 
 /// 原版抽帧时间点：`time = start + f * step`，`step = duration / frameCount`，`step` 不小于 0.1
@@ -331,7 +332,7 @@ pub fn slice_by_time_range(json: &str, start_sec: f64, end_sec: f64) -> Option<S
 }
 
 /// 原版结果收尾：按 `(sta, id)` 升序后 id 重排为 1..n
-pub fn sort_renumber(rows: &mut Vec<HuaRow>) {
+pub fn sort_renumber(rows: &mut [HuaRow]) {
     rows.sort_by(|a, b| a.sta.partial_cmp(&b.sta).unwrap_or(std::cmp::Ordering::Equal).then(a.id.cmp(&b.id)));
     for (i, r) in rows.iter_mut().enumerate() {
         r.id = i as i64 + 1;
@@ -372,38 +373,12 @@ pub fn cache_path(video: &Path) -> PathBuf {
         .join(format!("{}-{size}-{mtime}.json", sj_core::safe_name(&stem)))
 }
 
-fn b64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        s.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    s
-}
 
 // ──────────────────────────── 进程调用 ────────────────────────────
 
+/// 统一走 `crate::ff::run_ff`（原先这里有一份独立的 ffmpeg 调用实现）
 async fn run_ff(ffmpeg: &Path, args: &[String]) -> Result<()> {
-    let out = tokio::process::Command::new(ffmpeg)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("启动 {} 失败", ffmpeg.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: String = err.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-        bail!("ffmpeg 退出码 {:?}：{tail}", out.status.code());
-    }
-    Ok(())
+    crate::ff::run_ff(ffmpeg, None, args, "ffmpeg").await
 }
 
 /// 原版 `Tools.RunSplitCommand`：跑 `video_split.exe`，成功时返回 stdout

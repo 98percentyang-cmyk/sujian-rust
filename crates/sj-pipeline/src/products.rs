@@ -124,7 +124,7 @@ pub fn list() -> Vec<ProductItem> {
             dir: dir.to_string_lossy().to_string(),
         });
     }
-    out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    out.sort_by_key(|p| std::cmp::Reverse(p.created_ms));
     out
 }
 

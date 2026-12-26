@@ -76,7 +76,7 @@ pub fn scan_drafts(dir: &Path) -> Result<Vec<DraftInfo>> {
         ));
     }
     // 原版：orderby LastWriteTime descending
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(rows.into_iter().map(|(_, d)| d).collect())
 }
 

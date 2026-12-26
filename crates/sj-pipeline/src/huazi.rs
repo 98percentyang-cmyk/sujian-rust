@@ -208,8 +208,8 @@ fn clean_json(raw: &str) -> String {
         }
     }
     let t = t.trim();
-    let start = t.find(|c| c == '{' || c == '[');
-    let end = t.rfind(|c| c == '}' || c == ']');
+    let start = t.find(['{', '[']);
+    let end = t.rfind(['}', ']']);
     match (start, end) {
         (Some(a), Some(b)) if b >= a => t[a..=b].to_string(),
         _ => t.to_string(),

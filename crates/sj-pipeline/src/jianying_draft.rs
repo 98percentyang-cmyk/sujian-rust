@@ -8,12 +8,12 @@
 //!   * 配音轨：每个解说段一条 audio 素材 + audio 段（target = 配音时长 + EndPaddingMs）
 //!   * BGM 轨：原版曲库 mp3 循环铺满全长，音量 = 10^(BgmVolumeDb/20)
 //!   * 文本轨：解说段文案按标点/最大字数切块（去标点），字数占比分配时间，
-//!             剪映文本材料（微软雅黑、字号按索引解析、白字黑边 0.06、关键词高亮）
+//!     剪映文本材料（微软雅黑、字号按索引解析、白字黑边 0.06、关键词高亮）
 //!   * 每段附属素材：canvas / speed / sticker_animation / sound_channel_mapping / vocal_separation / beats
 //!   * 包装：字体按 cfg.SubFontIndex/KwFontIndex 从资源包 font.json 解析并同步到 LocalAppData；
-//!           字幕入场/出场动画按索引从资源包 ruchang_donghua.json / chuchang_donghua.json 解析
+//!     字幕入场/出场动画按索引从资源包 ruchang_donghua.json / chuchang_donghua.json 解析
 //!   * 花字：模板来自资源包 tanchuhuazi.json（in_chang/out_chang 动画、font_size/font_color/shadow_color/
-//!           position_x/y、mp3 音效）→ 文本材料（type=text）+ sticker 动画 + 文本段 + 音效素材/音效段
+//!     position_x/y、mp3 音效）→ 文本材料（type=text）+ sticker 动画 + 文本段 + 音效素材/音效段
 //!   * BGM：按原版 DetectAudioSilences(silencedetect=n=-35dB:d=4) 裁首尾静音后循环铺满
 //!   * 封面视频轨：coverVideoPath 插在 videos[0] + 主视频轨开头一段静音段，全片时序整体后移
 //!   * draft_meta_info.json：draft_materials 列表、创建/修改时间、总素材体积
@@ -547,7 +547,7 @@ fn find_keyword_segments(text: &str, keywords: &[String]) -> Vec<(usize, usize, 
 /// 原版字体/字号/颜色：
 ///   * UsePackaging=false → 字号 15、字体 msyh、白字黑边 / 关键词黄字黑边
 ///   * UsePackaging=true  → 字体 = cfg.SubFont/KwFont（LocalAppData 下的 target_path，缺失回落 msyh），
-///                          字号 = ResolveFontSizeByIndex（index+4，否则 12），颜色取 cfg
+///     字号 = ResolveFontSizeByIndex（index+4，否则 12），颜色取 cfg
 fn build_text_material(
     id: &str,
     text: &str,
@@ -1140,7 +1140,7 @@ pub fn export(req: &DraftReq<'_>) -> Result<PathBuf> {
     let dir = req.root.join(req.name);
     std::fs::create_dir_all(&dir).with_context(|| format!("创建剪映草稿目录失败: {}", dir.display()))?;
 
-    let pad_sec = cfg.end_padding_ms.max(0) as f64 / 1000.0;
+    let pad_sec = cfg.end_padding_ms as f64 / 1000.0;
     // 画布（原版 BuildDraftContent 46-195 行）
     let (cw, ch) = {
         let (vw, vh) = (req.video.width.max(1) as f64, req.video.height.max(1) as f64);

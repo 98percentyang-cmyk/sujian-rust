@@ -278,9 +278,7 @@ pub async fn classify_clips(
 
 // ---------------------------------------------------------------- 2. 批量文案
 
-/// 原版 `GenerateRewriteAsync` 的批量改写提示词（`{language}` / `{keep_original_instruction}` 占位）
-// 原版批量改写提示词 `GaixieBatchWenAn2` 原文见 `crate::prompts::GAIXIE_BATCH_WENAN2`（与原版服务端下发逐字一致）
-
+// 提示词常量与提示词服务器下发同源：见 crate::prompts::GAIXIE_BATCH_WENAN2
 const KEEP_ORIGINAL_INSTR: &str = "本次任务是「保留原片，只改写解说」：\n- 输入数组包含整个视频脚本的所有片段（type：narration解说、srt原片对话、hua画面描述），按时间顺序排列，供你完整理解视频剧情和上下文。\n- 你只需要改写 need_narration=true 的片段，核心事实、动作顺序、因果关系绝不能变，人物称呼保持不变、用词风格不变，就是修改语句内容和用词。\n- 信息完整度是最高要求：原文中的每一个信息点（人物、动作、对象、结果、细节）都必须在新文案中完整保留，不得省略、不得概括。但这是同义改写，不是扩写——改写后字数应与原文字数大致相当，禁止添加原文没有的修饰词，禁止堆砌同义词把句子拉长。\n- 表达要自然口语化：像真人解说一样说话，避免生硬的书面压缩句式。\n- 字数必须严格落在该片段 min_quantity 到 max_quantity 之间（超出上限和低于下限都算不合格），与原文信息量对等，禁止大幅超出 max_quantity。\n- need_narration=false 的片段（srt原片对话和 hua画面描述）仅作为上下文参考，帮助你理解剧情和保证衔接，它们的原文会原样保留，你不需要改写它们，也绝对不要输出它们。\n- 改写解说时，必须结合前后文（包括相邻的 srt 对话和 hua 画面），让新解说与原片台词、画面在叙事上自然衔接，避免出现解说讲A、紧接着原片讲B却毫无关联的割裂感。\n- 输出时，只输出 need_narration=true 片段的 id 和 text，不要输出其他片段。";
 
 const FULL_NARRATION_INSTR: &str = "本次任务是「将原片全部转化为解说」：\n- 输入数组包含整个视频脚本的所有片段（type：narration解说、srt原片对话、hua画面描述）。\n- 请将所有片段统一转化为解说文案，形成一篇完整连贯的解说词：\n  - narration：对原文案进行同义改写，核心事实、动作顺序、因果关系绝不能变，人物称呼保持不变、用词风格不变，就是修改语句内容和用词，改写后字数与原文字数大致相当。\n  - srt（对话转解说）：根据对话内容结合前后文，将对话转化为第三人称叙事视角。\n  - hua（画面转解说）：根据画面视觉内容结合前后文，以第三人称视角描述场景和事件。\n- 每个片段的新解说词字数必须严格落在该片段 min_quantity 到 max_quantity 之间（超出上限和低于下限都算不合格）。\n- 输出时，输出所有片段的 id 和 text。";
@@ -365,6 +363,7 @@ pub fn keep_opening_cutoff(clips: &[Clip]) -> usize {
 }
 
 /// 整篇批量改写（原版 `GenerateRewriteAsync` 非 disrupt 分支，提示词 `GaixieBatchWenAn2` 原文）。
+///
 /// 会把 `clips` 的 `text` / `kind` 更新到最终状态。
 pub async fn rewrite_clips(
     cfg: &sj_core::Config,
@@ -613,6 +612,7 @@ pub fn quota_range_zhichu(c: &Clip, cps: f64) -> (usize, usize) {
 ///   * `deep = false` → 「简单修改」同义替换；`deep = true` → 「深度修改」重组句式；
 ///   * 「保留原片对话 / 全文改写」两套规则取原版 `KeepOriginalInstruction` / `FullRewriteInstruction` 原文；
 ///   * 每段带 `need_narration / min_quantity / max_quantity`（`ComputeQuantity`）。
+///
 /// 会把 `clips` 的 `text` / `kind` 更新到最终状态（与剪映版 `rewrite_clips` 同一套落结果规则）。
 pub async fn rewrite_clips_zhichu(
     cfg: &sj_core::Config,
@@ -757,7 +757,7 @@ fn parse_disrupt(raw: &str) -> Option<Vec<DisruptItem>> {
 }
 
 /// 原版 `FindOriginalSegment`：按 sta/end 精确匹配 → 区间包含 → sta 落在区间内
-fn find_original_clip<'a>(clips: &'a [Clip], sta: f64, end: f64) -> Option<&'a Clip> {
+fn find_original_clip(clips: &[Clip], sta: f64, end: f64) -> Option<&Clip> {
     clips
         .iter()
         .find(|s| (s.sta - sta).abs() < 0.05 && (s.end - end).abs() < 0.05)
@@ -902,6 +902,7 @@ fn is_punct(c: char) -> bool {
 ///   1. **每遇到一个标点就切一刀**（短语气词也单独成块，原版就是这么切的）；
 ///   2. 去掉全部标点（原版字幕不带标点）；
 ///   3. 单块超过 max_chars 时再按 max_chars 硬切（AddSplit）；
+///
 /// 时间仍按字符数占比分配到该片段时长上（对齐原版 `BuildDraftContent` 的等比切分）。
 pub fn subtitle_segments(text: &str, start: f64, dur: f64, max_chars: usize) -> Vec<Segment> {
     let maxc = max_chars.max(4);

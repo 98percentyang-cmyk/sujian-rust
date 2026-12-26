@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use sj_core::{Config, JianyingCfg, SettingsFile, SubtitleStyle, TaskSettings};
-use sj_pipeline::{Reporter, RunOptions, Tools};
+use sj_core::{Config, SettingsFile, SubtitleStyle};
+use sj_pipeline::{Reporter, Tools};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
@@ -1064,7 +1064,9 @@ impl sj_pipeline::ReviewGate for AppReviewGate {
                         }
                         if tokio::time::Instant::now() >= deadline {
                             // 超过 1 小时没人确认：按取消处理，不无限挂住并发闸门
-                            app.cancel.lock().unwrap().get(&id).map(|c| c.store(true, Ordering::SeqCst));
+                            if let Some(c) = app.cancel.lock().unwrap().get(&id) {
+                                c.store(true, Ordering::SeqCst);
+                            }
                             app.reviews.lock().unwrap().remove(&id);
                             break None;
                         }
@@ -1220,8 +1222,8 @@ fn trim_jobs(app: &Arc<App>) {
         return;
     }
     let mut keys: Vec<(u64, String)> = g
-        .iter()
-        .map(|(k, v)| {
+        .keys()
+        .map(|k| {
             // id 形如 <毫秒时间戳>-<序号>，按前缀排序即时间序
             let t = k.split('-').next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
             (t, k.clone())
@@ -1451,10 +1453,10 @@ fn file_name_of(p: &str) -> String {
 }
 
 /// 工具页的导出目录：body.dir 优先，否则用任务输出目录
-fn pick_dir(body: &Value, out_dir: &PathBuf) -> PathBuf {
+fn pick_dir(body: &Value, out_dir: &Path) -> PathBuf {
     let d = body.get("dir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if d.is_empty() {
-        out_dir.clone()
+        out_dir.to_path_buf()
     } else {
         PathBuf::from(d)
     }
@@ -1528,7 +1530,7 @@ async fn export_pipei_to_files(
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    let pad_sec = s.jianying.end_padding_ms.max(0) as f64 / 1000.0;
+    let pad_sec = s.jianying.end_padding_ms as f64 / 1000.0;
     let targets = sj_pipeline::duanju::plan_targets(&items, &dubs, pad_sec);
     // 2) 基础画面（解说段按配音时长走原版三档变速，画面跟着解说结束）
     let base = match sj_pipeline::duanju::render_base_video(&tools.ffmpeg, &items, Some(&targets), path, width, height, fps, &work).await {
@@ -1573,7 +1575,7 @@ async fn export_pipei_to_files(
             .and_then(|v| v.as_str())
             .map(|x| sj_core::safe_name(x.trim()))
             .filter(|x| !x.is_empty())
-            .unwrap_or_else(|| format!("{}_{}_{}", prefix, stem, &sj_core::timestamp()));
+            .unwrap_or_else(|| format!("{}_{}_{}", prefix, stem, sj_core::timestamp()));
         let bag = cfg.base_data_dir().map(|d| d.join("JyBag"));
         let o = sj_pipeline::duanju::DuanjuDraft {
             root: &root,
@@ -1639,18 +1641,7 @@ async fn api_duanju_export(State(app): State<Arc<App>>, Json(body): Json<Value>)
             Err(e) => return Json(json!({"ok": false, "error": e})),
         }
     } else {
-        let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
-        opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
-        opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
-        opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
-        opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
-        opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
-        opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
-        let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        opt.rand_pick = (used as usize) % 5;
-        opt.rand_gaoguang = (used as usize / 5) % 3;
+        let mut opt = duanju_options(&body);
         if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
             let d = sj_media::probe(&tools.ffprobe, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0);
             opt.jiewei_video = Some((jw.to_string(), d));
@@ -1680,6 +1671,31 @@ async fn api_duanju_analyze(State(app): State<Arc<App>>, Json(body): Json<Value>
     }
 }
 
+/// 从请求体组装短剧生成参数（原先「导出 pipei」与「开始生成」两处各抄了一遍，现合并）
+fn duanju_options(body: &Value) -> sj_pipeline::duanju::DuanjuOptions {
+    let used = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    sj_pipeline::duanju::DuanjuOptions {
+        video_model: body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        llm_model: body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        kaitou_mode: body
+            .get("kaitou_mode")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.to_string()),
+        need_jieshuo: body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true),
+        ratio_percent: body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32,
+        yasuo_mode: body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string(),
+        lang_name: body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string(),
+        jieshuo_req: body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        rand_pick: (used as usize) % 5,
+        rand_gaoguang: (used as usize / 5) % 3,
+        ..Default::default()
+    }
+}
+
 /// POST /api/duanju/generate {path, kaitou_mode?, need_jieshuo?, ratio_percent?, yasuo_mode?, lang_name?, llm_model?, video_model?, jiewei?}
 /// 原版短剧「开始生成」：解析 → 开头 → 正片（解说/纯片）→ 结尾成片 → 输出 PipeiItem 列表（落盘 pipei.json）
 async fn api_duanju_generate(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1689,18 +1705,7 @@ async fn api_duanju_generate(State(app): State<Arc<App>>, Json(body): Json<Value
     if path.is_empty() || !Path::new(&path).is_file() {
         return Json(json!({"ok": false, "error": "视频不存在"}));
     }
-    let mut opt = sj_pipeline::duanju::DuanjuOptions::default();
-    opt.video_model = body.get("video_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    opt.llm_model = body.get("llm_model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    opt.kaitou_mode = body.get("kaitou_mode").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()).map(|x| x.to_string());
-    opt.need_jieshuo = body.get("need_jieshuo").and_then(|v| v.as_bool()).unwrap_or(true);
-    opt.ratio_percent = body.get("ratio_percent").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
-    opt.yasuo_mode = body.get("yasuo_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
-    opt.lang_name = body.get("lang_name").and_then(|v| v.as_str()).unwrap_or("中文").to_string();
-    opt.jieshuo_req = body.get("jieshuo_req").and_then(|v| v.as_str()).map(|x| x.to_string());
-    let used = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    opt.rand_pick = (used as usize) % 5;
-    opt.rand_gaoguang = (used as usize / 5) % 3;
+    let mut opt = duanju_options(&body);
     if let Some(jw) = body.get("jiewei_path").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
         let d = match ensure_tools(&app).await {
             Ok(t) => sj_media::probe(&t.ffprobe, Path::new(jw)).map(|m| m.duration).unwrap_or(0.0),
@@ -1878,10 +1883,9 @@ async fn api_yingshi_parse(State(app): State<Arc<App>>, Json(body): Json<Value>)
         srt: srt.clone(),
         scenes: scenes.clone(),
     };
-    let juqing = match sj_pipeline::yingshi::ensure_juqing(&cfg, &s.models.plot.model, &params).await {
-        Ok(j) => j,
-        Err(_) => String::new(),
-    };
+    let juqing = sj_pipeline::yingshi::ensure_juqing(&cfg, &s.models.plot.model, &params)
+        .await
+        .unwrap_or_default();
     params.juqing = juqing.clone();
 
     let analysis = json!({
@@ -2341,7 +2345,7 @@ async fn api_tool(State(app): State<Arc<App>>, Json(body): Json<Value>) -> impl 
         }
         "text_extract" => {
             // 批量提取视频文案（原版 ToolsTextExtract）：提交→轮询→保存 文案_n.txt
-            let links = sj_pipeline::text_tools::split_links(&body.get("links").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            let links = sj_pipeline::text_tools::split_links(body.get("links").and_then(|v| v.as_str()).unwrap_or(""));
             if links.is_empty() {
                 return Json(json!({"ok": false, "error": "请先输入视频链接。"}));
             }
